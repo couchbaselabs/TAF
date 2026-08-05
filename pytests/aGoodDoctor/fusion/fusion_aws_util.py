@@ -354,6 +354,31 @@ class FusionAWSUtil:
 
         return return_instances
 
+    def get_subnet_ids_for_cluster_nodes(self, cluster_id, node_role="couchbase"):
+        """
+        Return the distinct subnet IDs used by a cluster's EC2 instances for
+        a given role.
+
+        Used to resolve which subnet(s) an AWS FIS aws:network:disrupt-connectivity
+        experiment should target in order to disrupt that role's path to S3
+        (see FISLib.create_s3_connectivity_disruption_experiment_for_subnets).
+
+        :param cluster_id: Cluster identifier used to filter instances by the
+            couchbase-cloud-cluster-id tag
+        :param node_role: couchbase-cloud-function tag value to filter on --
+            "couchbase" for Couchbase server/KV nodes (default), or
+            "fusion-accelerator" for fusion accelerator nodes (e.g. a
+            follow-up test disrupting S3 *downloads* on accelerator nodes
+            rather than uploads on server nodes)
+        :return: Sorted list of distinct subnet IDs
+        """
+        filters = self._cluster_filter(
+            cluster_id, [{'Name': 'tag:couchbase-cloud-function', 'Values': [node_role]}])
+        instances = self.list_instances(
+            filters=filters, log=f"{node_role} node", suppress_log=True)
+        subnet_ids = {instance.get('SubnetId') for instance in instances if instance.get('SubnetId')}
+        return sorted(subnet_ids)
+
     def scan_logs_for_errors_on_cluster_instances(self, cluster_id):
         """
         Scan cluster instances for core dumps and memcached log errors.

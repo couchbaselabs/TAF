@@ -940,6 +940,117 @@ class FISLib:
             self.logger.error(f"Failed to create ASG capacity error experiment: {e}")
             raise
 
+    def create_s3_connectivity_disruption_experiment_for_subnets(
+        self,
+        experiment_name: str,
+        subnet_ids: List[str],
+        duration: str = "PT12M",
+        fis_role_arn: Optional[str] = None,
+        tags: Optional[Dict[str, str]] = None,
+    ) -> str:
+        """
+        Create an FIS experiment template that disrupts connectivity between
+        the given subnets and the Regional Amazon S3 endpoint, using
+        aws:network:disrupt-connectivity with scope="s3".
+
+        FIS implements this by cloning each subnet's network ACL, adding deny
+        rules (tagged managedByFIS=true) for traffic to/from the Regional
+        Amazon S3 endpoint, associating the clone with the subnet for
+        `duration`, then restoring the original ACL once the experiment ends.
+        This is a full traffic block (not added latency) scoped only to S3
+        traffic -- other traffic on the same subnet (e.g. inter-node KV
+        traffic) is unaffected.
+
+        Intended use: target the subnet(s) hosting a cluster's Couchbase
+        server (KV) nodes to validate that fusion's S3 log-store uploader
+        buffers/retries correctly while its path to S3 is intermittently
+        unreachable. The same method can equally target fusion-accelerator
+        node subnets to test S3 *download* resilience.
+
+        :param experiment_name: Descriptive name for the experiment template
+        :param subnet_ids: List of subnet IDs to target
+        :param duration: ISO 8601 duration to keep S3 connectivity disrupted,
+            1 minute to 12 hours (default 'PT12M')
+        :param fis_role_arn: ARN of the FIS execution role (defaults to
+            AWSServiceRoleForFIS-derived role via _get_fis_experiment_role_arn)
+        :param tags: Optional tags for the experiment template
+        :return: Experiment template ID
+
+        :raises ValueError: If subnet_ids is empty
+        :raises ClientError: If experiment creation fails
+
+        Example:
+            >>> fis = FISLib('key', 'secret', 'us-east-1')
+            >>> template_id = fis.create_s3_connectivity_disruption_experiment_for_subnets(
+            ...     experiment_name='fusion-s3-upload-resilience-test',
+            ...     subnet_ids=['subnet-0123456789abcdef0'],
+            ...     duration='PT12M',
+            ... )
+            >>> print(template_id)
+            'ext-1234567890abcdef0'
+        """
+        if not subnet_ids:
+            raise ValueError("subnet_ids cannot be empty")
+
+        self.logger.info(
+            f"Creating S3 connectivity disruption experiment '{experiment_name}' "
+            f"for subnets={subnet_ids}, duration={duration}"
+        )
+
+        try:
+            sts_client = self.aws_session.client('sts', region_name=self.region)
+            account_id = sts_client.get_caller_identity()['Account']
+        except Exception as e:
+            raise RuntimeError(f"Could not get account ID for subnet ARNs: {e}")
+
+        subnet_arns = [
+            f"arn:aws:ec2:{self.region}:{account_id}:subnet/{subnet_id}"
+            for subnet_id in subnet_ids
+        ]
+
+        actions = {
+            "disrupt-s3-connectivity": {
+                "actionId": "aws:network:disrupt-connectivity",
+                "parameters": {
+                    "scope": "s3",
+                    "duration": duration,
+                },
+                "targets": {
+                    "Subnets": "target-subnets",
+                },
+            }
+        }
+
+        targets = {
+            "target-subnets": {
+                "resourceType": "aws:ec2:subnet",
+                "resourceArns": subnet_arns,
+                "selectionMode": "ALL",
+            }
+        }
+
+        stop_conditions = [{"source": "none"}]
+        experiment_role = fis_role_arn or self._get_fis_experiment_role_arn()
+
+        try:
+            response = self.fis_client.create_experiment_template(
+                description=(
+                    f"Disrupt S3 connectivity for {len(subnet_ids)} subnet(s) "
+                    f"to test fusion S3 log-store upload/download resilience"
+                ),
+                stopConditions=stop_conditions,
+                targets=targets,
+                actions=actions,
+                roleArn=experiment_role,
+                tags=tags or {},
+            )
+            template_id = response["experimentTemplate"]["id"]
+            self.logger.info(f"Created S3 connectivity disruption experiment template: {template_id}")
+            return template_id
+        except ClientError as e:
+            self.logger.error(f"Failed to create S3 connectivity disruption experiment: {e}")
+            raise
+
     def get_az_ids(self, az_names: List[str]) -> List[str]:
         """
         Convert AZ names (e.g. 'us-east-1a') to AZ IDs (e.g. 'use1-az1').
