@@ -1065,6 +1065,55 @@ class EC2Lib(AWSBase):
             self.logger.error(f"Error describing subnets {subnet_ids}: {e}")
             return []
 
+    def get_network_acl_associations(self, subnet_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """
+        Return the network ACL currently associated with each of the given subnets.
+
+        :param subnet_ids: List of subnet IDs
+        :return: {subnet_id: {"NetworkAclId": str, "Tags": {key: value}}}. A subnet
+            missing from the result had no ACL association visible to this caller.
+            Returns {} on error (logged), so callers poll rather than crash.
+        """
+        if not subnet_ids:
+            return {}
+        try:
+            response = self.ec2_client.describe_network_acls(
+                Filters=[{"Name": "association.subnet-id", "Values": list(subnet_ids)}])
+        except Exception as e:
+            self.logger.error(f"Error describing network ACLs for subnets {subnet_ids}: {e}")
+            return {}
+        wanted = set(subnet_ids)
+        result = {}
+        for acl in response.get("NetworkAcls", []):
+            tags = {t.get("Key"): t.get("Value") for t in acl.get("Tags", [])}
+            for assoc in acl.get("Associations", []):
+                subnet_id = assoc.get("SubnetId")
+                if subnet_id in wanted:
+                    result[subnet_id] = {"NetworkAclId": acl.get("NetworkAclId"),
+                                         "Tags": tags}
+        return result
+
+    def get_fis_managed_nacl_subnets(self, subnet_ids: list[str]) -> dict[str, str]:
+        """
+        Return the subset of `subnet_ids` still associated with an FIS-managed network ACL.
+
+        AWS FIS aws:network:disrupt-connectivity clones a subnet's network ACL, tags the
+        clone managedByFIS=true, swaps it in for the experiment's duration and swaps the
+        original back when the experiment ends. A subnet still associated with a
+        managedByFIS ACL after the experiment reached a terminal state therefore never
+        got its connectivity restored -- every later test on that subnet would run with
+        S3 (or more) still blocked.
+
+        :param subnet_ids: subnet IDs an S3 connectivity disruption targeted
+        :return: {subnet_id: network_acl_id} for subnets still on an FIS-managed ACL
+        """
+        associations = self.get_network_acl_associations(subnet_ids)
+        return {
+            subnet_id: info.get("NetworkAclId")
+            for subnet_id, info in associations.items()
+            if str(info.get("Tags", {}).get("managedByFIS", "")).lower() == "true"
+        }
+
     def describe_asgs_by_name(self, asg_names: List[str]) -> List[Dict[str, Any]]:
         """
         Describe the given Auto Scaling Groups by name.

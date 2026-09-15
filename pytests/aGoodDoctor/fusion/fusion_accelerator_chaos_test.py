@@ -29,6 +29,14 @@ the behaviour being probed is documented in ACCELERATION.md §"Error Handling an
   B         S3 download throttled below the log-     test_download_rate_limit_     Phase 2 lease /
             file lease TTL                           expires_lease_falls_back_     "Manifest
                                                      to_dcp                        invalidation"
+  B         S3 connectivity disrupted (FIS network   test_s3_disrupt_during_       Phase 5 (agent
+            fault) mid-download                      download                      download/retry)
+  B         S3 connectivity flapping mid-download    test_s3_disrupt_flapping_     Phase 5 retry /
+                                                     during_download               back-off
+  B         S3 outage longer than the log-file       test_s3_disrupt_outlasts_     Phase 2 lease
+            lease, mid-download                      lease_during_download
+  A         KV nodes cut off from S3 across          test_s3_disrupt_kv_uploads_   log-store upload
+            rebalance start (upload path)            across_rebalance_start        / prepareRebalance
 
 Every test here inherits FusionAcceleratorLifecycleTest, so the whole validator library is
 available unchanged — `_pause_migration`/`_resume_migration`, `_wait_for_accelerator_fleet_stable`,
@@ -52,6 +60,8 @@ Faults are injected with primitives that were verified to exist:
     than during the CP-owned phases that precede it (see _wait_for_cbs_rebalance_running)
   - the fusion support config (minSplitSize / maxSlots) to force slot exhaustion, and
     (accelerator.download.rateLimit) to throttle the S3 download past the lease TTL
+  - AWS FIS `aws:network:disrupt-connectivity` (scope=s3) on the accelerator or KV-node
+    subnets, via `fusion_aws_util.fis` — see the plumbing notes above _start_s3_outage
 
 `/diag/eval` is not usable on Capella dedicated, so ns_server test conditions
 (`testconditions:set(...)`) are not available to these tests. That rules out the on-prem trick
@@ -68,10 +78,12 @@ Not implemented here, and why (see the matrix rows still marked gap/⬜):
   - CP-internal faults (kill a CP job mid-teardown): no control-plane job API is exposed to TAF.
 """
 
+import datetime
 import time
 
 from capella_utils.dedicated import CapellaUtils as CapellaAPI
 from cb_server_rest_util.cluster_nodes.cluster_nodes_api import ClusterRestAPI
+from couchbase_utils.cb_server_rest_util.fusion.fusion_api import FusionRestAPI
 from .fusion_accelerator_lifecycle_test import FusionAcceleratorLifecycleTest
 
 
@@ -87,6 +99,17 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
         # wait_for_rebalances monitor, 2h in the settle wait and 20min in the orphan check
         # after the diagnosis was already complete, then looped in tearDown for another day.
         self._hung = None
+        # FIS S3-outage experiments started by this test; see _end_s3_outages.
+        self._s3_outages = []
+
+    def tearDown(self):
+        # Before anything else: the parent tearDown restores topology with a rebalance,
+        # which must not run while an S3 outage this test started is still in force.
+        try:
+            self._end_s3_outages()
+        except Exception as e:
+            self.log.warning(f"Could not clean up S3 outage experiments: {e}")
+        super().tearDown()
 
     # ------------------------------------------------------------------
     # Shared chaos helpers
@@ -198,6 +221,37 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
             f"Fusion infrastructure still present after {timeout}s: "
             f"accelerators={last[0]} asgs={last[1]} guest_volumes={last[2]}")
         return False
+
+    def _resolve_fusion_accelerator_subnets(self, timeout=None, poll_interval=15):
+        """Fusion-accelerator-node subnet IDs for this cluster, retrying on empty.
+
+        Mirrors fusion_s3_upload_resilience_test.py's
+        FusionS3ConnectivityResilienceTest._accelerator_subnet_resolver: accelerator
+        nodes only appear once the rebalance has actually started spinning up ASGs, so
+        the first attempt right after triggering a rebalance can legitimately come back
+        empty. That version retries inside a background injector loop gated on a
+        threading.Event; this one is called once from a single linear test, so it is a
+        plain bounded poll instead. Returns [] (never raises) if still empty after the
+        retry window — the caller asserts on that.
+        """
+        timeout = timeout if timeout is not None else int(
+            self.input.param("accelerator_subnet_resolve_timeout", 120))
+        deadline = time.time() + timeout
+        subnet_ids = self.fusion_aws_util.get_subnet_ids_for_cluster_nodes(
+            self.cluster.id, node_role="fusion-accelerator")
+        while not subnet_ids and time.time() < deadline:
+            self.log.info(
+                f"No fusion-accelerator-node subnets yet for cluster {self.cluster.id} "
+                f"— retrying (up to {timeout}s, accelerators may not have registered "
+                f"their subnet yet)")
+            time.sleep(poll_interval)
+            subnet_ids = self.fusion_aws_util.get_subnet_ids_for_cluster_nodes(
+                self.cluster.id, node_role="fusion-accelerator")
+        if not subnet_ids:
+            self.log.warning(
+                f"No fusion-accelerator-node subnets resolved for cluster "
+                f"{self.cluster.id} within {timeout}s")
+        return subnet_ids
 
     def _wait_for_instances_terminated(self, instance_ids, timeout, poll_interval=15):
         """Wait until none of `instance_ids` is a running accelerator. Returns a bool.
@@ -1917,5 +1971,632 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                         f"abandoning a fusion plan must release the log file leases, not "
                         f"delete the log store")
                 self._run_read_workload("after the DCP fallback")
+
+        self._assert_no_stage_issues()
+
+    # ------------------------------------------------------------------
+    # S3 connectivity outages (AWS FIS aws:network:disrupt-connectivity, scope=s3)
+    # ------------------------------------------------------------------
+    #
+    # Shared by the four test_s3_disrupt_* tests below. FIS implements the fault by cloning
+    # each target subnet's network ACL, adding deny rules for the regional S3 endpoint
+    # (the clone is tagged managedByFIS=true), associating the clone for the experiment's
+    # ISO-8601 duration, then re-associating the original. Three things make that fragile
+    # enough to need dedicated plumbing rather than a bare start_experiment():
+    #
+    #   1. start_experiment() returns while the experiment is still 'initiating'. The ACL
+    #      swap lands some seconds to a minute later, and an experiment whose role lacks a
+    #      permission goes straight to 'failed' without ever blocking anything. A test that
+    #      does not wait for 'running' can therefore pass with no fault injected at all.
+    #   2. The fault is per SUBNET, not per instance. Accelerators and KV nodes commonly
+    #      share subnets, so the blast radius is logged explicitly — an "accelerator S3
+    #      outage" may also be a KV-node upload outage.
+    #   3. If the test dies mid-window, the parent tearDown restores topology with a
+    #      rebalance — which would run with S3 still blocked. _end_s3_outages() therefore
+    #      runs in each test's finally AND first thing in tearDown, and verifies FIS really
+    #      put the original ACLs back.
+
+    _FIS_TERMINAL_STATES = ("completed", "stopped", "failed", "cancelled")
+
+    def _s3_outage_subnets(self, role):
+        """Subnets hosting this cluster's `role` nodes (couchbase | fusion-accelerator)."""
+        if role == "fusion-accelerator":
+            return self._resolve_fusion_accelerator_subnets()
+        return self.fusion_aws_util.get_subnet_ids_for_cluster_nodes(
+            self.cluster.id, node_role=role)
+
+    def _log_s3_outage_blast_radius(self, target_role, target_subnets, label):
+        """Record which OTHER node role shares the targeted subnets. Returns the overlap."""
+        other_role = ("couchbase" if target_role == "fusion-accelerator"
+                      else "fusion-accelerator")
+        other = set(self.fusion_aws_util.get_subnet_ids_for_cluster_nodes(
+            self.cluster.id, node_role=other_role))
+        shared = sorted(other & set(target_subnets))
+        if shared:
+            self._record_issue(
+                f"{label}: S3 outage blast radius (informational)",
+                f"the FIS fault is applied per subnet and {other_role} nodes share "
+                f"{shared} with the targeted {target_role} nodes, so they lose S3 for the "
+                f"same window. Read every outcome below with that in mind.",
+                severity="INFO")
+        else:
+            self.log.info(
+                f"[{label}] targeted {target_role} subnets {sorted(target_subnets)} are "
+                f"not shared with any {other_role} node")
+        return shared
+
+    def _fis_status(self, experiment_id):
+        """Lower-cased FIS experiment status plus its reason, or (None, error)."""
+        try:
+            info = self.fusion_aws_util.fis.get_experiment_status(experiment_id)
+        except Exception as e:
+            return None, f"get_experiment failed: {e}"
+        state = info.get("state") or {}
+        reason = state.get("reason") if isinstance(state, dict) else None
+        return str(info.get("status", "")).lower(), reason
+
+    def _start_s3_outage(self, subnet_ids, duration_minutes, label):
+        """Create and start an S3 connectivity disruption; return once it is ACTIVE.
+
+        Registers the template/experiment with _end_s3_outages before anything can fail, so
+        a test that dies mid-window still cleans up. Asserts the experiment reached
+        'running' (or already finished a very short window cleanly) within
+        `s3_disrupt_start_timeout`; an experiment that went to 'failed' never blocked
+        anything and the test would otherwise pass on a fault that never happened.
+
+        Returns the experiment ID.
+        """
+        duration = f"PT{int(duration_minutes)}M"
+        name = (f"fusion-s3-{label.lower().replace(' ', '-')}-{self.cluster.id[:8]}-"
+                f"{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}")[:64]
+        record = {"label": label, "subnets": list(subnet_ids),
+                  "template": None, "experiment": None}
+        self._s3_outages.append(record)
+        record["template"] = (
+            self.fusion_aws_util.fis.create_s3_connectivity_disruption_experiment_for_subnets(
+                experiment_name=name, subnet_ids=list(subnet_ids), duration=duration,
+                tags={"couchbase-cloud-cluster-id": self.cluster.id,
+                      "Purpose": "fusion-s3-connectivity-chaos"}))
+        record["experiment"] = self.fusion_aws_util.fis.start_experiment(record["template"])
+        self.log.info(
+            f"[{label}] started S3 outage {record['experiment']} (template "
+            f"{record['template']}) on {sorted(subnet_ids)} for {duration}")
+
+        start_timeout = int(self.input.param("s3_disrupt_start_timeout", 300))
+        deadline = time.time() + start_timeout
+        status, reason = None, None
+        while time.time() < deadline:
+            status, reason = self._fis_status(record["experiment"])
+            if status == "running":
+                self.log.info(f"[{label}] S3 outage {record['experiment']} is running")
+                return record["experiment"]
+            if status == "completed":
+                self.log.warning(
+                    f"[{label}] S3 outage {record['experiment']} completed before it was "
+                    f"seen running — only possible for a very short window")
+                return record["experiment"]
+            if status in self._FIS_TERMINAL_STATES:
+                break
+            time.sleep(5)
+        self.fail(
+            f"[{label}] FIS experiment {record['experiment']} never became active "
+            f"(last status={status}, reason={reason}) within {start_timeout}s — no S3 "
+            f"connectivity was disrupted, so nothing after this point would mean anything. "
+            f"A 'failed' status here is usually the FIS role missing ec2:*NetworkAcl* "
+            f"permissions.")
+
+    def _handoff_snapshot(self):
+        """(accelerator_ids, volumes_on_accelerators, volumes_on_kv_nodes) right now."""
+        accel_ids = {i.get("InstanceId") for i in
+                     self._list_accelerator_instances_by_tag(log="S3OutageWatch")}
+        kv_ids = self._cluster_instance_ids() - accel_ids
+        on_accel, on_kv = set(), set()
+        for inst, vols in self._guest_volumes_by_instance().items():
+            if inst in accel_ids:
+                on_accel.update(v for v in vols if v)
+            elif inst in kv_ids:
+                on_kv.update(v for v in vols if v)
+        return accel_ids, on_accel, on_kv
+
+    def _download_in_flight(self, rebalance_task):
+        """True while accelerators are up and not every shard has reached a KV node."""
+        if rebalance_task.state in self._FAILED_STATES or \
+                rebalance_task.state == "healthy":
+            return False
+        accel_ids, on_accel, _ = self._handoff_snapshot()
+        # No volume attached anywhere yet = download has not even started; still "before
+        # the shard is in place", which is what the outage has to precede.
+        return bool(accel_ids) and (bool(on_accel) or
+                                    not self._list_accelerator_volumes(guest_only=True))
+
+    def _watch_s3_outage(self, experiment_id, rebalance_task, label, duration_minutes):
+        """Poll until the outage ends, logging hand-off progress. Returns a summary dict.
+
+        Asserts the experiment finished 'completed' — 'failed' means FIS aborted part way
+        (often while restoring the ACL), 'stopped' that something else ended it early.
+        """
+        timeout = int(duration_minutes) * 60 + int(
+            self.input.param("s3_disrupt_end_grace", 600))
+        deadline = time.time() + timeout
+        started = time.time()
+        kv_at_start = (self._handoff_snapshot()[2] if rebalance_task is not None
+                       else set())
+        summary = {"rebalance_failed_during": None, "handed_off_during": set(),
+                   "status": None, "reason": None}
+        while time.time() < deadline:
+            status, reason = self._fis_status(experiment_id)
+            summary["status"], summary["reason"] = status, reason
+            if status in self._FIS_TERMINAL_STATES:
+                break
+            if rebalance_task is not None:
+                if rebalance_task.state in self._FAILED_STATES and \
+                        summary["rebalance_failed_during"] is None:
+                    summary["rebalance_failed_during"] = rebalance_task.state
+                accel_ids, on_accel, on_kv = self._handoff_snapshot()
+                summary["handed_off_during"] |= (on_kv - kv_at_start)
+                self.log.info(
+                    f"[{label}] outage {time.time() - started:.0f}s/"
+                    f"{int(duration_minutes) * 60}s status={status} "
+                    f"accelerators={len(accel_ids)} on_accelerators={len(on_accel)} "
+                    f"on_kv={len(on_kv)} task_state={rebalance_task.state}")
+            if self._budget_exhausted(f"{label} outage watch"):
+                break
+            time.sleep(30)
+        self.assertEqual(
+            summary["status"], "completed",
+            f"[{label}] FIS experiment {experiment_id} ended as {summary['status']} "
+            f"(reason={summary['reason']}) instead of 'completed' after {timeout}s — the "
+            f"outage was cut short or FIS could not restore the subnet ACLs")
+        if summary["handed_off_during"]:
+            self._record_issue(
+                f"{label}: shards handed off while S3 was unreachable (informational)",
+                f"{sorted(summary['handed_off_during'])} reached a KV node during the "
+                f"outage — their download had already finished before it began",
+                severity="INFO")
+        return summary
+
+    def _end_s3_outages(self):
+        """Stop every outage this test started, delete its template, verify the ACLs.
+
+        Idempotent and never raises: runs in each test's finally and again in tearDown.
+        A subnet still on an FIS-managed ACL afterwards is recorded as an ERROR — it would
+        silently break every later test that shares the subnet.
+        """
+        outages, self._s3_outages = list(self._s3_outages), []
+        subnets = set()
+        for rec in outages:
+            subnets.update(rec["subnets"])
+            exp, tpl = rec.get("experiment"), rec.get("template")
+            if exp:
+                status, _ = self._fis_status(exp)
+                if status not in self._FIS_TERMINAL_STATES:
+                    try:
+                        self.fusion_aws_util.fis.stop_experiment(exp)
+                        self.fusion_aws_util.fis.wait_for_experiment_completion(
+                            exp, timeout=300, poll_interval=10)
+                    except Exception as e:
+                        self.log.warning(f"[{rec['label']}] could not stop {exp}: {e}")
+            if tpl:
+                try:
+                    self.fusion_aws_util.fis.delete_experiment_template(tpl)
+                except Exception as e:
+                    self.log.warning(
+                        f"[{rec['label']}] could not delete FIS template {tpl}: {e}")
+        if not subnets:
+            return
+        deadline = time.time() + int(self.input.param("nacl_restore_timeout", 300))
+        leftover = {}
+        while time.time() < deadline:
+            try:
+                leftover = self.fusion_aws_util.ec2.get_fis_managed_nacl_subnets(sorted(subnets))
+            except Exception as e:
+                self.log.warning(f"Could not read subnet ACL associations: {e}")
+                leftover = {}
+            if not leftover:
+                self.log.info(f"Original network ACLs restored on {sorted(subnets)}")
+                return
+            time.sleep(15)
+        self._record_issue(
+            "S3 outage cleanup: subnet ACL not restored",
+            f"{leftover} are still associated with an FIS-managed (managedByFIS=true) ACL "
+            f"after every experiment ended — S3 is still blocked on those subnets. "
+            f"Re-associate the original ACL by hand before running anything else there.")
+
+    def _fusion_pending_upload_bytes(self):
+        """Sum of snapshotPendingBytes over every node and bucket, or None if unreadable."""
+        try:
+            self.fusion_monitor.set_admin_credentials(self.cluster)
+            ok, content = FusionRestAPI(self.cluster.master).get_fusion_status()
+        except Exception as e:
+            self.log.warning(f"Could not read fusion status: {e}")
+            return None
+        if not ok:
+            return None
+        return sum(
+            (bucket_stats or {}).get("snapshotPendingBytes", 0)
+            for node_stats in ((content or {}).get("nodes") or {}).values()
+            for bucket_stats in ((node_stats or {}).get("buckets") or {}).values())
+
+    def _settle_after_s3_outage(self, rebalance_task, label, tolerate_failure):
+        """Wait out the rebalance and the CP after an outage, honouring self._hung."""
+        if rebalance_task is None:
+            return
+        if self._hung:
+            self.log.warning(f"[{label}] skipping the rebalance wait: {self._hung}")
+        else:
+            try:
+                self.wait_for_rebalances([rebalance_task])
+            except Exception as e:
+                if not tolerate_failure:
+                    self._record_issue(
+                        f"{label}: rebalance did not complete",
+                        f"the rebalance failed after a bounded S3 outage that FIS "
+                        f"restored: {e}")
+                else:
+                    self.log.warning(f"[{label}] rebalance did not complete cleanly: {e}")
+        CapellaAPI.wait_until_done(self.pod, self.tenant, self.cluster.id, timeout=1800)
+
+    def _run_s3_outage_during_download(self, tag, windows, expect_recovery=True):
+        """Driver for the accelerator-subnet (download path) S3 outage tests.
+
+        :param tag: stage prefix, e.g. "Chaos SD"
+        :param windows: [(duration_minutes, gap_seconds_after), ...] — one entry per outage
+        :param expect_recovery: True -> the SAME download must resume and hydration must
+            complete. False -> the outage is allowed to push the CP onto the DCP path or a
+            clean failure; only a hang, leftover infrastructure or unreadable data fail.
+        """
+        self._enable_fusion_feature_flags(self.tenant, self.cluster.id)
+        self._ensure_fusion_state(self.tenant, self.cluster, "enabled")
+        self._apply_fusion_config_from_params()
+        self._apply_fusion_sync_threshold()
+        s3_bucket_name, _ = self._capture_s3_log_store_baseline()
+        self._load_above_threshold()
+
+        if not self._pause_migration():
+            self.log.warning(
+                "Could not freeze background migration — the fault still lands during "
+                "download, but the aftermath will be harder to observe")
+
+        # Initialised up front: a soft-failed stage must leave later stages something to
+        # test against rather than a NameError (see _stage).
+        rebalance_task = None
+        subnet_ids = []
+        injected = 0
+        try:
+            rebalance_task = self._trigger_rebalance()
+            self.sleep(30, "Wait for the rebalance to start")
+
+            with self._stage(f"{tag}1: accelerators downloading, resolve their subnets"):
+                instances = self._poll_until_accelerators_appear(rebalance_task)
+                self.assertGreater(
+                    len(instances), 0,
+                    "No accelerators launched — the rebalance took the DCP path, so there "
+                    "is no download for an S3 outage to interrupt. Check "
+                    "fusion_threshold_gib against the data loaded.")
+                subnet_ids = self._s3_outage_subnets("fusion-accelerator")
+                self.assertTrue(
+                    subnet_ids,
+                    f"No fusion-accelerator subnet resolved for cluster {self.cluster.id} "
+                    f"— nothing for the FIS experiment to target")
+                self._log_s3_outage_blast_radius("fusion-accelerator", subnet_ids, tag)
+
+            for idx, (minutes, gap) in enumerate(windows, start=1):
+                if not subnet_ids:
+                    break
+                stage = f"{tag}2.{idx}: S3 outage {idx}/{len(windows)} ({minutes}m)"
+                with self._stage(stage):
+                    if not self._download_in_flight(rebalance_task):
+                        if idx == 1:
+                            self.fail(
+                                "Every shard was already in place (or the rebalance had "
+                                "ended) before the first outage — the fault would land on "
+                                "nothing. Raise create_end or lower "
+                                "fusion_min_split_size_gb so the download lasts longer.")
+                        self._record_issue(
+                            f"{stage} (informational)",
+                            f"download finished after {injected} outage(s); the remaining "
+                            f"{len(windows) - idx + 1} window(s) were not injected",
+                            severity="INFO")
+                        break
+                    exp = self._start_s3_outage(subnet_ids, minutes, stage)
+                    injected += 1
+                    summary = self._watch_s3_outage(exp, rebalance_task, stage, minutes)
+                    if expect_recovery and summary["rebalance_failed_during"]:
+                        self._record_issue(
+                            stage,
+                            f"the rebalance went {summary['rebalance_failed_during']} while "
+                            f"S3 was unreachable for a bounded {minutes}m — a transient "
+                            f"outage should stall the download, not fail the rebalance")
+                if gap and idx < len(windows):
+                    self.sleep(gap, f"S3 reachable between outage {idx} and {idx + 1}")
+
+            if injected and expect_recovery:
+                with self._stage(f"{tag}3: download recovers and hydration completes"):
+                    self.assertNotIn(
+                        rebalance_task.state, self._FAILED_STATES,
+                        f"Rebalance is {rebalance_task.state} after S3 connectivity was "
+                        f"restored")
+                    hydrated = self.cp_monitor.monitor_fusion_guest_volumes(
+                        self.tenant, self.cluster, rebalance_task,
+                        self.fusion_monitor, {},
+                        wait_for_hydration_complete=True,
+                        timeout=self.hydration_timeout,
+                        find_master_func=self.find_master)
+                    self.assertTrue(
+                        hydrated,
+                        f"Guest volume hydration did not complete within "
+                        f"{self.hydration_timeout}s of S3 connectivity being restored "
+                        f"after {injected} outage(s) — the download did not resume")
+            elif injected:
+                with self._stage(f"{tag}3: CP reacts — recovers, falls back or fails "
+                                 f"cleanly"):
+                    # 7200 by default: the CP kept the accelerators up for ~66-68 min
+                    # after S3 returned before abandoning the fusion path, so 3600
+                    # misread that as a hang.
+                    recovery_timeout = int(self.input.param(
+                        "s3_outage_recovery_timeout", 7200))
+                    outcome = self._wait_for_rebalance_outcome(
+                        rebalance_task, recovery_timeout, tag)
+                    self.assertIsNotNone(
+                        outcome,
+                        f"{recovery_timeout}s after S3 came back the accelerators are "
+                        f"still up and the rebalance is neither healthy nor failed — "
+                        f"the CP is stuck on a plan it can no longer complete")
+                    self._record_issue(f"{tag}3: outcome (informational)", outcome,
+                                       severity="INFO")
+        finally:
+            self._end_s3_outages()
+            self._restore_migration_rate_limit()
+
+        self._settle_after_s3_outage(rebalance_task, tag,
+                                     tolerate_failure=not expect_recovery)
+
+        if expect_recovery:
+            with self._stage(f"{tag}4: teardown clean and data intact after the outage"):
+                self._validate_teardown(s3_bucket_name)
+        else:
+            with self._stage(f"{tag}4: no orphaned infrastructure"):
+                self.assertTrue(
+                    self._wait_for_no_fusion_infra(),
+                    "Accelerators, ASGs or guest volumes remain after the S3 outage")
+            with self._stage(f"{tag}5: data readable after the outage"):
+                self._run_read_workload(f"after {tag} S3 outage")
+
+        self._assert_no_stage_issues()
+
+    def _wait_for_rebalance_outcome(self, rebalance_task, timeout, label):
+        """Poll for the first terminal-ish outcome; return a description or None (hung)."""
+        deadline = time.time() + timeout
+        start = time.time()
+        while time.time() < deadline:
+            elapsed = time.time() - start
+            if rebalance_task.state in self._FAILED_STATES:
+                return f"clean failure after {elapsed:.0f}s ({rebalance_task.state})"
+            if rebalance_task.state == "healthy":
+                return f"rebalance completed after {elapsed:.0f}s"
+            accel = self._list_accelerator_instances_by_tag(log=f"{label}Outcome")
+            if not accel:
+                return (f"accelerator fleet torn down after {elapsed:.0f}s with the "
+                        f"rebalance still running — the CP abandoned the fusion path")
+            if self._budget_exhausted(f"{label} outcome watch"):
+                break
+            time.sleep(60)
+        self._hung = (f"no rebalance outcome within {timeout}s of S3 connectivity being "
+                      f"restored")
+        return None
+
+    # ------------------------------------------------------------------
+    # B: S3 connectivity disrupted mid-download (FIS network fault)
+    # ------------------------------------------------------------------
+
+    def test_s3_disrupt_during_download(self):
+        """
+        Cut the accelerators' path to S3 for one bounded window while a shard is
+        downloading, and assert the SAME download resumes and completes once FIS restores
+        connectivity.
+
+        STAGE_TEST_MATRIX §Negative, boundary B: "S3 object deleted / network disrupted
+        mid-download". Distinct from the other Boundary-B faults in this file:
+          * test_accelerator_volume_detached_during_download — local-storage fault;
+          * test_download_rate_limit_expires_lease_falls_back_to_dcp — slow-trickle
+            config fault whose expected outcome is a DCP fallback.
+        This one is a hard, S3-scoped, time-bounded outage (see the plumbing notes above
+        _start_s3_outage). Connectivity genuinely comes back, so the plan is expected to
+        survive: stall, resume, hydrate, tear down cleanly.
+
+        Stability guards (each one closes a way this test used to be able to pass with no
+        fault injected): the outage must be seen 'running', a download must still be in
+        flight when it starts, the experiment must end 'completed', and the subnets'
+        original ACLs must be back before the test moves on.
+        """
+        self._run_s3_outage_during_download(
+            "Chaos SD",
+            [(int(self.input.param("s3_disrupt_duration_minutes", 10)), 0)])
+
+    def test_s3_disrupt_flapping_during_download(self):
+        """
+        Repeated short S3 outages mid-download: the download must survive each one.
+
+        A single long outage exercises one stall-and-resume. Real S3 brown-outs flap, and
+        each flap is a separate retry/back-off cycle in the accelerator agent — the case
+        where a retry counter that never resets, or a back-off that grows past the
+        remaining window, turns a series of survivable blips into a failed download.
+
+        `s3_flap_cycles` outages of `s3_flap_duration_minutes` each, separated by
+        `s3_flap_gap_seconds` of normal connectivity. Each window is only injected while a
+        download is still in flight; if the download finishes early the remaining windows
+        are recorded as not injected (the first one is mandatory — see
+        _run_s3_outage_during_download).
+        """
+        cycles = int(self.input.param("s3_flap_cycles", 3))
+        minutes = int(self.input.param("s3_flap_duration_minutes", 3))
+        gap = int(self.input.param("s3_flap_gap_seconds", 120))
+        self._run_s3_outage_during_download(
+            "Chaos SF", [(minutes, gap)] * cycles)
+
+    def test_s3_disrupt_outlasts_lease_during_download(self):
+        """
+        S3 outage mid-download that lasts longer than the log-file lease.
+
+        The bounded-outage tests above assume the plan is still valid when S3 comes back.
+        Here the outage is sized past `fusion_lease_seconds` (the CBS log-file lease handed
+        out at prepareRebalance, one hour by default), so by the time connectivity returns
+        the leases the plan was built on may have been released — the same hazard
+        test_download_rate_limit_expires_lease_falls_back_to_dcp reaches by throttling.
+
+        What the product should do once S3 is back is not pinned down in ACCELERATION.md
+        (renew and continue vs. abandon for DCP), so both are accepted and recorded, as is
+        a clean failure. What is NOT accepted: the CP sitting forever on a plan it cannot
+        finish (no outcome within `s3_outage_recovery_timeout`), leftover accelerators /
+        ASGs / guest volumes, or unreadable data afterwards.
+
+        The conf sizes s3_disrupt_duration_minutes to lease + 10 minutes; the guard below
+        refuses to run a window that could not outlast the lease.
+        """
+        lease_secs = int(self.input.param("fusion_lease_seconds", 3600))
+        minutes = int(self.input.param("s3_disrupt_duration_minutes",
+                                       lease_secs // 60 + 10))
+        if minutes * 60 <= lease_secs:
+            self.fail(
+                f"s3_disrupt_duration_minutes={minutes} does not outlast the "
+                f"{lease_secs}s lease — this test would just repeat "
+                f"test_s3_disrupt_during_download")
+        self._run_s3_outage_during_download(
+            "Chaos SL", [(minutes, 0)], expect_recovery=False)
+
+    # ------------------------------------------------------------------
+    # A: S3 unreachable from the KV nodes across the rebalance start (upload path)
+    # ------------------------------------------------------------------
+
+    def test_s3_disrupt_kv_uploads_across_rebalance_start(self):
+        """
+        Block S3 for the KV-node subnets, keep writing, trigger a rebalance inside the
+        outage, and assert the uploader catches up and the cluster stays usable.
+
+        The download-path tests above fault the accelerators. This faults the other side
+        of the log store: the KV nodes' uploader, at the moment a fusion rebalance needs
+        the log store to be current (prepareRebalance plans from what S3 holds). Writes
+        made during the outage cannot reach S3, so `snapshotPendingBytes` (fusion status
+        API) has to grow and then drain once FIS restores connectivity — the direct
+        evidence that the uploader buffered and retried rather than dropping data.
+
+        Stages:
+          SU1 resolve KV subnets, start the outage, record pending bytes
+          SU2 write `outage_write_items` new docs per collection while S3 is unreachable
+          SU3 trigger the rebalance mid-outage and watch until FIS ends the outage
+          SU4 pending upload bytes drain to <= `pending_drain_threshold_bytes` within
+              `upload_catchup_timeout` of connectivity returning
+          SU5 the rebalance completes; if it failed cleanly during the outage, a
+              recovery rebalance must succeed (the cluster must not be wedged)
+          SU6 no orphaned fusion infrastructure, and the docs written during the outage
+              are readable
+
+        Accepted rebalance behaviour while S3 is down: wait it out, take the DCP path, or
+        fail cleanly. Not accepted: data written during the outage being lost, the
+        uploader never catching up, or the cluster refusing a later rebalance.
+        """
+        self._enable_fusion_feature_flags(self.tenant, self.cluster.id)
+        self._ensure_fusion_state(self.tenant, self.cluster, "enabled")
+        self._apply_fusion_config_from_params()
+        self._apply_fusion_sync_threshold()
+        s3_bucket_name, _ = self._capture_s3_log_store_baseline()
+        self._load_above_threshold()
+
+        tag = "Chaos SU"
+        minutes = int(self.input.param("s3_disrupt_duration_minutes", 15))
+        create_end = int(self.input.param("create_end", 20_000_000))
+        outage_items = int(self.input.param("outage_write_items", 500_000))
+        rebalance_task = None
+        pending_before = None
+        injected = False
+        rebalance_failed_during = None
+        try:
+            with self._stage(f"{tag}1: S3 outage on the KV-node subnets"):
+                subnet_ids = self._s3_outage_subnets("couchbase")
+                self.assertTrue(
+                    subnet_ids,
+                    f"No KV-node subnet resolved for cluster {self.cluster.id}")
+                self._log_s3_outage_blast_radius("couchbase", subnet_ids, tag)
+                pending_before = self._fusion_pending_upload_bytes()
+                exp = self._start_s3_outage(subnet_ids, minutes, f"{tag}1")
+                injected = True
+                self.log.info(f"Pending upload bytes at outage start: {pending_before}")
+
+            if injected:
+                with self._stage(f"{tag}2: writes land while S3 is unreachable"):
+                    self._load_data(
+                        self.cluster, create_start=create_end,
+                        create_end=create_end + outage_items, wait_for_load=True)
+                    pending_mid = self._fusion_pending_upload_bytes()
+                    self.log.info(
+                        f"Pending upload bytes after {outage_items} writes per collection "
+                        f"during the outage: {pending_before} -> {pending_mid}")
+                    if pending_before is not None and pending_mid is not None \
+                            and pending_mid <= pending_before:
+                        self._record_issue(
+                            f"{tag}2: pending upload bytes did not grow (informational)",
+                            f"{pending_before} -> {pending_mid} although writes landed "
+                            f"while S3 was blocked — either the uploader had not yet "
+                            f"cycled or the outage did not cover its path",
+                            severity="WARNING")
+
+                with self._stage(f"{tag}3: rebalance triggered inside the outage"):
+                    rebalance_task = self._trigger_rebalance()
+                    summary = self._watch_s3_outage(exp, rebalance_task, f"{tag}3", minutes)
+                    rebalance_failed_during = summary["rebalance_failed_during"]
+                    if rebalance_failed_during:
+                        self._record_issue(
+                            f"{tag}3: rebalance failed during the outage (informational)",
+                            f"went {rebalance_failed_during} while the KV nodes could not "
+                            f"reach S3 — accepted if a later rebalance succeeds (SU5)",
+                            severity="INFO")
+        finally:
+            self._end_s3_outages()
+
+        if injected:
+            with self._stage(f"{tag}4: uploader catches up once S3 is back"):
+                threshold = int(self.input.param("pending_drain_threshold_bytes",
+                                                 64 * 1024 * 1024))
+                deadline = time.time() + int(self.input.param("upload_catchup_timeout",
+                                                              1800))
+                pending = None
+                while time.time() < deadline:
+                    pending = self._fusion_pending_upload_bytes()
+                    self.log.info(f"[{tag}4] pending upload bytes: {pending}")
+                    if pending is not None and pending <= threshold:
+                        break
+                    if self._budget_exhausted(f"{tag}4 upload catch-up"):
+                        break
+                    time.sleep(30)
+                self.assertTrue(
+                    pending is not None and pending <= threshold,
+                    f"snapshotPendingBytes still {pending} (> {threshold}) after S3 "
+                    f"connectivity was restored — the uploader did not catch up on what "
+                    f"was written during the outage")
+
+        if rebalance_task is not None:
+            self._settle_after_s3_outage(rebalance_task, tag, tolerate_failure=True)
+            with self._stage(f"{tag}5: cluster accepts a rebalance after the outage"):
+                if rebalance_task.state in self._FAILED_STATES or rebalance_failed_during:
+                    self._run_recovery_rebalance(s3_bucket_name, f"{tag}5")
+                else:
+                    self.assertEqual(
+                        rebalance_task.state, "healthy",
+                        f"Rebalance ended {rebalance_task.state} after the KV-node S3 "
+                        f"outage")
+
+        with self._stage(f"{tag}6: no orphans, outage-window writes readable"):
+            self.assertTrue(
+                self._wait_for_no_fusion_infra(),
+                "Accelerators, ASGs or guest volumes remain after the KV-node S3 outage")
+            if injected:
+                self._load_data(
+                    self.cluster, doc_ops=["read"], read_start=create_end,
+                    read_end=create_end + min(
+                        outage_items, int(self.input.param("read_workload_items",
+                                                           100000))),
+                    overRidePattern={"create": 0, "read": 100, "update": 0,
+                                     "delete": 0, "expiry": 0},
+                    wait_for_load=True)
 
         self._assert_no_stage_issues()

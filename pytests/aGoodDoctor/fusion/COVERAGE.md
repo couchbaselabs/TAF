@@ -208,6 +208,10 @@ hooks, or TB-scale / multi-region setups). Listed so the gap is explicit:
 | | | `test_accelerator_stopped_mid_download` | ✅ |
 | | | `test_accelerator_volume_detached_during_download` | ✅ |
 | | | `test_download_rate_limit_expires_lease_falls_back_to_dcp` | ✅ |
+| | | `test_s3_disrupt_during_download` | ✅ |
+| | | `test_s3_disrupt_flapping_during_download` | ✅ |
+| | | `test_s3_disrupt_outlasts_lease_during_download` | ✅ |
+| | | `test_s3_disrupt_kv_uploads_across_rebalance_start` | ✅ |
 | `fusion_fallback_test.py` | `FusionFallbackInstanceTypeTests` | `test_fallback_when_top_n_instance_types_unavailable` | ✅ |
 | | | `test_fallback_exhausts_all_arm_types_falls_back_to_x86` | ✅ |
 | | | `test_no_public_ip_on_accelerator_nodes` | ✅ |
@@ -229,6 +233,10 @@ hooks, or TB-scale / multi-region setups). Listed so the gap is explicit:
 | | | `test_accelerator_stopped_mid_download` | ✅ |
 | | | `test_accelerator_volume_detached_during_download` | ✅ |
 | | | `test_download_rate_limit_expires_lease_falls_back_to_dcp` | ✅ |
+| | | `test_s3_disrupt_during_download` | ✅ |
+| | | `test_s3_disrupt_flapping_during_download` | ✅ |
+| | | `test_s3_disrupt_outlasts_lease_during_download` | ✅ |
+| | | `test_s3_disrupt_kv_uploads_across_rebalance_start` | ✅ |
 
 ---
 
@@ -238,7 +246,8 @@ hooks, or TB-scale / multi-region setups). Listed so the gap is explicit:
 |---|---|---|---|
 | `fusion_fallback_test.py` | `FusionFallbackInstanceTypeTests` | `test_fallback_when_top_n_instance_types_unavailable` | ✅ |
 | | | `test_fallback_exhausts_all_arm_types_falls_back_to_x86` | ✅ |
-| *(no file yet)* | — | S3 unavailability (`aws:network:disrupt-connectivity`) | ⬜ |
+| `fusion_accelerator_chaos_test.py` | `FusionAcceleratorChaosTest` | S3 unavailability, deterministic single-rebalance faults (`aws:network:disrupt-connectivity`, scope=s3) — download path: `test_s3_disrupt_during_download` (one bounded outage on accelerator subnets), `test_s3_disrupt_flapping_during_download` (repeated short outages), `test_s3_disrupt_outlasts_lease_during_download` (outage longer than the 1h log-file lease); upload path: `test_s3_disrupt_kv_uploads_across_rebalance_start` (KV-node subnets, writes + rebalance inside the outage, `snapshotPendingBytes` must drain) | ✅ |
+| `fusion_s3_upload_resilience_test.py` | `FusionS3ConnectivityResilienceTest` | S3 unavailability, upload + download paths — `test_s3_connectivity_resilience_during_volume_scale` (same FIS action against Couchbase server-node subnets for the whole load, and against accelerator-node subnets during a scale-out; randomized intermittent windows over a long end-to-end soak — complementary to, not a duplicate of, the single-fault chaos test above) | ✅ |
 | *(no file yet)* | — | EBS Pause I/O (`aws:ebs:pause-volume-io`) | ⬜ |
 
 ---

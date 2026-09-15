@@ -196,7 +196,11 @@ the CP recovers, fails cleanly, or the safety invariant holds.
 | A→B | accelerator instance terminated mid-download | `test_accelerator_node_termination_resilience` (chaos) | ✅ |
 | A→B | accelerator instance STOPPED mid-download (stays an ASG member, fails health check) | `test_accelerator_stopped_mid_download` (chaos) | ✅ |
 | A | ASG can't launch (instance type unavailable) → fallback | `test_fallback_*` (fusion_fallback_test.py) | ✅ |
-| B | S3 object deleted / network disrupted mid-download | `test_s3_disrupt_during_download` (FIS network) | gap |
+| B | S3 network disrupted mid-download (one bounded outage) → same download resumes | `test_s3_disrupt_during_download` (chaos, FIS network) | ✅ |
+| B | S3 network flapping mid-download (repeated short outages) → download survives each | `test_s3_disrupt_flapping_during_download` (chaos, FIS network) | ✅ |
+| B | S3 outage mid-download longer than the log-file lease → recover / DCP fallback / clean failure, never a hang | `test_s3_disrupt_outlasts_lease_during_download` (chaos, FIS network) | ✅ — 70-minute outage; expensive, run deliberately |
+| B | S3 object deleted mid-download | — | gap — needs S3 delete on the CP-owned log-store bucket mid-plan; not covered by the FIS network tests |
+| A | KV nodes cannot reach S3 across rebalance start (upload path) → uploader catches up, cluster accepts a rebalance | `test_s3_disrupt_kv_uploads_across_rebalance_start` (chaos, FIS network) | ✅ |
 | B | download volume force-detached from its accelerator mid-download → re-attach or redeploy + retry | `test_accelerator_volume_detached_during_download` (chaos) | ✅ |
 | B | dp-accelerator agent crashes mid-download | `test_dp_accelerator_crash_during_download` | ⬜ — needs SSM on the accelerator (`pkill` over SSM). Whether the accelerator AMI runs the SSM agent with a permitting instance profile is untested; nothing in the suite establishes it |
 | B | S3 download throttled below the log-file lease TTL → leases expire mid-download → DCP fallback | `test_download_rate_limit_expires_lease_falls_back_to_dcp` (chaos) | ✅ — `accelerator.download.rateLimit` on the fusion support config; ~25 GiB at 2.5 MiB/s against a 1-hour lease |
@@ -216,11 +220,13 @@ the CP recovers, fails cleanly, or the safety invariant holds.
 | F | teardown before RebalanceInitiated → safety gate must REFUSE | `test_teardown_blocked_before_rebalance_initiated` | gap |
 
 **Implemented chaos suite.** `fusion_accelerator_chaos_test.py` /
-`conf/fusion/cloud/fusion_accelerator_chaos_test.conf` cover eight of these boundaries —
+`conf/fusion/cloud/fusion_accelerator_chaos_test.conf` cover twelve of these boundaries —
 four at the CP/CBS layer (C→D slot exhaustion, D aborted rebalance, E node removal, E
-memcached kill), three AWS-infrastructure faults (accelerator terminated, accelerator
-stopped, download volume force-detached from its accelerator) and one config-only fault (B
-download throttled past the log-file lease). It subclasses
+memcached kill), seven AWS-infrastructure faults (accelerator terminated, accelerator
+stopped, download volume force-detached from its accelerator, and four S3 outages via
+FIS `aws:network:disrupt-connectivity`: one bounded outage, flapping outages and a
+lease-outlasting outage mid-download, plus a KV-node upload outage across rebalance start) and one config-only fault (B download
+throttled past the log-file lease). It subclasses
 `FusionAcceleratorLifecycleTest`, so every `_validate_*` helper, the migration freeze/resume
 lever and the soft-fail `_stage` machinery are reused rather than reimplemented.
 
