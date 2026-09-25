@@ -5,7 +5,10 @@ Created on 15-Apr-2021
 '''
 import random
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+
+from paramiko.ssh_exception import SSHException
 
 from BucketLib.BucketOperations import BucketHelper
 from Jython_tasks.java_loader_tasks import SiriusCouchbaseLoader
@@ -163,8 +166,9 @@ class Murphy(BaseTestCase, OPD):
             if self.services_init:
                 for service in self.services_init.split("-"):
                     services.append(service.replace(":", ","))
-            self.task.rebalance(self.cluster, nodes_init, [], services=services*len(nodes_init),
-                                validate_bucket_ranking=False)
+            self.assertTrue(
+                self._setup_rebalance_in(nodes_init, services*len(nodes_init)),
+                "Step 1: rebalance-in of %d nodes failed" % len(nodes_init))
         self.available_servers = self.cluster.servers[len(self.cluster.nodes_in_cluster):]
         self.cluster_util.set_metadata_purge_interval(self.cluster.master,
                                                       interval=self.bucket_purge_interval)
@@ -220,6 +224,11 @@ class Murphy(BaseTestCase, OPD):
                             collection_name = self.collection_prefix + str(i)
                             collection_spec = {"name": collection_name}
                             CollectionUtils.create_collection_object(bucket, scope, collection_spec)
+
+        if self.input.param("total_collections", 0):
+            self.PrintStep("Step 2**: Top up buckets to %s collections"
+                           % self.input.param("total_collections", 0))
+            self.create_extra_collections(self.cluster)
 
         coll_id = self.input.param("collection_id", False)
         if coll_id and self.val_type == "siftBigANN":
@@ -299,11 +308,9 @@ class Murphy(BaseTestCase, OPD):
                                                  )})
 
             nodes = len(self.cluster.nodes_in_cluster)
-            reb_result = self.task.rebalance(
-                self.cluster,
-                self.servers[nodes:nodes+self.index_nodes], [],
-                services=["index,n1ql"]*self.index_nodes,
-                validate_bucket_ranking=False)
+            reb_result = self._setup_rebalance_in(
+                self.servers[nodes:nodes+self.index_nodes],
+                ["index,n1ql"]*self.index_nodes)
             self.assertTrue(reb_result, "Rebalance failed")
             self.available_servers = [servs for servs in self.available_servers
                                       if servs not in self.cluster.index_nodes]
@@ -374,8 +381,30 @@ class Murphy(BaseTestCase, OPD):
         self.stop_rebalance = self.input.param("pause_rebalance", False)
         self.log_query_failures = True
         JavaDocLoaderUtils(self.bucket_util, self.cluster_util)
+        if self.input.param("extra_collection_docs", 0):
+            self.PrintStep("Step 2***: Load docs into the extra collections")
+            self.load_extra_collections(self.cluster)
 
         self.log_setup_status("Hospital.Murphy", "complete", "setup")
+
+    def _setup_rebalance_in(self, nodes, services):
+        """
+        Rebalance-in used while building the cluster, retried
+        (setup_rebalance_retries, default 3). A single failed join aborts
+        the whole add, and RebalanceTask ejects the half-added nodes, so the
+        same list is simply tried again. Seen on large clusters: the joining
+        node restarts its 18091 listener while taking the cluster certs, and
+        the master's complete_join call lands in that window.
+        """
+        retries = int(self.input.param("setup_rebalance_retries", 3))
+        for attempt in range(1, retries + 1):
+            if self.task.rebalance(self.cluster, nodes, [], services=services,
+                                   validate_bucket_ranking=False):
+                return True
+            if attempt < retries:
+                self.sleep(60, "Rebalance-in of %d nodes failed (attempt %d/%d), "
+                               "retrying" % (len(nodes), attempt, retries))
+        return False
 
     def tearDown(self):
         for task in self.loader_tasks:
@@ -644,6 +673,7 @@ class Murphy(BaseTestCase, OPD):
             self.mutations = True
             self.mutation_th = threading.Thread(target=self.normal_mutations)
             self.mutation_th.start()
+        self.start_extra_collection_mutations(self.cluster)
 
     def test_rebalance(self):
         self.initial_setup()
@@ -1405,14 +1435,18 @@ class Murphy(BaseTestCase, OPD):
                 self.std_vbucket_dist = self.input.param("std_vbucket_dist", None)
                 std = self.std_vbucket_dist or 1.0
 
-                prev_failover_stats = self.bucket_util.get_failovers_logs(
-                    nodes, self.cluster.buckets)
+                # Failover logs and active/replica datasets are KV (cbstats)
+                # data; collecting them from index/query/... nodes crashes
+                # the cbstats parser. Same guard as Steps 11 and 13.
+                if service == "kv":
+                    prev_failover_stats = self.bucket_util.get_failovers_logs(
+                        nodes, self.cluster.buckets)
 
-                disk_replica_dataset, disk_active_dataset = self.bucket_util.\
-                    get_and_compare_active_replica_data_set_all(
-                        self.cluster.kv_nodes,
-                        self.cluster.buckets,
-                        path=None)
+                    disk_replica_dataset, disk_active_dataset = self.bucket_util.\
+                        get_and_compare_active_replica_data_set_all(
+                            self.cluster.kv_nodes,
+                            self.cluster.buckets,
+                            path=None)
 
                 self.rest = RestConnection(self.cluster.master)
                 self.nodes = self.cluster_util.get_nodes(self.cluster.master)
@@ -1423,8 +1457,9 @@ class Murphy(BaseTestCase, OPD):
                 for node in self.chosen:
                     failover_node = self.cluster_util.find_node_info(self.cluster.master, node)
                     node.id = failover_node.id
-                    success_failed_over = self.rest.fail_over(failover_node.id,
-                                                                   graceful=True)
+                    # Graceful failover is only supported for KV nodes.
+                    success_failed_over = self.rest.fail_over(
+                        failover_node.id, graceful=(service == "kv"))
                     self.success_failed_over = self.success_failed_over and success_failed_over
                     self.sleep(60, "Waiting for failover to finish and settle down cluster.")
                     self.assertTrue(self.rest.monitorRebalance(progress_count=50000), msg="Failover -> Rebalance failed")
@@ -1445,23 +1480,23 @@ class Murphy(BaseTestCase, OPD):
                 self.task.jython_task_manager.get_task_result(rebalance_task)
                 self.assertTrue(rebalance_task.result, "Rebalance Failed")
                 self.end_step_checks()
+                if service == "kv":
+                    self.bucket_util.compare_failovers_logs(
+                        self.cluster,
+                        prev_failover_stats,
+                        nodes,
+                        self.cluster.buckets)
 
-                self.bucket_util.compare_failovers_logs(
-                    self.cluster,
-                    prev_failover_stats,
-                    nodes,
-                    self.cluster.buckets)
-
-                self.bucket_util.data_analysis_active_replica_all(
-                    disk_active_dataset, disk_replica_dataset,
-                    self.cluster.kv_nodes,
-                    self.cluster.buckets, path=None)
-                self.bucket_util.vb_distribution_analysis(
-                    self.cluster,
-                    servers=self.cluster.kv_nodes,
-                    buckets=self.cluster.buckets,
-                    num_replicas=self.num_replicas,
-                    std=std)
+                    self.bucket_util.data_analysis_active_replica_all(
+                        disk_active_dataset, disk_replica_dataset,
+                        self.cluster.kv_nodes,
+                        self.cluster.buckets, path=None)
+                    self.bucket_util.vb_distribution_analysis(
+                        self.cluster,
+                        servers=self.cluster.kv_nodes,
+                        buckets=self.cluster.buckets,
+                        num_replicas=self.num_replicas,
+                        std=std)
 
                 # Take incremental backup and record timestamp for PITR
                 self.traditional_backup_and_record_timestamp_for_continuous_backup()
@@ -2000,10 +2035,43 @@ class Murphy(BaseTestCase, OPD):
         if msg:
             self.log.info("Checking for crashes/panics after {}".format(msg))
         self.print_stats(self.cluster)
-        result = self.check_coredump_exist(self.cluster.nodes_in_cluster)
+        result = self._check_coredump_parallel(self.cluster.nodes_in_cluster)
         self.assertFalse(
             result,
             "CRASH | CRITICAL | WARN messages found in cb_logs")
+
+    def _check_coredump_parallel(self, servers):
+        """
+        check_coredump_exist() scans nodes one after another (SSH, crash dir,
+        a grep per log pattern); on a 112-node cluster that is ~2.5h per
+        step. Each node's scan is independent, so run one scan per node on
+        coredump_check_workers threads (16; 1 = the old sequential scan).
+
+        A transient SSH failure on one node (e.g. paramiko "Unable to open
+        channel" over a long-haul link) used to abort the whole test after
+        hours of setup, so each node's scan is retried coredump_check_retries
+        times (3) before the error is raised.
+        """
+        workers = int(self.input.param("coredump_check_workers", 16))
+        retries = int(self.input.param("coredump_check_retries", 3))
+
+        def scan_node(server):
+            for attempt in range(1, retries + 1):
+                try:
+                    return self.check_coredump_exist([server])
+                except (SSHException, EOFError, OSError) as e:
+                    if attempt == retries:
+                        raise
+                    self.log.warning(
+                        "%s: crash scan failed (%s), retry %d/%d in 30s"
+                        % (server.ip, e, attempt, retries - 1))
+                    self.sleep(30)
+
+        if workers <= 1 or len(servers) <= 1:
+            return any([scan_node(server) for server in servers])
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(scan_node, servers))
+        return any(results)
 
     def test_30TB_10K_collections_cont_backup(self):
         self.initial_setup()

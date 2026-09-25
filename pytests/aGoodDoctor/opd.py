@@ -173,6 +173,267 @@ class OPD:
         for thread in threads:
             thread.join()
 
+    def create_extra_collections(self, cluster, buckets=None):
+        """
+        total_collections=N: top every bucket up to N user collections (e.g. 10000).
+
+        The extra collections are created on the server only; they are NOT
+        added to the bucket objects, so the doc loader, GSI/FTS/CBAS indexes,
+        query load and doc-count validation keep running on the workload's
+        collections exactly as without this flag. What the cluster gets is the
+        metadata of N collections under rebalance / failover / recovery.
+
+        Params:
+          total_collections       target user collections per bucket (0 = off)
+          extra_scopes            scopes the extra collections are spread over (10)
+          extra_collections_batch collections added per manifest update (500)
+          extra_collection_docs   docs loaded into each extra collection (0),
+                                  see load_extra_collections()
+        """
+        self.total_collections = int(self.input.param("total_collections", 0))
+        if self.total_collections <= 0:
+            return
+        extra_scopes = int(self.input.param("extra_scopes", 10))
+        batch_size = int(self.input.param("extra_collections_batch", 500))
+        rest = BucketHelper(cluster.master)
+        for bucket in buckets or cluster.buckets:
+            wanted = self._extra_collection_names(rest, bucket, extra_scopes)
+            self.log.info("%s: creating %d extra collections across %d scopes"
+                          % (bucket.name, len(wanted), extra_scopes))
+            start = time.time()
+            while wanted:
+                batch, wanted = wanted[:batch_size], wanted[batch_size:]
+                if not self._add_collections_via_manifest(rest, bucket, batch):
+                    self.log.warning("Bulk manifest update rejected, falling back "
+                                     "to one REST call per collection")
+                    self._add_collections_one_by_one(rest, bucket, batch + wanted)
+                    wanted = []
+                self.log.info("%s: %d collections, %d to go"
+                              % (bucket.name, self._user_collection_count(rest, bucket),
+                                 len(wanted)))
+            self.log.info("%s: extra collections created in %.0fs"
+                          % (bucket.name, time.time() - start))
+            self.validate_extra_collections(cluster, [bucket])
+
+    def validate_extra_collections(self, cluster, buckets=None):
+        if getattr(self, "total_collections", 0) <= 0:
+            return
+        rest = BucketHelper(cluster.master)
+        for bucket in buckets or cluster.buckets:
+            count = self._user_collection_count(rest, bucket)
+            self.assertTrue(count >= self.total_collections,
+                            "%s has %d user collections, expected %d"
+                            % (bucket.name, count, self.total_collections))
+            self.log.info("%s has %d user collections" % (bucket.name, count))
+
+    @staticmethod
+    def _get_manifest(rest, bucket):
+        status, manifest = rest.list_scope_collections(bucket.name)
+        if not status:
+            raise Exception("Unable to read manifest of %s: %s" % (bucket.name, manifest))
+        return manifest
+
+    def _user_collection_count(self, rest, bucket):
+        return sum(len(s["collections"])
+                   for s in self._get_manifest(rest, bucket)["scopes"]
+                   if s["name"] != CbServer.system_scope)
+
+    def _extra_collection_names(self, rest, bucket, extra_scopes):
+        """Missing (scope, collection) pairs; deterministic, so re-runs with
+        skip_init=True only create what is not there yet."""
+        manifest = self._get_manifest(rest, bucket)
+        present = {(s["name"], c["name"]) for s in manifest["scopes"]
+                   for c in s["collections"]}
+        workload = sum(1 for s, _ in present
+                       if s != CbServer.system_scope and not s.startswith("ExtraScope"))
+        n_extra = max(0, self.total_collections - workload)
+        names = [("ExtraScope%d" % (i % extra_scopes), "ExtraColl%d" % i)
+                 for i in range(n_extra)]
+        return [n for n in names if n not in present]
+
+    def _add_collections_via_manifest(self, rest, bucket, pairs):
+        """PUT .../scopes replaces the whole manifest, so start from the
+        current one and only ever add to it."""
+        manifest = self._get_manifest(rest, bucket)
+        before = sum(len(s["collections"]) for s in manifest["scopes"])
+        scopes = dict()
+        for s in manifest["scopes"]:
+            scopes[s["name"]] = [
+                {k: v for k, v in c.items() if k in ("name", "maxTTL", "history")}
+                for c in s["collections"]]
+        for scope, coll in pairs:
+            scopes.setdefault(scope, []).append({"name": coll})
+        body = {"scopes": [{"name": s, "collections": c} for s, c in scopes.items()]}
+        status, content = rest.import_collection_using_manifest(bucket.name,
+                                                                json.dumps(body))
+        if not status:
+            self.log.warning("Manifest PUT failed for %s: %s" % (bucket.name, content))
+            return False
+        if isinstance(content, dict) and content.get("uid"):
+            rest.wait_for_collections_warmup(bucket.name, content["uid"])
+        after = sum(len(s["collections"])
+                    for s in self._get_manifest(rest, bucket)["scopes"])
+        self.assertEqual(after, before + len(pairs),
+                         "Manifest update on %s: %d -> %d collections, expected +%d"
+                         % (bucket.name, before, after, len(pairs)))
+        return True
+
+    def _add_collections_one_by_one(self, rest, bucket, pairs):
+        present_scopes = {s["name"] for s in self._get_manifest(rest, bucket)["scopes"]}
+        for scope in sorted({s for s, _ in pairs} - present_scopes):
+            status, content = rest.create_scope(bucket.name, scope)
+            self.assertTrue(status, "Create scope %s failed: %s" % (scope, content))
+        for scope, coll in pairs:
+            status, content = rest.create_collection(bucket.name, scope,
+                                                     {"name": coll})
+            self.assertTrue(status, "Create collection %s.%s failed: %s"
+                            % (scope, coll, content))
+
+    def load_extra_collections(self, cluster, buckets=None):
+        """
+        extra_collection_docs=N: load N docs into every extra collection.
+
+        Uses the sirius DocLoader directly, extra_load_wave collections at a
+        time (each DocLoader worker holds one SDK client for its whole run, so
+        the wave also gets that many clients of its own). The generic
+        JavaDocLoaderUtils path is not used: it splits ops and counts expected
+        items per scope, which only works for the workload's own layout.
+
+        Params:
+          extra_collection_docs   docs per extra collection (0 = leave empty)
+          extra_load_wave         collections loaded concurrently (100)
+          extra_load_ops_rate     total ops/s for this load (default: ops_rate)
+          extra_value_type        doc type for the extra collections (SimpleValue).
+                                  They have no indexes or queries, and the DocLoader
+                                  builds a generator per task: Hotel's pre-builds
+                                  4096 docs' worth of fields (1-3s, tens of MB each),
+                                  SimpleValue is one 4K string.
+        """
+        docs = int(self.input.param("extra_collection_docs", 0))
+        if getattr(self, "total_collections", 0) <= 0 or docs <= 0:
+            return
+        wave = int(self.input.param("extra_load_wave", 100))
+        ops = int(self.input.param("extra_load_ops_rate",
+                                   self.input.param("ops_rate", 50000)))
+        for bucket in buckets or cluster.buckets:
+            colls = self._extra_collection_list(cluster, bucket)
+            if not getattr(self, "skip_init", False):
+                self.log.info("%s: loading %d docs into each of %d extra collections "
+                              "(%d at a time, %d ops/s)"
+                              % (bucket.name, docs, len(colls), wave, ops))
+                SiriusCouchbaseLoader.create_clients_in_pool(
+                    cluster.master, cluster.master.rest_username,
+                    cluster.master.rest_password, bucket.name, req_clients=wave)
+                start = time.time()
+                for i in range(0, len(colls), wave):
+                    batch = colls[i:i + wave]
+                    per_coll_ops = max(1, ops // len(batch))
+                    failed = self._run_extra_tasks([
+                        self._extra_loader(cluster, bucket, scope, coll, per_coll_ops,
+                                           create_percent=100,
+                                           create_start_index=0,
+                                           create_end_index=docs)
+                        for scope, coll in batch])
+                    self.assertFalse(failed, "Loading extra collections failed for %s"
+                                     % failed[:5])
+                    self.log.info("%s: extra collections loaded %d/%d (%.0fs)"
+                                  % (bucket.name, i + len(batch), len(colls),
+                                     time.time() - start))
+            # Bucket-level item validation compares against final_items
+            bucket.final_items = getattr(bucket, "final_items", 0) + docs * len(colls)
+
+    def start_extra_collection_mutations(self, cluster):
+        """
+        Background updates across all extra collections for as long as the
+        test's mutation phase runs (self.mutations), wave by wave.
+
+        Params:
+          extra_mutation_ops_rate total ops/s (5000; 0 = off)
+          extra_mutation_docs     docs updated per collection per pass
+                                  (default min(extra_collection_docs, 1000))
+        """
+        docs = int(self.input.param("extra_collection_docs", 0))
+        rate = int(self.input.param("extra_mutation_ops_rate", 5000))
+        if getattr(self, "total_collections", 0) <= 0 or docs <= 0 or rate <= 0:
+            return
+        self.extra_mutation_th = Thread(target=self._extra_mutation_loop,
+                                        args=(cluster, rate, docs),
+                                        name="extra_collection_mutations",
+                                        daemon=True)
+        self.extra_mutation_th.start()
+
+    def _extra_mutation_loop(self, cluster, rate, docs):
+        wave = int(self.input.param("extra_load_wave", 100))
+        upd_docs = int(self.input.param("extra_mutation_docs", min(docs, 1000)))
+        colls = {b.name: self._extra_collection_list(cluster, b) for b in cluster.buckets}
+
+        def running():
+            return getattr(self, "mutations", False) and not getattr(self, "stop_run", False)
+
+        sweep = 0
+        while running():
+            sweep += 1
+            start = time.time()
+            for bucket in cluster.buckets:
+                for i in range(0, len(colls[bucket.name]), wave):
+                    if not running():
+                        return
+                    batch = colls[bucket.name][i:i + wave]
+                    failed = self._run_extra_tasks([
+                        self._extra_loader(cluster, bucket, scope, coll,
+                                           max(1, rate // len(batch)), mutate=sweep,
+                                           update_percent=100,
+                                           update_start_index=0,
+                                           update_end_index=upd_docs)
+                        for scope, coll in batch])
+                    if failed:
+                        self.log.warning("Extra collection updates failed on %d "
+                                         "collections, e.g. %s" % (len(failed), failed[:3]))
+            self.log.info("Extra collection update pass %d done in %.0fs"
+                          % (sweep, time.time() - start))
+
+    def _extra_collection_list(self, cluster, bucket):
+        manifest = self._get_manifest(BucketHelper(cluster.master), bucket)
+        return [(s["name"], c["name"]) for s in manifest["scopes"]
+                if s["name"].startswith("ExtraScope") for c in s["collections"]]
+
+    def _extra_loader(self, cluster, bucket, scope, collection, ops, mutate=0, **op_ranges):
+        workload = bucket.loadDefn.get("collections_defn", [bucket.loadDefn])[0]
+        return SiriusCouchbaseLoader(
+            server_ip=cluster.master.ip, server_port=cluster.master.port,
+            username=cluster.master.rest_username,
+            password=cluster.master.rest_password,
+            bucket=bucket, scope_name=scope, collection_name=collection,
+            key_prefix=bucket.loadDefn.get("key_prefix", "test_docs-"),
+            key_size=bucket.loadDefn.get("key_size", 20),
+            key_type=bucket.loadDefn.get("key_type", "SimpleKey"),
+            doc_size=workload.get("doc_size", 256),
+            value_type=self.input.param("extra_value_type", "SimpleValue"),
+            model=bucket.loadDefn.get("model", "Hotel"),
+            mockVector=bucket.loadDefn.get("mockVector", False),
+            dim=workload.get("dim", 128),
+            base64=bucket.loadDefn.get("base64", False),
+            process_concurrency=1, ops=ops, mutate=mutate,
+            suppress_error_table=True, track_failures=False,
+            stall_timeout=-1, **op_ranges)
+
+    @staticmethod
+    def _run_extra_tasks(tasks):
+        """Start every task, then wait for all. Returns failed collections."""
+        tm = JavaDocLoaderUtils.doc_loading_tm
+        failed, started = list(), list()
+        for task in tasks:
+            result, _ = task.create_doc_load_task()
+            if not result:
+                failed.append(task.collection)
+                continue
+            tm.add_new_task(task)
+            started.append(task)
+        for task in started:
+            if not tm.get_task_result(task):
+                failed.append(task.collection)
+        return failed
+
     def create_sdk_client_pool(self, cluster, buckets, req_clients_per_bucket=1):
         for bucket in buckets:
             # self.log.info("Using SDK endpoint %s" % cluster.master.ip)
