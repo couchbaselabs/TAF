@@ -5153,8 +5153,9 @@ class RemoteMachineShellConnection:
         :param size: Size of disk space to fill up, in MB
         :return: Output and error message from filling up the disk.
         """
-        count = (size * 1024 * 1024) / 512
-        command = "dd if=/dev/zero of={0}/disk-quota.ext3 count={1}; df -Thl".format(location, count)
+        # bs=1M keeps a multi-GB fill inside execute_command's timeout
+        command = "dd if=/dev/zero of={0}/disk-quota.ext3 bs=1M count={1}; " \
+                  "df -Thl".format(location, int(size))
         output, error = self.execute_command(command)
         return output, error
 
