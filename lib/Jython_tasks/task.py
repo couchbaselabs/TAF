@@ -8166,8 +8166,13 @@ class FailoverTask(Task):
             global_vars.cluster_util.set_network_delay_between_nodes(
                 self.network_delay_between_nodes, "enable")
 
+        # Unsafe (quorum loss) failover can include already failed over nodes
+        # (MB-45110). They are still chronicle peers and must be sent to
+        # ns_server, else it tries to keep them in the quorum.
+        cluster_nodes = self.cluster_util.get_nodes(
+            self.cluster.master, inactive_failed=self.allow_unsafe)
         for server in self.to_failover:
-            for node in self.cluster_util.get_nodes(self.cluster.master):
+            for node in cluster_nodes:
                 if (server.hostname if self.use_hostnames else server.ip) == node.ip \
                         and int(server.port) == int(node.port):
                     self.otp_nodes_to_fo.append(node.id)

@@ -1,5 +1,4 @@
 import math
-import sys
 
 from BucketLib.BucketOperations_Rest import BucketHelper
 from cb_server_rest_util.cluster_nodes.cluster_nodes_api import ClusterRestAPI
@@ -16,6 +15,10 @@ class CollectionsQuorumLoss(CollectionBase):
     def setUp(self):
         super(CollectionsQuorumLoss, self).setUp()
         self.failover_action = self.input.param("failover_action", None)
+        # Nodes on which failure is induced but not yet removed
+        self.nodes_with_failure = list()
+        # Nodes hard reset by the test, which need no reset in tearDown
+        self.reset_nodes = list()
         self.num_node_failures = self.input.param("num_node_failures", 3)
         self.failover_orchestrator = self.input.param("failover_orchestrator", False)
         self.nodes_in_cluster = self.cluster.servers[:self.nodes_init]
@@ -24,8 +27,12 @@ class CollectionsQuorumLoss(CollectionBase):
         self.data_path = self.cluster_util.fetch_data_path(self.cluster.master)
 
     def tearDown(self):
-        if self.failover_action:
-            self.custom_remove_failure()
+        # Recover every node this test broke, including the ones which are
+        # not in self.server_to_fail when the test fails midway.
+        # Otherwise the node stays down and fails the next tests' setUp
+        if self.failover_action and self.nodes_with_failure:
+            self.custom_remove_failure(nodes=list(self.nodes_with_failure))
+        self.reset_orphaned_nodes()
         super(CollectionsQuorumLoss, self).tearDown()
 
     def wait_for_rebalance_to_complete(self, task):
@@ -148,6 +155,8 @@ class CollectionsQuorumLoss(CollectionBase):
         if nodes is None:
             nodes = self.server_to_fail
         for node in nodes:
+            if node not in self.nodes_with_failure:
+                self.nodes_with_failure.append(node)
             if self.failover_action == "stop_server":
                 self.cluster_util.stop_server(self.cluster, node)
             elif self.failover_action == "firewall":
@@ -159,6 +168,10 @@ class CollectionsQuorumLoss(CollectionBase):
                 remote.info = remote.extract_remote_info()
                 remote.kill_erlang()
                 remote.disconnect()
+                # couchbase-server.service restarts on failure, so systemd
+                # brings the node back within seconds of the SIGKILL.
+                # Stop it so that the node stays down and quorum is lost
+                self.cluster_util.stop_server(self.cluster, node)
 
     def custom_remove_failure(self, nodes=None):
         """
@@ -176,6 +189,8 @@ class CollectionsQuorumLoss(CollectionBase):
             elif self.failover_action == "kill_erlang":
                 self.cluster_util.stop_server(self.cluster, node)
                 self.cluster_util.start_server(self.cluster, node)
+            if node in self.nodes_with_failure:
+                self.nodes_with_failure.remove(node)
         self.sleep(10, "Wait after removing failure")
 
     def shuffle_nodes_between_two_zones(self):
@@ -212,6 +227,47 @@ class CollectionsQuorumLoss(CollectionBase):
                             retry_get_process_num=self.retry_get_process_num)
         return second_zone_servers
 
+    def reset_node_with_retry(self, node, max_retries=12):
+        """
+        Hard reset the node. A node restarted after quorum loss failover
+        still believes it is part of the old cluster, and the reset request
+        fails until its ns_server is up. Retry instead of ignoring it,
+        else the add back fails with 'Node is already part of cluster'
+        :return: True if the reset succeeded
+        """
+        for _ in range(max_retries):
+            try:
+                status, content = ClusterRestAPI(node).reset_node()
+                if status:
+                    self.reset_nodes.append(node)
+                    return True
+                self.log.warning("Reset of node {0} failed: {1}"
+                                 .format(node.ip, content))
+            except Exception as e:
+                self.log.warning("Unable to reset node {0}: {1}"
+                                 .format(node.ip, e))
+            self.sleep(10, "Retry reset of node {0}".format(node.ip))
+        return False
+
+    def reset_orphaned_nodes(self):
+        """
+        Reset the quorum failed over nodes which are no longer part of
+        the cluster but still hold the old cluster config, so that they
+        do not break the next test's setUp
+        """
+        try:
+            cluster_ips = [node.ip for node in self.cluster_util.get_nodes(
+                self.cluster.master, inactive_added=True,
+                inactive_failed=True)]
+        except Exception as e:
+            self.log.warning("Unable to fetch cluster nodes: {0}".format(e))
+            return
+        for node in getattr(self, "server_to_fail", list()):
+            if node.ip not in cluster_ips and node not in self.reset_nodes:
+                self.log.info("Resetting orphaned node {0}".format(node.ip))
+                if not self.reset_node_with_retry(node):
+                    self.log.error("Unable to reset node {0}".format(node.ip))
+
     def wipe_config_on_removed_nodes(self, removed_nodes=None):
         """
         Reset the nodes
@@ -219,11 +275,8 @@ class CollectionsQuorumLoss(CollectionBase):
         if removed_nodes is None:
             removed_nodes = self.server_to_fail
         for node in removed_nodes:
-            try:
-                ClusterRestAPI(node).reset_node()
-            except Exception as e:
-                self.log.warning("Unable to reset node {0}: {1}. Node may already be unavailable."
-                                 .format(node.ip, str(e)))
+            if not self.reset_node_with_retry(node):
+                self.fail("Unable to reset node {0}".format(node.ip))
         self.sleep(5, "Wait for nodes to respond")
         for node in removed_nodes:
             if not self.cluster_util.is_ns_server_running(node):
@@ -606,14 +659,14 @@ class CollectionsQuorumLoss(CollectionBase):
         for node in self.server_to_fail:
             ip = "ns_1@" + node.ip
             otp_nodes.append(ip)
-        try:
-            cluster_rest.perform_hard_failover(otp_nodes, allow_unsafe="true")
-        except:
-            self.log.info("Failed as expected: {0} {1}"
-                          .format(sys.exc_info()[0], sys.exc_info()[1]))
-        else:
+        # perform_hard_failover returns the status, it does not raise
+        status, content = cluster_rest.perform_hard_failover(
+            otp_nodes, allow_unsafe="true")
+        if status:
             self.wipe_config_on_removed_nodes()
-            self.fail("Unsafe failover of healthy orchestrator node did not fail")
+            self.fail("Unsafe failover of healthy orchestrator node did not "
+                      "fail: {0}".format(content))
+        self.log.info("Failed as expected: {0}".format(content))
 
     def test_negative_add_back_node_without_wiping(self):
         """
@@ -653,13 +706,13 @@ class CollectionsQuorumLoss(CollectionBase):
                       format(self.server_to_fail))
         cluster_rest = ClusterRestAPI(self.cluster.master)
         for node in self.server_to_fail:
-            try:
-                cluster_rest.add_node(host_name=node.ip,
-                                      username=self.cluster.master.rest_username,
-                                      password=self.cluster.master.rest_password)
-            except:
-                self.log.info("Failed as expected: {0} {1}"
-                              .format(sys.exc_info()[0], sys.exc_info()[1]))
-            else:
-                self.fail("Adding back nodes without wiping did not fail")
+            # add_node returns the status, it does not raise
+            status, content = cluster_rest.add_node(
+                host_name=node.ip,
+                username=self.cluster.master.rest_username,
+                password=self.cluster.master.rest_password)
+            if status:
+                self.fail("Adding back node {0} without wiping did not fail"
+                          .format(node.ip))
+            self.log.info("Failed as expected: {0}".format(content))
         self.wipe_config_on_removed_nodes()
