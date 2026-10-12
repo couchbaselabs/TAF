@@ -157,33 +157,46 @@ class Linux(ShellConnection, LinuxConstants):
             "ps -eo comm,pid | awk '$1 == \"memcached\" { print $2 }'")
         return o[0]
 
-    def kill_erlang(self, delay=0):
-        if delay:
-            time.sleep(delay)
+    def get_couchbase_beam_pids(self):
+        out, _ = self.execute_command("ps -eo pid,args")
+        return set(line.split()[0] for line in out
+                   if "beam.smp" in line and "/opt/couchbase" in line)
+
+    def _sigkill_beam_smp(self):
         o, r = self.execute_command("killall -9 beam.smp")
         if r and r[0] and "command not found" in r[0]:
-            o, r = self.execute_command("pkill beam.smp")
-            self.log_command_output(o, r)
+            # psmisc (killall) is not installed on every distro (eg: Debian 12)
+            # Plain 'pkill' sends SIGTERM, which is a graceful shutdown
+            o, r = self.execute_command("pkill -9 beam.smp")
         self.log_command_output(o, r, debug=False)
+        return o, r
+
+    def kill_erlang(self, delay=0):
+        """
+        SIGKILL all Couchbase beam.smp processes.
+        couchbase-server.service runs with Restart=on-failure, so systemd
+        respawns beam.smp right after the kill. Success means the original
+        beam.smp pids are gone, not that no beam.smp is running.
+        """
+        if delay:
+            time.sleep(delay)
+        pids_to_kill = self.get_couchbase_beam_pids()
+        o, r = self._sigkill_beam_smp()
         all_killed = False
         count = 0
         while not all_killed and count < 6:
-            process_count = 0
             self.sleep(2, "wait for erlang processes terminated")
-            out, _ = self.execute_command("ps aux | grep beam.smp")
-            for idx, val in enumerate(out):
-                if "/opt/couchbase" in val:
-                    process_count += 1
-            if process_count == 0:
+            if not pids_to_kill & self.get_couchbase_beam_pids():
                 all_killed = True
-            if count == 3:
-                o, r = self.execute_command("killall -9 beam.smp")
-                if r and r[0] and "command not found" in r[0]:
-                    o, r = self.execute_command("pkill beam.smp")
-                    self.log_command_output(o, r)
+            elif count == 3:
+                o, r = self._sigkill_beam_smp()
             count += 1
         if not all_killed:
             raise Exception("Could not kill erlang process")
+        respawned_pids = self.get_couchbase_beam_pids() - pids_to_kill
+        if respawned_pids:
+            self.log.info("{0} - beam.smp respawned by systemd with pids {1}"
+                          .format(self.ip, sorted(respawned_pids)))
         return o, r
 
     def kill_cbft_process(self):
