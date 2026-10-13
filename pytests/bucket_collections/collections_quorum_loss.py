@@ -132,20 +132,38 @@ class CollectionsQuorumLoss(CollectionBase):
         update the master, rest object accordingly
         :return: nodes to fail
         """
+        # cluster.master is the orchestrator, which need not be the first
+        # node. From 7.6, ns_server prefers the node with lighter services
+        # (eg: index node over kv node with services_init=kv-index)
+        orchestrator = self.cluster.master
+        other_nodes = [node for node in self.nodes_in_cluster
+                       if node.ip != orchestrator.ip]
         if self.failover_orchestrator:
-            servers_to_fail = list()
-            servers_to_fail.extend(self.nodes_in_cluster[0:self.num_node_failures])
-            self.cluster.master = self.master = self.orchestrator = self.cluster.servers[self.num_node_failures]
+            servers_to_fail = [orchestrator] \
+                + other_nodes[:self.num_node_failures - 1]
+            self.cluster.master = self.master = self.orchestrator = \
+                other_nodes[self.num_node_failures - 1]
             self.log.info("changing master to {0}".format(self.cluster.master))
-            # Swap first node and last node in the list of current_servers.
-            # Because first node is going to get failed - to avoid rest connection
-            # to first node in rebalance/failover task
-            first_node = self.nodes_in_cluster[0]
-            self.nodes_in_cluster[0] = self.nodes_in_cluster[-1]
-            self.nodes_in_cluster[-1] = first_node
+            # Swap orchestrator and last node in the list of current_servers.
+            # Because orchestrator is going to get failed - to avoid rest
+            # connection to it in rebalance/failover task
+            orchestrator_index = [node.ip for node in self.nodes_in_cluster] \
+                .index(orchestrator.ip)
+            self.nodes_in_cluster[orchestrator_index], self.nodes_in_cluster[-1] = \
+                self.nodes_in_cluster[-1], self.nodes_in_cluster[orchestrator_index]
             self.log.info("also modifying self.nodes.in.cluster to {0} ".format(self.nodes_in_cluster))
         else:
             servers_to_fail = self.nodes_in_cluster[1:self.num_node_failures + 1]
+            failed_ips = [node.ip for node in servers_to_fail]
+            if orchestrator.ip in failed_ips:
+                # Orchestrator is going down, so use a surviving node for
+                # the failover / rebalance REST calls
+                self.cluster.master = self.master = self.orchestrator = \
+                    [node for node in self.nodes_in_cluster
+                     if node.ip not in failed_ips][0]
+                self.log.info("Orchestrator {0} is in the nodes to fail, "
+                              "changing master to {1}"
+                              .format(orchestrator.ip, self.cluster.master))
         return servers_to_fail
 
     def custom_induce_failure(self, nodes=None):
