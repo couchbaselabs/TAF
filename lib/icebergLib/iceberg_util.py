@@ -7,35 +7,22 @@ from pyspark.sql.types import *
 from pyspark.sql import SparkSession
 from typing import Any, List, Dict
 
-# Spark jars must match the installed pyspark. The executor scripts run
-# Python 3.14 (pyspark 4.1, Scala 2.13) when the slave has it and fall back
-# to Python 3.10 (pyspark 3.5, Scala 2.12) otherwise, so both sets are kept.
-# The Scala 2.12 Iceberg runtime fails on Spark 4 with
-# "NoClassDefFoundError: scala/Serializable".
-_SPARK_MAJOR, _SPARK_MINOR = (int(x) for x in pyspark.__version__.split(".")[:2])
-if _SPARK_MAJOR >= 4:
-    _ICEBERG_VERSION = "1.12.0"
-    ICEBERG_SPARK_PACKAGES = ",".join([
-        f"org.apache.iceberg:iceberg-spark-runtime-{_SPARK_MAJOR}.{_SPARK_MINOR}_2.13:{_ICEBERG_VERSION}",
-        # < 0.1.6 resolves a metadata table (db.table.history) as a 2-level
-        # namespace on Spark 4 and fails with "S3TablesCatalog does not
-        # support more than 1 level of namespace".
-        "software.amazon.s3tables:s3-tables-catalog-for-iceberg-runtime:0.1.8",
-        # Ships the AWS SDK this Iceberg release is built against (2.54.17
-        # and its Apache 5 HTTP client for 1.12.0). An older SDK makes
-        # GlueCatalog.initialize fail with
-        # NoClassDefFoundError: .../apache5/Apache5HttpClient$Builder.
-        f"org.apache.iceberg:iceberg-aws-bundle:{_ICEBERG_VERSION}",
-        f"org.apache.iceberg:iceberg-gcp-bundle:{_ICEBERG_VERSION}",
-    ])
-else:
-    ICEBERG_SPARK_PACKAGES = ",".join([
-        "org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.6.1",
-        "software.amazon.s3tables:s3-tables-catalog-for-iceberg-runtime:0.1.4",
-        "software.amazon.awssdk:bundle:2.29.26",
-        "software.amazon.awssdk:url-connection-client:2.29.26",
-        "org.apache.iceberg:iceberg-gcp-bundle:1.6.1",
-    ])
+# Spark jars must match the installed pyspark (4.x, Scala 2.13).
+_SPARK_VERSION = ".".join(pyspark.__version__.split(".")[:2])
+_ICEBERG_VERSION = "1.12.0"
+ICEBERG_SPARK_PACKAGES = ",".join([
+    f"org.apache.iceberg:iceberg-spark-runtime-{_SPARK_VERSION}_2.13:{_ICEBERG_VERSION}",
+    # < 0.1.6 resolves a metadata table (db.table.history) as a 2-level
+    # namespace on Spark 4 and fails with "S3TablesCatalog does not
+    # support more than 1 level of namespace".
+    "software.amazon.s3tables:s3-tables-catalog-for-iceberg-runtime:0.1.8",
+    # Ships the AWS SDK this Iceberg release is built against (2.54.17
+    # and its Apache 5 HTTP client for 1.12.0). An older SDK makes
+    # GlueCatalog.initialize fail with
+    # NoClassDefFoundError: .../apache5/Apache5HttpClient$Builder.
+    f"org.apache.iceberg:iceberg-aws-bundle:{_ICEBERG_VERSION}",
+    f"org.apache.iceberg:iceberg-gcp-bundle:{_ICEBERG_VERSION}",
+])
 
 
 class IcebergUtil:
@@ -114,27 +101,21 @@ class IcebergUtil:
             SparkSession.builder
             .appName("Load data into the Catalog for testing Iceberg")
             .config("spark.local.dir", self.state.sparkPath)
-            .config("spark.driver.host", "localhost")
             .config("spark.driver.host", "127.0.0.1")
             .config("spark.driver.bindAddress", "127.0.0.1")
             .config("spark.driver.memory", "4g")
             .config("spark.driver.maxResultSize", "2g")
-            .config("spark.executor.memory", "4g")
-            .config("spark.sql.shuffle.partitions", "200")
-            .config("spark.sql.files.maxPartitionBytes", "134217728")
             .config("spark.memory.fraction", "0.8")
             .config("spark.memory.storageFraction", "0.3")
             .config("spark.jars.packages", ICEBERG_SPARK_PACKAGES)
             .config("spark.sql.extensions", "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
+            # Spark 4 merges the types of every value of a dict when inferring
+            # a MapType, so docs whose nested dicts mix strings and dicts
+            # (Hotel reviews[].rating) fail with CANNOT_INFER_TYPE_FOR_FIELD.
+            # Infer nested dicts as structs.
+            .config("spark.sql.pyspark.inferNestedDictAsStruct.enabled", "true")
             .config(f"spark.sql.catalog.{catalog_type}", "org.apache.iceberg.spark.SparkCatalog")
         )
-        if _SPARK_MAJOR >= 4:
-            # Spark 4 merges the types of every value of a dict when inferring
-            # a MapType (Spark 3.5 used only the first value), so docs whose
-            # nested dicts mix strings and dicts (Hotel reviews[].rating) fail
-            # with CANNOT_INFER_TYPE_FOR_FIELD. Infer nested dicts as structs.
-            builder = builder.config(
-                "spark.sql.pyspark.inferNestedDictAsStruct.enabled", "true")
         if catalog_type == "AWS_GLUE" or catalog_type == "AWS_GLUE_REST":
             print(f"Configuring Spark session for {catalog_type}...")
             builder = (

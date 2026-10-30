@@ -60,5 +60,5 @@ delta_util.create_table(table_path, schema)
 
 ## Version Requirements
 
-- delta-spark >= 3.2.1
-- pyspark >= 3.5.3
+- delta-spark >= 4.4.1
+- pyspark >= 4.1.4

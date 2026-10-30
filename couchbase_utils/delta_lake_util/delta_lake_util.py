@@ -4,14 +4,10 @@ Created on 6-Nov-2024
 @author: Umang Agrawal
 
 Utility for using Delta Lake with Apache Spark for both AWS S3 & Google Cloud Storage (GCS).
-This utility supports:
-- pyspark 3.5.3 + delta-spark 3.2.1 (Python 3.10). S3 JARs:
-  - org.apache.hadoop:hadoop-aws:3.3.4
-  - org.apache.hadoop:hadoop-common:3.3.4
-  - com.amazonaws:aws-java-sdk-bundle:1.12.262
-- pyspark 4.1.4 + delta-spark 4.4.1 (Python 3.14, Java 17). S3 JARs:
+This utility supports pyspark 4.1.4 + delta-spark 4.4.1 (Python 3.14, Java 17).
+- S3 JARs:
   - org.apache.hadoop:hadoop-aws:3.4.2 (pulls the AWS SDK v2 bundle)
-- GCS JAR (both): com.google.cloud.bigdataoss:gcs-connector:hadoop3-2.2.5:jar:shaded
+- GCS JAR: com.google.cloud.bigdataoss:gcs-connector:hadoop3-2.2.5:jar:shaded
 """
 
 import json
@@ -96,18 +92,9 @@ class DeltaLakeUtils:
             .setMaster(f"local[{self.cores_to_use}]")
         )
 
-        if int(pyspark.__version__.split(".")[0]) >= 4:
-            # hadoop-aws must match the Hadoop that pyspark bundles (3.4.2 in
-            # pyspark 4.1). The 3.3.4 S3A jars fail on it: S3AFileSystem init
-            # raises NumberFormatException: For input string: "60s".
-            # hadoop-aws 3.4.x pulls the AWS SDK v2 bundle itself.
-            extra_packages = ["org.apache.hadoop:hadoop-aws:3.4.2"]
-        else:
-            extra_packages = [
-                "org.apache.hadoop:hadoop-aws:3.3.4",
-                "org.apache.hadoop:hadoop-common:3.3.4",
-                "com.amazonaws:aws-java-sdk-bundle:1.12.262",
-            ]
+        # hadoop-aws must match the Hadoop that pyspark bundles (3.4.2 in
+        # pyspark 4.1). It pulls the AWS SDK v2 bundle itself.
+        extra_packages = ["org.apache.hadoop:hadoop-aws:3.4.2"]
 
         builder = SparkSession.builder.appName("MyApp").config(conf=conf)
         self.spark_session = configure_spark_with_delta_pip(builder, extra_packages=extra_packages).getOrCreate()

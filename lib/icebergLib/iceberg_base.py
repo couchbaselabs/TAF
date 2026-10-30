@@ -34,12 +34,17 @@ class IcebergBase:
 
         os.environ["AWS_SHARED_CREDENTIALS_FILE"] = "/dev/null"
         os.environ["AWS_CONFIG_FILE"] = "/dev/null"
-        os.environ["AWS_ACCESS_KEY_ID"] = str(self.aws_access_key)
-        os.environ["AWS_SECRET_ACCESS_KEY"] = str(self.aws_secret_key)
-        os.environ["AWS_SESSION_TOKEN"] = str(self.aws_session_token)
         os.environ["AWS_REGION"] = str(self.iceberg_region)
-        os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(
-            self.gcs_credentials)
+        # Unset (not the string "None") whatever was not provided
+        for name, value in (
+                ("AWS_ACCESS_KEY_ID", self.aws_access_key),
+                ("AWS_SECRET_ACCESS_KEY", self.aws_secret_key),
+                ("AWS_SESSION_TOKEN", self.aws_session_token),
+                ("GOOGLE_APPLICATION_CREDENTIALS", self.gcs_credentials)):
+            if value:
+                os.environ[name] = str(value)
+            else:
+                os.environ.pop(name, None)
 
         # Setup boto3
         boto3.setup_default_session(

@@ -75,25 +75,20 @@ class BigLakeMetastoreCatalog:
             return False
 
     def delete_biglake_metastore_catalog(self):
-        """Delete BigLake Metastore catalog if it exists."""
-        try:
-            response = requests.delete(
-                f"https://biglake.googleapis.com/iceberg/v1/restcatalog/extensions/projects/{self.state.gcs_project_id}/catalogs/{self.state.iceberg_bucket}",
-                headers={
-                    "Authorization": f"Bearer {self.state.gcp_access_token()}",
-                    "Content-Type": "application/json"
-                }
-            )
-            if response.status_code == 200:
-                print(
-                    f"Biglake Metastore catalog {self.state.iceberg_bucket} deleted successfully.")
-                return True
-            else:
-                self.fail(
-                    f"Error while deleting BigLake Metastore catalog {self.state.iceberg_bucket}: {response.text}")
-        except Exception as e:
-            self.fail(
-                f"Error while deleting BigLake Metastore catalog {self.state.iceberg_bucket}: {str(e)}")
+        """Delete the BigLake Metastore catalog, raising if the delete fails."""
+        response = requests.delete(
+            f"https://biglake.googleapis.com/iceberg/v1/restcatalog/extensions/projects/{self.state.gcs_project_id}/catalogs/{self.state.iceberg_bucket}",
+            headers={
+                "Authorization": f"Bearer {self.state.gcp_access_token()}",
+                "Content-Type": "application/json"
+            }
+        )
+        if response.status_code != 200:
+            raise Exception(
+                f"Error while deleting BigLake Metastore catalog {self.state.iceberg_bucket}: {response.text}")
+        print(
+            f"Biglake Metastore catalog {self.state.iceberg_bucket} deleted successfully.")
+        return True
 
     def _delete_gcs_bucket_objects(self):
         """Delete all objects in the GCS bucket (required before deleting a non-empty bucket)."""
@@ -160,7 +155,7 @@ class BigLakeMetastoreCatalog:
                         "Content-Type": "application/json"
                     }
                 )
-                if response.status_code == 200:
+                if response.status_code == 204:
                     print(
                         f"GCS bucket {self.state.iceberg_bucket} deleted successfully.")
                     return True

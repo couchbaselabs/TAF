@@ -179,8 +179,8 @@ class IcebergTest(ColumnarBaseTest):
                 return False
         return True
 
-    def _setup_aws_glue_in_analytics(self, external_collection_name, snapshotId, snapshotTimestamp):
-        """Setup for AWS Glue catalog: S3 link + Glue catalog + external collection."""
+    def _create_s3_link_and_glue_catalog(self):
+        """Create the S3 link and the AWS Glue catalog, unless they already exist."""
         if self.skip_if_already_exists(self.s3link_name, "link") and not self.cbas_util.create_external_link(self.analytics_cluster, link_properties={
             "name": self.s3link_name,
             "type": "s3",
@@ -192,7 +192,6 @@ class IcebergTest(ColumnarBaseTest):
             self.fail("Failed to create S3 link")
         self.log.info(f"Successfully created s3 link: {self.s3link_name}")
 
-        # full_warehouse_path = f"{self.iceberg_base.s3_warehouse_path}/{self.iceberg_base.database_name}.db/{self.iceberg_base.table_name}"
         if self.skip_if_already_exists(self.catalog_name, "catalog") and not self.cbas_util.create_catalog(
                 self.analytics_cluster,
                 catalog_name=self.catalog_name,
@@ -202,6 +201,19 @@ class IcebergTest(ColumnarBaseTest):
             self.fail("Failed to create Iceberg catalog")
         self.log.info(
             f"Successfully created Iceberg catalog: {self.catalog_name}")
+
+    def _stop_spark(self, spark):
+        """Stop the Spark session, if one was created, and remove its local directory."""
+        if spark:
+            self.log.info("Stopping spark session")
+            spark.stop()
+        if os.path.exists(self.iceberg_base.sparkPath):
+            self.log.info("Removing Spark local directory")
+            shutil.rmtree(self.iceberg_base.sparkPath)
+
+    def _setup_aws_glue_in_analytics(self, external_collection_name, snapshotId, snapshotTimestamp):
+        """Setup for AWS Glue catalog: S3 link + Glue catalog + external collection."""
+        self._create_s3_link_and_glue_catalog()
 
         if not self.cbas_util.create_dataset_on_external_resource(
                 self.analytics_cluster,
@@ -497,12 +509,7 @@ class IcebergTest(ColumnarBaseTest):
             self.log.info(f"Destroying {self.catalog_type} catalog")
             iceberg_util.destroy_glue_catalog()
 
-            # Stop spark session
-            self.log.info("Stopping spark session")
-            iceberg_util.spark.stop()
-            if os.path.exists(iceberg_util.state.sparkPath):
-                self.log.info("Removing Spark local directory")
-                shutil.rmtree(iceberg_util.state.sparkPath)
+            self._stop_spark(iceberg_util.spark)
 
     def test_glue_rest_catalog(self):
         iceberg_util = IcebergUtil(
@@ -642,12 +649,7 @@ class IcebergTest(ColumnarBaseTest):
             self.log.info(f"Destroying {self.catalog_type} catalog")
             iceberg_util.destroy_glue_catalog()
 
-            # Stop spark session
-            self.log.info("Stopping spark session")
-            iceberg_util.spark.stop()
-            if os.path.exists(iceberg_util.state.sparkPath):
-                self.log.info("Removing Spark local directory")
-                shutil.rmtree(iceberg_util.state.sparkPath)
+            self._stop_spark(iceberg_util.spark)
 
     def test_s3_tables_catalog(self):
         iceberg_util = IcebergUtil(
@@ -787,12 +789,7 @@ class IcebergTest(ColumnarBaseTest):
             self.log.info(f"Destroying {self.catalog_type} catalog")
             iceberg_util.destroy_s3_tables_catalog()
 
-            # Stop spark session
-            self.log.info("Stopping spark session")
-            iceberg_util.spark.stop()
-            if os.path.exists(iceberg_util.state.sparkPath):
-                self.log.info("Removing Spark local directory")
-                shutil.rmtree(iceberg_util.state.sparkPath)
+            self._stop_spark(iceberg_util.spark)
 
     def test_biglake_metastore_catalog(self):
         iceberg_util = IcebergUtil(
@@ -934,9 +931,4 @@ class IcebergTest(ColumnarBaseTest):
             self.log.info(f"Destroying {self.catalog_type} catalog")
             iceberg_util.destroy_biglake_metastore_catalog()
 
-            # Stop spark session
-            self.log.info("Stopping spark session")
-            iceberg_util.spark.stop()
-            if os.path.exists(iceberg_util.state.sparkPath):
-                self.log.info("Removing Spark local directory")
-                shutil.rmtree(iceberg_util.state.sparkPath)
+            self._stop_spark(iceberg_util.spark)
