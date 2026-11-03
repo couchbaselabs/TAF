@@ -91,6 +91,12 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
         self.gv_launch_timeout = self.input.param("gv_launch_timeout", 1200)
         self.hydration_timeout = self.input.param("hydration_timeout", 1800)
         self.fusion_infra_timeout = self.input.param("fusion_infra_timeout", 1800)
+        # Oldest an accelerator may be when the post-rebalance "accelerators
+        # killed" check runs. Defaults to fusion_infra_timeout (1800 unless
+        # overridden) -- a multi-cluster peak run keeps accelerators alive
+        # across several 10-minute CP deploy attempts, past a fixed 30 min.
+        self.fusion_max_accelerator_lifetime = int(self.input.param(
+            "fusion_max_accelerator_lifetime", self.fusion_infra_timeout))
         self.restore_timeout = self.input.param("restore_timeout", 3600)
         self.assert_crashes_on_load = self.input.param("assert_crashes_on_load",
                                                        True)
@@ -988,17 +994,29 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
         """Log DCP items remaining for all clusters using fusion monitor,
         grouped per tenant."""
         self._log_dcp_items_stop_event = threading.Event()
-        deadline = time.time() + 7200  # 2-hour absolute cap; guards against missed stop signal
+        # Absolute cap only guards against a missed stop signal -- tearDown
+        # sets _log_dcp_items_stop_event. The old fixed 2h cap was shorter
+        # than a full test_volume_peak_accelerators run (~2.5h at 594
+        # accelerators), so it stopped before the last replace cycle and
+        # left no post-test DCP drain sample (fusion_cloud_volume_vibhav #16).
+        max_runtime = int(self.input.param("dcp_check_max_runtime", 8 * 3600))
+        deadline = time.time() + max_runtime
         while not self._log_dcp_items_stop_event.is_set():
             if time.time() > deadline:
-                self.log.warning("log_fusion_dcp_items_remaining: absolute timeout reached, stopping loop")
+                self.log.warning(
+                    f"log_fusion_dcp_items_remaining: absolute timeout "
+                    f"({max_runtime}s, dcp_check_max_runtime) reached, "
+                    f"stopping loop")
                 break
             for tenant in self.tenants:
                 self._fusion_monitor_for_tenant(tenant).log_fusion_dcp_items_remaining(tenant.clusters)
             self._log_dcp_items_stop_event.wait(300)  # Wait for 5 minutes before next
 
-    def test_volume_scaling(self):
-        # Start a background cbstats monitor until initial_setup completes
+    def _start_initial_load_monitors(self):
+        """Background monitors that run only while initial_setup() loads data:
+        log-store size / pending-bytes (5m), DCP items remaining (5m) and
+        per-bucket ops/s (1m). Stopped by run_initial_setup_with_monitors()
+        except the DCP thread, which runs until tearDown or its 2h cap."""
         self._log_store_stop_event = threading.Event()
 
         def _log_store_monitor():
@@ -1044,26 +1062,20 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
         )
         self._init_ops_thread.start()
 
+    def run_initial_setup_with_monitors(self):
+        """initial_setup() (fusion enable, buckets, initial load, steady-state
+        mutations) wrapped in the initial-load monitors."""
+        self._start_initial_load_monitors()
         self.initial_setup()
         self._log_store_stop_event.set()
         self._init_ops_stop_event.set()
 
-        # Scale on the deploy compute unless fusion_compute says otherwise.
-        # The old m5.4xlarge default moved every scaling step to an x86
-        # 4xlarge, whatever the cluster was deployed on.
-        self.compute["data"] = self.input.param("fusion_compute", self.compute["data"])
-        self.fusion_rebalances = dict()  # cluster.id -> list of rebalance IDs; see setUp
-
-        h_scaling = self.input.param("h_scaling", True)
-        v_scaling = self.input.param("v_scaling", False)
-        vh_scaling = self.input.param("vh_scaling", False)
-        computeList = GCP.compute
-        provider = self.input.param("provider", "aws").lower()
-        if provider == "aws":
-            computeList = AWS.compute
-        elif provider == "azure":
-            computeList = AZURE.compute
-
+    def start_fusion_resource_monitors(self):
+        """Per-cluster background monitors that run for the rest of the test
+        (until stop_run_event): guest-volume EBS deletion, available volumes
+        per fusion rebalance, peak guest-volume slots (only with a
+        min_split_size/max_slots override) and, if scan_dp_agent_logs, one
+        dp-agent journal scanner per tenant."""
         ebs_cleanup_threads = list()
         ebs_available_threads = list()
         for tenant in self.tenants:
@@ -1114,6 +1126,102 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
         else:
             self.log.info("scan_dp_agent_logs=False -- skipping dp-agent log scanner thread")
 
+    def rebalance_all_clusters(self, config, check_max_slots=False):
+        """Issue one Capella rebalance with `config` on every cluster of every
+        tenant at the same time, then run the standard fusion post-rebalance
+        validation: CP/accelerator/guest-volume monitoring, accelerators
+        killed, (optionally) guest-volume slots reached the expected cap,
+        rebalance report, memcached log scan, accelerator log parse and ASG
+        cleanup.
+
+        :param check_max_slots: also run assert_max_guest_volume_slots_reached
+            (no-op unless a min_split_size/max_slots override is set)
+        :return: the list of rebalance tasks, one per cluster
+        """
+        rebalance_tasks = list()
+        for tenant in self.tenants:
+            for cluster in tenant.clusters:
+                rebalance_task = self.task.async_rebalance_capella(self.pod, tenant, cluster,
+                                                                   config,
+                                                                   timeout=self.rebalance_timeout)
+                rebalance_tasks.append(rebalance_task)
+        self.monitor_cluster_status_batch(rebalance_tasks)
+        self.sleep(60, "Sleep for 60s after rebalance")
+        # Check for fusion accelerator node to be 0
+        for rebalance_task in rebalance_tasks:
+            result = self._cp_monitor_for_tenant(rebalance_task.tenant).monitor_fusion_accelerator_nodes_killed_after_rebalance(
+                rebalance_task.cluster, timeout=self.fusion_infra_timeout,
+                max_node_lifetime_seconds=self.fusion_max_accelerator_lifetime)
+            self.assertTrue(result, "Fusion Accelerator nodes not killed after rebalance")
+        if check_max_slots:
+            # Validate the min_split_size/max_slots override (if any) actually
+            # drove a couchbase server node's guest-volume slots up to the
+            # expected cap after volume transfer.
+            for rebalance_task in rebalance_tasks:
+                self.assert_max_guest_volume_slots_reached(rebalance_task.cluster)
+        self.log_rebalance_report()
+        for rt in rebalance_tasks:
+            self.scan_memcahced_logs(rt.cluster, tenant=rt.tenant)
+        self.parse_accelerator_logs()
+        self.check_asg_cleanup_after_rebalance()
+        return rebalance_tasks
+
+    def trigger_backups(self):
+        """Kick off a non-blocking backup of every bucket when bkrs=True."""
+        if not self.backup_restore:
+            return
+        for tenant in self.tenants:
+            for cluster in tenant.clusters:
+                for bucket in cluster.buckets:
+                    self.drBackupRestore.backup_now(tenant, cluster, bucket, wait_for_backup=False)
+
+    def validate_xdcr_and_restore(self):
+        """Check XDCR replication caught up (when xdcr_remote_clusters > 0)
+        and restore from backup (when bkrs=True)."""
+        self.PrintStep("Step 4: XDCR replication being set up")
+        if self.xdcr_remote_clusters > 0:
+            for tenant in self.tenants:
+                i = 0
+                for cluster in tenant.clusters:
+                    num_items = cluster.buckets[0].loadDefn.get("num_items") * cluster.buckets[0].loadDefn.get(
+                        "collections")
+                    replication_done = self.drXDCR.is_replication_complete(
+                        cluster=tenant.xdcr_clusters[i],
+                        bucket_name=tenant.xdcr_clusters[i].buckets[0].name,
+                        item_count=num_items)
+                    if not replication_done:
+                        self.log.error("Replication did not complete. Check logs!")
+        if self.backup_restore:
+            self.restore_from_backup()
+
+    def assert_ebs_cleanup_all_clusters(self):
+        for tenant in self.tenants:
+            for cluster in tenant.clusters:
+                result = self.check_ebs_cleanup_for_cluster(cluster, tenant=tenant)
+                self.assertTrue(result, f"check_ebs_cleanup_for_cluster failed for cluster {cluster.id}")
+                self.log.info(f"EBS cleanup completed successfully for cluster {cluster.id}")
+
+    def test_volume_scaling(self):
+        self.run_initial_setup_with_monitors()
+
+        # Scale on the deploy compute unless fusion_compute says otherwise.
+        # The old m5.4xlarge default moved every scaling step to an x86
+        # 4xlarge, whatever the cluster was deployed on.
+        self.compute["data"] = self.input.param("fusion_compute", self.compute["data"])
+        self.fusion_rebalances = dict()  # cluster.id -> list of rebalance IDs; see setUp
+
+        h_scaling = self.input.param("h_scaling", True)
+        v_scaling = self.input.param("v_scaling", False)
+        vh_scaling = self.input.param("vh_scaling", False)
+        computeList = GCP.compute
+        provider = self.input.param("provider", "aws").lower()
+        if provider == "aws":
+            computeList = AWS.compute
+        elif provider == "azure":
+            computeList = AZURE.compute
+
+        self.start_fusion_resource_monitors()
+
         self.services = self.input.param("services", "data")
         self.rebl_services = self.input.param("rebl_services", self.services).split("-")
         if h_scaling or vh_scaling:
@@ -1131,31 +1239,8 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
                     self.PrintStep("Step 4.{}: Scale UP with Loading of docs".
                                 format(rebl_step))
                     for service in self.rebl_services:
-                        rebalance_tasks = list()
                         config = self.rebalance_config(service, self.rebl_steps[rebl_step])
-                        for tenant in self.tenants:
-                            for cluster in tenant.clusters:
-                                rebalance_task = self.task.async_rebalance_capella(self.pod, tenant, cluster,
-                                                                                config,
-                                                                                timeout=self.rebalance_timeout)
-                                rebalance_tasks.append(rebalance_task)
-                        # Start polling thread for each rebalance pass
-                        self.monitor_cluster_status_batch(rebalance_tasks)
-                        self.sleep(60, "Sleep for 60s after rebalance")
-                        # Check for fusion accelerator node to be 0
-                        for rebalance_task in rebalance_tasks:
-                            result = self._cp_monitor_for_tenant(rebalance_task.tenant).monitor_fusion_accelerator_nodes_killed_after_rebalance(rebalance_task.cluster, timeout=self.fusion_infra_timeout)
-                            self.assertTrue(result, "Fusion Accelerator nodes not killed after rebalance")
-                        # Validate the min_split_size/max_slots override (if any) actually
-                        # drove a couchbase server node's guest-volume slots up to the
-                        # expected cap after volume transfer.
-                        for rebalance_task in rebalance_tasks:
-                            self.assert_max_guest_volume_slots_reached(rebalance_task.cluster)
-                        self.log_rebalance_report()
-                        for rt in rebalance_tasks:
-                            self.scan_memcahced_logs(rt.cluster, tenant=rt.tenant)
-                        self.parse_accelerator_logs()
-                        self.check_asg_cleanup_after_rebalance()
+                        self.rebalance_all_clusters(config, check_max_slots=True)
                     # turn cluster off and back on
                     self.test_cluster_on_off()
 
@@ -1165,25 +1250,8 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
                     self.PrintStep("Step 5.{}: Scale DOWN with Loading of docs".
                                 format(rebl_step))
                     for service in self.rebl_services:
-                        rebalance_tasks = list()
                         config = self.rebalance_config(service, -self.rebl_steps[rebl_step])
-                        for tenant in self.tenants:
-                            for cluster in tenant.clusters:
-                                rebalance_task = self.task.async_rebalance_capella(self.pod, tenant, cluster,
-                                                                                config,
-                                                                                timeout=self.rebalance_timeout)
-                                rebalance_tasks.append(rebalance_task)
-                        self.monitor_cluster_status_batch(rebalance_tasks)
-                        self.sleep(60, "Sleep for 60s after rebalance")
-                        # Check for fusion accelerator node to be 0
-                        for rebalance_task in rebalance_tasks:
-                            result = self._cp_monitor_for_tenant(rebalance_task.tenant).monitor_fusion_accelerator_nodes_killed_after_rebalance(rebalance_task.cluster, timeout=self.fusion_infra_timeout)
-                            self.assertTrue(result, "Fusion Accelerator nodes not killed after rebalance")
-                        self.log_rebalance_report()
-                        for rt in rebalance_tasks:
-                            self.scan_memcahced_logs(rt.cluster, tenant=rt.tenant)
-                        self.parse_accelerator_logs()
-                        self.check_asg_cleanup_after_rebalance()
+                        self.rebalance_all_clusters(config)
                 # turn cluster off and back on
                 self.test_cluster_on_off()
 
@@ -1212,28 +1280,8 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
                             else:
                                 self.disk[service] = self.disk[service] + disk_increment
                         config = self.rebalance_config(service)
-                        rebalance_tasks = list()
-                        for tenant in self.tenants:
-                            for cluster in tenant.clusters:
-                                rebalance_task = self.task.async_rebalance_capella(self.pod, tenant, cluster,
-                                                                                   config,
-                                                                                   timeout=self.rebalance_timeout)
-                                rebalance_tasks.append(rebalance_task)
-                        self.monitor_cluster_status_batch(rebalance_tasks)
-                        self.sleep(60, "Sleep for 60s after rebalance")
-                        for rebalance_task in rebalance_tasks:
-                            result = self._cp_monitor_for_tenant(rebalance_task.tenant).monitor_fusion_accelerator_nodes_killed_after_rebalance(rebalance_task.cluster, timeout=self.fusion_infra_timeout)
-                            self.assertTrue(result, "Fusion Accelerator nodes not killed after rebalance")
-                        self.log_rebalance_report()
-                        for rt in rebalance_tasks:
-                            self.scan_memcahced_logs(rt.cluster, tenant=rt.tenant)
-                        self.parse_accelerator_logs()
-                        self.check_asg_cleanup_after_rebalance()
-                    if self.backup_restore:
-                        for tenant in self.tenants:
-                            for cluster in tenant.clusters:
-                                for bucket in cluster.buckets:
-                                    self.drBackupRestore.backup_now(tenant, cluster, bucket, wait_for_backup=False)
+                        self.rebalance_all_clusters(config)
+                    self.trigger_backups()
                     disk_increment = disk_increment * -1
                     disk_change = disk_change * -1
                     #turn cluster off and back on
@@ -1255,28 +1303,8 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
                         comp = comp + compute_change if len(computeList) > comp + compute_change else comp
                         self.compute[service] = computeList[comp]
                         config = self.rebalance_config()
-                        rebalance_tasks = list()
-                        for tenant in self.tenants:
-                            for cluster in tenant.clusters:
-                                rebalance_task = self.task.async_rebalance_capella(self.pod, tenant, cluster,
-                                                                                   config,
-                                                                                   timeout=self.rebalance_timeout)
-                                rebalance_tasks.append(rebalance_task)
-                        self.monitor_cluster_status_batch(rebalance_tasks)
-                        self.sleep(60, "Sleep for 60s after rebalance")
-                        for rebalance_task in rebalance_tasks:
-                            result = self._cp_monitor_for_tenant(rebalance_task.tenant).monitor_fusion_accelerator_nodes_killed_after_rebalance(rebalance_task.cluster, timeout=self.fusion_infra_timeout)
-                            self.assertTrue(result, "Fusion Accelerator nodes not killed after rebalance")
-                        self.log_rebalance_report()
-                        for rt in rebalance_tasks:
-                            self.scan_memcahced_logs(rt.cluster, tenant=rt.tenant)
-                        self.parse_accelerator_logs()
-                        self.check_asg_cleanup_after_rebalance()
-                    if self.backup_restore:
-                        for tenant in self.tenants:
-                            for cluster in tenant.clusters:
-                                for bucket in cluster.buckets:
-                                    self.drBackupRestore.backup_now(tenant, cluster, bucket, wait_for_backup=False)
+                        self.rebalance_all_clusters(config)
+                    self.trigger_backups()
                     compute_change = compute_change * -1
                     #turn cluster off and back on
                     self.test_cluster_on_off()
@@ -1306,28 +1334,8 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
                         self.compute[service] = computeList[comp]
                         config = self.rebalance_config()
                         config = self.rebalance_config(service)
-                        rebalance_tasks = list()
-                        for tenant in self.tenants:
-                            for cluster in tenant.clusters:
-                                rebalance_task = self.task.async_rebalance_capella(self.pod, tenant, cluster,
-                                                                                   config,
-                                                                                   timeout=self.rebalance_timeout)
-                                rebalance_tasks.append(rebalance_task)
-                        self.monitor_cluster_status_batch(rebalance_tasks)
-                        self.sleep(60, "Sleep for 60s after rebalance")
-                        for rebalance_task in rebalance_tasks:
-                            result = self._cp_monitor_for_tenant(rebalance_task.tenant).monitor_fusion_accelerator_nodes_killed_after_rebalance(rebalance_task.cluster, timeout=self.fusion_infra_timeout)
-                            self.assertTrue(result, "Fusion Accelerator nodes not killed after rebalance")
-                        self.log_rebalance_report()
-                        for rt in rebalance_tasks:
-                            self.scan_memcahced_logs(rt.cluster, tenant=rt.tenant)
-                        self.parse_accelerator_logs()
-                        self.check_asg_cleanup_after_rebalance()
-                    if self.backup_restore:
-                        for tenant in self.tenants:
-                            for cluster in tenant.clusters:
-                                for bucket in cluster.buckets:
-                                    self.drBackupRestore.backup_now(tenant, cluster, bucket, wait_for_backup=False)
+                        self.rebalance_all_clusters(config)
+                    self.trigger_backups()
                     self.sleep(60, "Sleep for 60s after rebalance")
                     disk_increment = disk_increment * -1
                     compute_change = compute_change * -1
@@ -1335,27 +1343,240 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
                     #turn cluster off and back on
                     self.test_cluster_on_off()
 
-            self.PrintStep("Step 4: XDCR replication being set up")
-            if self.xdcr_remote_clusters > 0:
-                for tenant in self.tenants:
-                    i = 0
-                    for cluster in tenant.clusters:  
-                        num_items = cluster.buckets[0].loadDefn.get("num_items") * cluster.buckets[0].loadDefn.get(
-                            "collections")
-                        replication_done = self.drXDCR.is_replication_complete(
-                            cluster=tenant.xdcr_clusters[i],
-                            bucket_name=tenant.xdcr_clusters[i].buckets[0].name,
-                            item_count=num_items)
-                        if not replication_done:
-                            self.log.error("Replication did not complete. Check logs!")
-            if self.backup_restore:
-                self.restore_from_backup()
+            self.validate_xdcr_and_restore()
 
-        for tenant in self.tenants:
-            for cluster in tenant.clusters:
-                result = self.check_ebs_cleanup_for_cluster(cluster, tenant=tenant)
-                self.assertTrue(result, f"check_ebs_cleanup_for_cluster failed for cluster {cluster.id}")
-                self.log.info(f"EBS cleanup completed successfully for cluster {cluster.id}")
+        self.assert_ebs_cleanup_all_clusters()
+
+    # ------------------------------------------------------------------
+    # Peak-accelerator (6,000-accelerator plan) helpers
+    # ------------------------------------------------------------------
+    def _count_live_accelerators(self, tenant, cluster):
+        """Number of running fusion accelerator EC2 instances for `cluster`
+        right now.
+
+        Deliberately not list_accelerator_instances(): that prints a
+        per-instance table (hundreds of rows per cluster at this scale) and
+        drops instances that have no 16000-IOPS guest volume attached yet.
+        Peak concurrency counts every running accelerator, and describe_instances
+        is paginated so a 600-instance cluster is counted in full.
+        """
+        ec2_client = self._fusion_aws_util_for_tenant(tenant).ec2.ec2_client
+        filters = [
+            {"Name": "tag:couchbase-cloud-cluster-id", "Values": [str(cluster.id)]},
+            {"Name": "tag:couchbase-cloud-function", "Values": ["fusion-accelerator"]},
+            {"Name": "instance-state-name", "Values": ["running"]},
+        ]
+        count = 0
+        for page in ec2_client.get_paginator("describe_instances").paginate(Filters=filters):
+            for reservation in page.get("Reservations", []):
+                count += len(reservation.get("Instances", []))
+        return count
+
+    def _start_accelerator_peak_sampler(self, label):
+        """Sample live accelerator counts on every cluster every
+        peak_sample_interval seconds until stopped. Observation only: the
+        samples feed the summary logged by _stop_accelerator_peak_sampler(),
+        nothing is asserted.
+
+        :param label: name of the pass, e.g. "replace-1-data"
+        :return: sampler state dict, pass to _stop_accelerator_peak_sampler()
+        """
+        clusters = [(tenant, cluster) for tenant in self.tenants for cluster in tenant.clusters]
+        state = {
+            "label": label,
+            "stop": threading.Event(),
+            "num_clusters": len(clusters),
+            "cluster_peak": {cluster.id: 0 for _, cluster in clusters},
+            # (epoch seconds, all-cluster total, every cluster answered?)
+            "samples": list(),
+        }
+
+        def _sample():
+            while not state["stop"].is_set():
+                counts = dict()
+                for tenant, cluster in clusters:
+                    try:
+                        counts[cluster.id] = self._count_live_accelerators(tenant, cluster)
+                    except Exception as e:
+                        self.log.warning(f"[peak-accelerators:{label}] count failed for cluster {cluster.id}: {e}")
+                total = sum(counts.values())
+                state["samples"].append((time.time(), total, len(counts) == len(clusters)))
+                for cluster_id, count in counts.items():
+                    state["cluster_peak"][cluster_id] = max(state["cluster_peak"][cluster_id], count)
+                if total:
+                    self.log.info(f"[peak-accelerators:{label}] live total={total} per-cluster={counts}")
+                state["stop"].wait(self.peak_sample_interval)
+
+        state["thread"] = threading.Thread(target=_sample, name=f"peak-accelerators-{label}", daemon=True)
+        state["thread"].start()
+        return state
+
+    def _stop_accelerator_peak_sampler(self, state, nodes_per_cluster):
+        """Stop the sampler and log what it saw: all-cluster concurrent peak
+        and when it happened, how long the all-cluster total stayed within
+        10% of that peak, and each cluster's peak (also per node).
+        Observation only -- never fails the test.
+
+        :return: summary dict (label, total_peak, peak_at, near_peak_mins)
+        """
+        state["stop"].set()
+        state["thread"].join(timeout=max(120, self.peak_sample_interval * 2))
+        label = state["label"]
+        # Only samples where every cluster answered count towards the
+        # all-cluster peak / hold time, so a failed describe can't skew them.
+        complete = [(ts, total) for ts, total, ok in state["samples"] if ok]
+        total_peak, peak_ts = max(((total, ts) for ts, total in complete), default=(0, None))
+        near_peak = int(total_peak * 0.9)
+        near_peak_secs = 0.0
+        for (prev_ts, prev_total), (ts, total) in zip(complete, complete[1:]):
+            if total_peak and prev_total >= near_peak and total >= near_peak:
+                near_peak_secs += ts - prev_ts
+        peak_at = datetime.fromtimestamp(peak_ts).strftime("%Y-%m-%d %H:%M:%S") if peak_ts else "N/A"
+
+        self.log.info(f"[peak-accelerators:{label}] all-cluster concurrent peak={total_peak} "
+                      f"across {state['num_clusters']} cluster(s) at {peak_at}; "
+                      f"within 10% of peak (>= {near_peak}) for {near_peak_secs / 60:.1f} min; "
+                      f"{len(state['samples'])} samples")
+        for cluster_id, peak in state["cluster_peak"].items():
+            per_node = peak / nodes_per_cluster if nodes_per_cluster else 0
+            self.log.info(f"[peak-accelerators:{label}] cluster {cluster_id} peak={peak} "
+                          f"({per_node:.1f} per node over {nodes_per_cluster} nodes)")
+        for cluster_id, slot_peaks in self.peak_guest_volume_slot_counts.items():
+            if slot_peaks:
+                self.log.info(f"[peak-accelerators:{label}] cluster {cluster_id} max guest-volume "
+                              f"slots on a KV node so far={max(slot_peaks.values())}")
+        return {"label": label, "total_peak": total_peak, "peak_at": peak_at,
+                "near_peak_mins": near_peak_secs / 60}
+
+    def _replace_compute_for_cycle(self, service, cycle, original_compute):
+        """Instance type for replace cycle `cycle` (1-based).
+
+        replace_computes (dash-separated, cycled through) wins when set,
+        e.g. replace_computes=c7g.4xlarge-c7g.2xlarge. Otherwise odd cycles
+        move to the neighbouring entry of the provider's compute list and
+        even cycles return to the original type.
+        """
+        replace_computes = self.input.param("replace_computes", None)
+        if replace_computes:
+            computes = str(replace_computes).split("-")
+            target = computes[(cycle - 1) % len(computes)]
+        elif cycle % 2 == 0:
+            target = original_compute
+        else:
+            provider = self.input.param("provider", "aws").lower()
+            compute_list = AWS.compute if provider == "aws" else AZURE.compute if provider == "azure" else GCP.compute
+            if original_compute not in compute_list:
+                self.fail(f"{service} compute {original_compute} is not in the {provider} compute list; "
+                          f"pass replace_computes=<type1>-<type2> to choose the replace instance types")
+            index = compute_list.index(original_compute)
+            target = compute_list[index + 1] if index + 1 < len(compute_list) else compute_list[index - 1]
+        if target == self.compute[service]:
+            self.fail(f"Replace cycle {cycle}: {service} compute is already {target}, so the rebalance "
+                      f"would not replace any node; choose different replace_computes")
+        return target
+
+    def test_volume_peak_accelerators(self):
+        """Peak-concurrency run from the 6,000-accelerator test plan
+        ("3. Shape of each run"). Every cluster of every tenant runs the same
+        sequence and each scaling operation is issued on all clusters at once,
+        so the same test covers Step 0 (1 cluster) and Steps 1-3 (3/5/10
+        clusters) -- only the ini changes.
+
+          1. Start: clusters at kv_nodes (3).
+          2. Load the data set (initial_setup), then scale straight to
+             max_rebl_nodes (27) in one rebalance.
+          3. Replace cycle 1: change the data compute so all nodes are
+             replaced -> ~nodes x 22 accelerators per cluster, all live at once.
+          4. Replace cycle 2 (replace_cycles, default 2): change compute again.
+          5. Optionally scale back to kv_nodes (scale_down_after_replace);
+             clusters are destroyed by tearDown unless the run reused
+             existing clusters or skip_teardown_cleanup is set.
+
+        Monitoring/validation per rebalance is identical to
+        test_volume_scaling (rebalance_all_clusters), except the
+        guest-volume max-slots assertion is not run. Accelerator counts are
+        observation only: each replace cycle samples live accelerators on
+        every cluster and logs the all-cluster concurrent peak, how long it
+        held within 10% of that peak, each cluster's peak (and per node) and
+        the max guest-volume slots seen on a KV node. Nothing about
+        accelerator counts fails the test.
+
+        Params (besides the test_volume_scaling ones):
+          max_rebl_nodes=27            nodes to scale up to
+          replace_cycles=2             number of compute-change replaces
+          replace_computes=a-b         instance types per replace cycle
+          fusion_compute=<type>        data compute for the scale-up (default: kv_compute)
+          peak_sample_interval=30      seconds between accelerator samples
+          scale_down_after_replace=False
+        """
+        self.max_rebl_nodes = self.input.param("max_rebl_nodes", 27)
+        self.replace_cycles = self.input.param("replace_cycles", 2)
+        self.peak_sample_interval = int(self.input.param("peak_sample_interval", 30))
+        scale_down_after_replace = self.input.param("scale_down_after_replace", False)
+
+        # Step 1 + 2a: clusters start at kv_nodes; load the data set
+        self.run_initial_setup_with_monitors()
+
+        self.compute["data"] = self.input.param("fusion_compute", self.compute["data"])
+        self.fusion_rebalances = dict()  # cluster.id -> list of rebalance IDs; see setUp
+        self.start_fusion_resource_monitors()
+
+        self.services = self.input.param("services", "data")
+        self.rebl_services = self.input.param("rebl_services", self.services).split("-")
+        rebl_service_keys = [(group, sorted(group.split(":"))[0]) for group in self.rebl_services]
+        initial_nodes = {service: self.num_nodes[service] for _, service in rebl_service_keys}
+
+        # Step 2b: scale every cluster straight to max_rebl_nodes
+        self.log_fusion_log_store_data_size()
+        self.log_fusion_pending_bytes()
+        self.PrintStep(f"Step 2: Scale all clusters from {initial_nodes} to {self.max_rebl_nodes} nodes")
+        for group, service in rebl_service_keys:
+            delta = self.max_rebl_nodes - self.num_nodes[service]
+            if delta == 0:
+                self.log.info(f"{group} already at {self.max_rebl_nodes} nodes, no scale-up needed")
+                continue
+            config = self.rebalance_config(group, delta)
+            self.rebalance_all_clusters(config)
+        self.test_cluster_on_off()
+
+        # Steps 3-4: replace cycles -- change compute so every node is replaced
+        original_compute = {service: self.compute[service] for _, service in rebl_service_keys}
+        peak_summaries = list()
+        for cycle in range(1, self.replace_cycles + 1):
+            self.log_fusion_log_store_data_size()
+            self.log_fusion_pending_bytes()
+            for group, service in rebl_service_keys:
+                new_compute = self._replace_compute_for_cycle(service, cycle, original_compute[service])
+                self.PrintStep(f"Step {cycle + 2}: Replace cycle {cycle} -- {group} compute "
+                               f"{self.compute[service]} -> {new_compute} on {self.max_rebl_nodes} nodes")
+                self.compute[service] = new_compute
+                config = self.rebalance_config(group, 0)
+                sampler = self._start_accelerator_peak_sampler(f"replace-{cycle}-{service}")
+                try:
+                    self.rebalance_all_clusters(config)
+                finally:
+                    peak_summaries.append(
+                        self._stop_accelerator_peak_sampler(sampler, self.num_nodes[service]))
+            self.trigger_backups()
+            self.test_cluster_on_off()
+
+        # Step 5: optional scale back
+        if scale_down_after_replace:
+            for group, service in rebl_service_keys:
+                delta = initial_nodes[service] - self.num_nodes[service]
+                if delta == 0:
+                    continue
+                self.PrintStep(f"Step 5: Scale {group} back to {initial_nodes[service]} nodes")
+                config = self.rebalance_config(group, delta)
+                self.rebalance_all_clusters(config)
+
+        self.validate_xdcr_and_restore()
+        self.assert_ebs_cleanup_all_clusters()
+
+        for summary in peak_summaries:
+            self.log.info(f"[peak-accelerators] {summary['label']}: all-cluster peak "
+                          f"{summary['total_peak']} at {summary['peak_at']}, within 10% of "
+                          f"peak for {summary['near_peak_mins']:.1f} min")
 
     def normal_mutations(self, cluster, wait_for_completion=True):
         while self.mutations:

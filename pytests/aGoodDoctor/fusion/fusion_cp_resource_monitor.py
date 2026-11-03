@@ -196,6 +196,24 @@ class FusionCPResourceMonitor:
 
         # Phase 2: Monitor hydration process and volume transitions
         while time.time() - start_time < timeout:
+            # Same terminal-state checks as Phase 1. Once the scaling job is
+            # healthy, hydration is over and the old nodes are being (or
+            # have been) ejected -- polling them for attached volumes only
+            # races the node swap-out (a full compute replace can leave no
+            # cached node reachable).
+            if rebalance_task.state in ["deployment_failed",
+                                        "deploymentFailed",
+                                        "redeploymentFailed",
+                                        "rebalance_failed",
+                                        "rebalanceFailed",
+                                        "scaleFailed"]:
+                return False
+            if rebalance_task.state == "healthy":
+                self.log.info(f"Cluster {cluster.id} is healthy; scaling "
+                              f"(and hydration) completed. Stopping guest "
+                              f"volume monitoring.")
+                return True
+
             # Get count of volumes currently attached to cluster nodes
             attached_volumes = fusion_monitor_util.get_attached_ebs_volumes_count(tenant, cluster, find_master_func=find_master_func)
 

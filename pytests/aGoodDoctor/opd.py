@@ -19,8 +19,7 @@ from membase.api.rest_client import RestConnection
 from cb_tools.cbstats import Cbstats
 from cb_tools.cbepctl import Cbepctl
 import time
-from custom_exceptions.exception import RebalanceFailedException,\
-    ServerUnavailableException
+from custom_exceptions.exception import RebalanceFailedException
 from py_constants.cb_constants.CBServer import CbServer
 from threading import Thread
 import threading
@@ -1356,83 +1355,111 @@ class OPD:
         # callers on failure. That silently defeated find_master()'s own
         # timeout too: find_master can't check its deadline while blocked
         # inside a refresh_cluster() call that never returns.
-        start = time.time()
-        deadline = start + 300
-        refetched_from_cp = False
+        #
+        # A cached node can stop answering for good: a compute swap or
+        # scale-in ejects it ("unknown pool") and then deletes it (DNS
+        # gone). Retrying only the cached list then spins until the
+        # deadline once every cached node has been swapped out (full
+        # 27-node replace in fusion_volume test_volume_peak_accelerators).
+        # So after a failed attempt, rebuild the list from the control
+        # plane, which knows the current nodes.
+        #
+        # One get_nodes() call on a dead host can itself block for ~300s
+        # (CBRestConnection.request retries connection errors for its whole
+        # default timeout), so the deadline can expire during the very
+        # first failed attempt -- before the fresh CP list is ever tried
+        # (fusion_cloud_volume_vibhav #12). So if the deadline passes right
+        # after a successful CP refetch, grant one extra window for the
+        # fresh list; the worst case stays bounded at ~2 windows.
+        window = 300
+        deadline = time.time() + window
+        extended = False
+        last_error = None
         while True:
+            if time.time() > deadline:
+                self.fail(
+                    f"refresh_cluster timed out after "
+                    f"{window * (2 if extended else 1)}s for cluster "
+                    f"{cluster.id}: no reachable node in "
+                    f"cluster.nodes_in_cluster (last error: {last_error})")
             if cluster.nodes_in_cluster:
                 try:
                     cluster.refresh_object(self.cluster_util.get_nodes(
                         random.choice(cluster.nodes_in_cluster)))
                     break
-                except ServerUnavailableException:
-                    pass
-                except IndexError:
-                    pass
-                # Every cached node can be gone, e.g. after a snapshot restore
-                # or fallback replacement swaps all nodes (fusion_volume #1067).
-                # Retrying the old list can never succeed then, so after 60s
-                # drop it once and let the branch below rebuild it from the CP.
-                if tenant is not None and not refetched_from_cp \
-                        and time.time() > start + 60:
+                except Exception as e:
+                    # ServerUnavailableException: node unreachable/deleted.
+                    # Plain Exception: get_nodes' "could not get node info"
+                    # after a non-member node answers "unknown pool".
+                    # IndexError: another thread emptied the list mid-pick.
+                    last_error = e
+                self.log.warning(
+                    f"refresh_cluster: cached node of cluster {cluster.id} "
+                    f"unusable ({last_error}); re-fetching nodes from CP")
+                try:
+                    cluster.refresh_object(
+                        self._get_cluster_nodes_from_cp(tenant, cluster, type))
+                except Exception as e:
+                    last_error = e
                     self.log.warning(
-                        f"refresh_cluster: no cached node of cluster {cluster.id} "
-                        f"reachable for 60s, refetching the node list from the CP")
-                    refetched_from_cp = True
-                    cluster.nodes_in_cluster = []
-                    continue
-                if time.time() > deadline:
-                    self.fail(
-                        f"refresh_cluster timed out after 300s for cluster "
-                        f"{cluster.id}: no reachable node in "
-                        f"cluster.nodes_in_cluster")
+                        f"refresh_cluster: CP node lookup failed for cluster "
+                        f"{cluster.id}: {e}")
+                else:
+                    if time.time() > deadline and not extended:
+                        extended = True
+                        deadline = time.time() + window
+                        self.log.warning(
+                            f"refresh_cluster: deadline passed while probing "
+                            f"stale nodes of cluster {cluster.id}; giving the "
+                            f"fresh CP node list one more {window}s window")
                 time.sleep(5)
             else:
-                if refetched_from_cp and time.time() > deadline:
-                    self.fail(
-                        f"refresh_cluster timed out after 300s for cluster "
-                        f"{cluster.id}: CP returned no reachable nodes")
                 self.log.critical("Cluster object: Nodes in cluster are reset by rebalance task.")
                 self.sleep(30)
-                # Local, not self.servers -- this can run concurrently, one
-                # thread per cluster, via monitor_rebalance/find_master
-                # (see monitor_rebalance's self.rest fix for the same
-                # class of bug). self.servers is also a framework-wide
-                # attribute (the full node.ini server list, read by e.g.
-                # setup_backup_locations's NFS client setup) that this
-                # branch would otherwise clobber with just this one
-                # cluster's nodes.
-                servers = DedicatedUtils.get_nodes(
-                    self.pod, tenant, cluster.id)
-                nodes = list()
-                for server in servers:
-                    temp_server = TestInputServer()
-                    temp_server.ip = server.get("hostname")
-                    temp_server.hostname = server.get("hostname")
-                    temp_server.services = server.get("services")
-                    temp_server.port = "18091"
-                    # cluster.username/password are CouchbaseCluster's
-                    # generic on-prem defaults ("Administrator"/"password",
-                    # class_definitions.py) -- never the real per-cluster
-                    # Capella admin credentials, which set_admin_credentials
-                    # (fusion_monitor_util.py) stores on cluster.rest_username/
-                    # rest_password instead. Using cluster.username/password
-                    # here silently downgraded every node rebuilt after a
-                    # rebalance-triggered nodes_in_cluster reset to a
-                    # generic bootstrap login that authenticates fine but
-                    # lacks Capella-specific scopes (e.g. fusion status
-                    # checks failed with "Forbidden: cluster.admin.fusion!
-                    # read" for the rest of the run) -- fall back to the
-                    # class defaults only if the real ones were never set.
-                    temp_server.rest_username = getattr(cluster, 'rest_username', None) or cluster.username
-                    temp_server.rest_password = getattr(cluster, 'rest_password', None) or cluster.password
-                    temp_server.hosted_on_cloud = True
-                    temp_server.memcached_port = "11207"
-                    temp_server.type = type
-                    if type == "columnar":
-                        temp_server.cbas_port = 18095
-                    nodes.append(temp_server)
-                cluster.refresh_object(nodes)
+                cluster.refresh_object(
+                    self._get_cluster_nodes_from_cp(tenant, cluster, type))
+
+    def _get_cluster_nodes_from_cp(self, tenant, cluster, type="dedicated"):
+        """The cluster's current nodes per the control plane, as
+        TestInputServer objects ready for cluster.refresh_object()."""
+        # Local, not self.servers -- this can run concurrently, one
+        # thread per cluster, via monitor_rebalance/find_master
+        # (see monitor_rebalance's self.rest fix for the same
+        # class of bug). self.servers is also a framework-wide
+        # attribute (the full node.ini server list, read by e.g.
+        # setup_backup_locations's NFS client setup) that this
+        # would otherwise clobber with just this one cluster's nodes.
+        servers = DedicatedUtils.get_nodes(
+            self.pod, tenant, cluster.id)
+        nodes = list()
+        for server in servers:
+            temp_server = TestInputServer()
+            temp_server.ip = server.get("hostname")
+            temp_server.hostname = server.get("hostname")
+            temp_server.services = server.get("services")
+            temp_server.port = "18091"
+            # cluster.username/password are CouchbaseCluster's
+            # generic on-prem defaults ("Administrator"/"password",
+            # class_definitions.py) -- never the real per-cluster
+            # Capella admin credentials, which set_admin_credentials
+            # (fusion_monitor_util.py) stores on cluster.rest_username/
+            # rest_password instead. Using cluster.username/password
+            # here silently downgraded every node rebuilt after a
+            # rebalance-triggered nodes_in_cluster reset to a
+            # generic bootstrap login that authenticates fine but
+            # lacks Capella-specific scopes (e.g. fusion status
+            # checks failed with "Forbidden: cluster.admin.fusion!
+            # read" for the rest of the run) -- fall back to the
+            # class defaults only if the real ones were never set.
+            temp_server.rest_username = getattr(cluster, 'rest_username', None) or cluster.username
+            temp_server.rest_password = getattr(cluster, 'rest_password', None) or cluster.password
+            temp_server.hosted_on_cloud = True
+            temp_server.memcached_port = "11207"
+            temp_server.type = type
+            if type == "columnar":
+                temp_server.cbas_port = 18095
+            nodes.append(temp_server)
+        return nodes
 
     def trigger_rollback(self):
         mem_only_items = 1000

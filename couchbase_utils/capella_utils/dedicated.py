@@ -440,36 +440,94 @@ class CapellaUtils(object):
             CapellaUtils.log.critical("Bucket update failed: %s" % resp.content)
         return resp.status_code
 
+    # errorTypes the CP public API returns for transient gateway/server
+    # failures (any 5xx is treated the same way).
+    SCALE_TRANSIENT_ERROR_TYPES = ["GatewayTimeout", "BadGateway",
+                                   "ServiceUnavailable", "InternalServerError"]
+
     @staticmethod
-    def scale(pod, tenant, cluster, specs, timeout=600):
+    def scale(pod, tenant, cluster, specs, timeout=600, transient_retries=3,
+              transient_wait=60):
         capella_api = CapellaAPI(pod.url_public,
                                  tenant.api_secret_key,
                                  tenant.api_access_key,
                                  tenant.user,
                                  tenant.pwd)
+        transient_failures = 0
         while True:
             resp = capella_api.update_cluster_sepcs(tenant.id,
                                                     tenant.projects[0], cluster.id, specs)
-            if resp.status_code != 202:
-                result = json.loads(resp.content)
-                CapellaUtils.log.critical(result)
-                if result["errorType"] in ["ClusterModifySpecsInvalidState", "EntityNotWritable", "EntityStateInvalid"]:
-                    # A terminal status ("restoringFailed", "deploymentFailed",
-                    # ...) never turns healthy, so waiting and retrying would
-                    # loop forever while the cluster keeps billing.
-                    failed = re.search(r"status is '([A-Za-z]*[Ff]ailed)'",
-                                       result.get("message", ""))
-                    if failed:
-                        raise Exception(
-                            "Cannot scale cluster {}: it is in terminal status "
-                            "'{}': {}".format(cluster.id, failed.group(1), result))
-                    CapellaUtils.wait_until_done(
-                        pod, tenant, cluster.id,
-                        "Wait for healthy cluster state", timeout=timeout)
-                else:
-                    raise Exception(result)
-            else:
+            if resp.status_code == 202:
                 break
+            try:
+                result = json.loads(resp.content)
+            except ValueError:
+                # e.g. an HTML 502/503/504 page from a load balancer
+                result = {"errorType": None,
+                          "statusCode": resp.status_code,
+                          "content": resp.content[:500]}
+            CapellaUtils.log.critical(result)
+            error_type = result.get("errorType")
+            if error_type in ["ClusterModifySpecsInvalidState", "EntityNotWritable", "EntityStateInvalid"]:
+                # A terminal status ("restoringFailed", "deploymentFailed",
+                # ...) never turns healthy, so waiting and retrying would
+                # loop forever while the cluster keeps billing.
+                failed = re.search(r"status is '([A-Za-z]*[Ff]ailed)'",
+                                   result.get("message", ""))
+                if failed:
+                    raise Exception(
+                        "Cannot scale cluster {}: it is in terminal status "
+                        "'{}': {}".format(cluster.id, failed.group(1), result))
+                CapellaUtils.wait_until_done(
+                    pod, tenant, cluster.id,
+                    "Wait for healthy cluster state", timeout=timeout)
+            elif (resp.status_code >= 500
+                  or error_type in CapellaUtils.SCALE_TRANSIENT_ERROR_TYPES):
+                # A gateway timeout can come back after the CP already
+                # accepted the request (fusion_cloud_volume_vibhav #14: 504
+                # on a 27-node replace). Resending blindly could queue a
+                # second scale, so first check whether one is now running.
+                transient_failures += 1
+                if transient_failures > transient_retries:
+                    raise Exception(result)
+                CapellaUtils.log.warning(
+                    f"Scale request for cluster {cluster.id} got a transient "
+                    f"error ({resp.status_code} {error_type}); checking in "
+                    f"{transient_wait}s whether the CP accepted it anyway")
+                time.sleep(transient_wait)
+                if CapellaUtils._cluster_change_in_progress(pod, tenant,
+                                                            cluster.id):
+                    CapellaUtils.log.warning(
+                        f"Cluster {cluster.id} is now changing; treating the "
+                        f"scale request as accepted despite the "
+                        f"{resp.status_code} response")
+                    break
+                CapellaUtils.log.warning(
+                    f"Cluster {cluster.id} shows no scale in progress; "
+                    f"resending the scale request (transient failure "
+                    f"{transient_failures}/{transient_retries})")
+            else:
+                raise Exception(result)
+
+    @staticmethod
+    def _cluster_change_in_progress(pod, tenant, cluster_id):
+        """True if the cluster is mid-change: its state is no longer
+        healthy (scaling, rebalancing, ...) or the CP has a job running
+        for it. A failed state raises, as wait_until_done does."""
+        state = CapellaUtils.get_cluster_state(pod, tenant, cluster_id)
+        if state in ["deployment_failed", "deploymentFailed",
+                     "redeploymentFailed", "rebalance_failed"]:
+            raise Exception(f"{state} for cluster {cluster_id}")
+        if state != "healthy":
+            return True
+        capella_api = CapellaAPI(pod.url_public,
+                                 tenant.api_secret_key,
+                                 tenant.api_access_key,
+                                 tenant.user,
+                                 tenant.pwd)
+        jobs = CapellaUtils.jobs(capella_api, pod, tenant, cluster_id)
+        return any((job.get("data") or {}).get("clusterId") == cluster_id
+                   for job in (jobs.get("data") or []))
 
     @staticmethod
     def get_cluster_specs(pod, tenant, cluster_id):

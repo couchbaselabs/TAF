@@ -25,7 +25,13 @@ from base64 import b64encode
 from datetime import datetime, timezone
 
 import requests
+from botocore.config import Config
 from botocore.exceptions import ClientError
+
+# abort_teardown() has to finish inside Jenkins' SIGTERM -> SIGKILL window
+# (~5s by default), so its calls fail fast instead of retrying.
+ABORT_CLIENT_CONFIG = Config(connect_timeout=2, read_timeout=3,
+                             retries={"max_attempts": 1})
 
 FLEET_TAG_KEY = "taf-docloader-fleet"
 # Value of FLEET_TAG_KEY on resources shared across runs (baked AMI, named
@@ -153,6 +159,9 @@ class DocLoaderFleet(object):
         self.asg_name = None
         self.instances = list()
         self.urls = list()
+        # Set by abort_teardown(); stops a launch still running in the
+        # background thread from creating (or keeping) the ASG.
+        self.aborted = False
 
     # ---------------------------------------------------------------- launch
     def launch(self):
@@ -459,6 +468,9 @@ class DocLoaderFleet(object):
         return {key: self.launch_template, "Version": str(new_version)}
 
     def _create_asg(self, subnets, lt_spec):
+        if self.aborted:
+            raise Exception("DocLoader fleet %s aborted before its ASG was "
+                            "created" % self.run_id)
         self.asg_name = self.run_id
         self.asg.create_auto_scaling_group(
             AutoScalingGroupName=self.asg_name,
@@ -469,6 +481,13 @@ class DocLoaderFleet(object):
             HealthCheckType="EC2",
             Tags=[dict(tag, PropagateAtLaunch=True)
                   for tag in self._tags(self.run_id)])
+        if self.aborted:
+            # abort_teardown() ran while the create call was in flight and
+            # found no ASG name yet
+            self._ignore(self.asg.delete_auto_scaling_group,
+                         AutoScalingGroupName=self.asg_name, ForceDelete=True)
+            raise Exception("DocLoader fleet %s aborted during launch"
+                            % self.run_id)
         # The ASG is only a launcher. Left alone it terminates loaders
         # mid-load: AZRebalance evens out zones once capacity returns in an
         # AZ that failed launches (fusion_volume #1063 lost a loader that
@@ -564,6 +583,55 @@ class DocLoaderFleet(object):
             self._ignore(self.s3.delete_object, Bucket=self.s3_bucket,
                          Key=self.artifact_key)
         self.log.info("DocLoader fleet %s torn down" % self.run_id)
+
+    def abort_teardown(self):
+        """Fast path for a killed run (Jenkins abort): only the calls that
+        stop the billing, no polling, short timeouts. Force-deleting the ASG
+        terminates its instances; the per-run launch template version and
+        ingress rule go too. A per-run SG (no-template mode) cannot be
+        deleted until the instances are gone, so it is left behind tagged
+        taf-docloader-fleet=<run_id>, as is the S3 artifact. Never raises."""
+        self.aborted = True
+        try:
+            asg = self.session.client("autoscaling", region_name=self.region,
+                                      config=ABORT_CLIENT_CONFIG)
+            ec2 = self.session.client("ec2", region_name=self.region,
+                                      config=ABORT_CLIENT_CONFIG)
+        except Exception as e:
+            self.log.critical("DocLoader fleet %s abort teardown: no AWS "
+                              "client: %s" % (self.run_id, e))
+            return
+        steps = list()
+        if self.asg_name:
+            steps.append(("delete ASG %s" % self.asg_name,
+                          asg.delete_auto_scaling_group,
+                          dict(AutoScalingGroupName=self.asg_name,
+                               ForceDelete=True)))
+        if self.ingress_rule_ids:
+            steps.append(("revoke ingress %s" % self.ingress_rule_ids,
+                          ec2.revoke_security_group_ingress,
+                          dict(GroupId=self.ingress_sg_id,
+                               SecurityGroupRuleIds=self.ingress_rule_ids)))
+        if self.lt_run_version:
+            key, version = self.lt_run_version
+            steps.append(("delete launch template version %s"
+                          % (self.lt_run_version,),
+                          ec2.delete_launch_template_versions,
+                          {key: self.launch_template,
+                           "Versions": [str(version)]}))
+        for label, func, kwargs in steps:
+            try:
+                func(**kwargs)
+            except Exception as e:
+                self.log.critical("DocLoader fleet %s abort teardown, %s: %s"
+                                  % (self.run_id, label, e))
+        leftovers = [r for r in (self.sg_id, self.launch_template_id,
+                                 self.artifact_key) if r]
+        self.log.critical(
+            "DocLoader fleet %s abort teardown done: ASG %s force-deleted%s"
+            % (self.run_id, self.asg_name or "(not created yet)",
+               "; left behind (tagged %s=%s): %s"
+               % (FLEET_TAG_KEY, self.run_id, leftovers) if leftovers else ""))
 
     def _wait_for_asg_deleted(self, timeout=900):
         end_time = time.time() + timeout

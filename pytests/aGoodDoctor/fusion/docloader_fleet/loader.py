@@ -20,6 +20,13 @@ import boto3
 from .dispatcher import FleetLoadDispatcher
 from .fleet import FLEET_TAG_KEY, DocLoaderFleet
 
+try:
+    # testrunner's SIGTERM/SIGINT handler (a Jenkins abort) runs these before
+    # exiting; tearDown() never gets the chance.
+    from framework_lib.framework import HelperLib
+except ImportError:
+    HelperLib = None
+
 
 class FleetDataLoader(object):
     PARAM_PREFIX = "loader_fleet_"
@@ -104,6 +111,8 @@ class FleetDataLoader(object):
         """Launch the fleet in the background so instance boot overlaps with
         whatever setup the test does next."""
         if self._launch is None:
+            if HelperLib is not None and not self.keep_fleet:
+                HelperLib.register_abort_callback(self.fleet.abort_teardown)
             self._launch = ThreadPoolExecutor(max_workers=1).submit(
                 self.fleet.launch)
         return self
@@ -144,3 +153,6 @@ class FleetDataLoader(object):
             self.fleet.teardown()
         except Exception as e:
             self.log.critical("DocLoader fleet teardown failed: %s" % e)
+        finally:
+            if HelperLib is not None:
+                HelperLib.unregister_abort_callback(self.fleet.abort_teardown)

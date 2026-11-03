@@ -109,11 +109,40 @@ class HelperLib(object):
 
         threading._register_atexit(_on_shutdown)
 
+    # Callables run first when the run is killed (e.g. a Jenkins abort). Jenkins
+    # follows SIGTERM with SIGKILL a few seconds later, before tearDown() gets
+    # to them, so register here anything that keeps costing money if a test
+    # dies with it alive. Each callback must be quick (a few API calls, no
+    # polling) and must not need the main thread.
+    _abort_callbacks = []
+
+    @staticmethod
+    def register_abort_callback(callback):
+        if callback not in HelperLib._abort_callbacks:
+            HelperLib._abort_callbacks.append(callback)
+
+    @staticmethod
+    def unregister_abort_callback(callback):
+        if callback in HelperLib._abort_callbacks:
+            HelperLib._abort_callbacks.remove(callback)
+
+    @staticmethod
+    def run_abort_callbacks():
+        # Newest first, like a stack of acquired resources. Snapshot the list:
+        # a callback may unregister itself.
+        for callback in reversed(list(HelperLib._abort_callbacks)):
+            try:
+                callback()
+            except Exception as e:
+                print("Critical:: abort cleanup %r failed: %s" % (callback, e),
+                      flush=True)
+
     @staticmethod
     def handle_kill_signal(signum, frame):
         print(f"Critical:: Abrupt termination due to signal {signum}")
         Parameters.ABORTED = True
         HelperLib.set_exit_code(signum)
+        HelperLib.run_abort_callbacks()
         HelperLib.cleanup()
         sys.exit(signum)
 

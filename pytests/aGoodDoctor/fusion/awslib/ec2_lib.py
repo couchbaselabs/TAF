@@ -6,7 +6,15 @@ Provides functionality to poll EC2 instances, filter by tags, SSH into machines,
 import json
 import time
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError
+
+# EC2 Describe* calls share an account-wide request-rate budget with the
+# control plane. Multi-cluster fusion runs poll several clusters at once and
+# hit RequestLimitExceeded with botocore's default of 4 retries (build #19);
+# list_instances then returns [] and monitors read that as "0 accelerators".
+# Standard mode backs off on throttling errors; 10 attempts rides out bursts.
+_CLIENT_CONFIG = Config(retries={"max_attempts": 10, "mode": "standard"})
 from typing import List, Dict, Optional, Any
 import logging
 
@@ -57,11 +65,12 @@ class AWSBase:
         """Create a low level client for the service specified."""
         try:
             if region is None:
-                return self.aws_session.client(service_name, endpoint_url=self.endpoint_url)
+                return self.aws_session.client(service_name, endpoint_url=self.endpoint_url,
+                                               config=_CLIENT_CONFIG)
             else:
                 return self.aws_session.client(
                     service_name, region_name=region,
-                    endpoint_url=self.endpoint_url)
+                    endpoint_url=self.endpoint_url, config=_CLIENT_CONFIG)
         except ClientError as e:
             self.logger.error(e)
 

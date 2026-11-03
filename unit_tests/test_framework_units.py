@@ -1906,5 +1906,166 @@ class TestQe7CostModel(unittest.TestCase):
         self.assertEqual({}, self.pricing.PriceBook(None, path).cache)
 
 
+def _import_framework_with_stubs():
+    """Import lib/framework_lib/framework.py with its heavy imports
+    (platform_constants, Sirius) stubbed, as a private module object so the
+    class-level abort callback list starts empty for each test."""
+    import importlib.util
+    import types
+    from unittest import mock
+
+    sirius_setup = types.ModuleType("sirius_client_framework.sirius_setup")
+    sirius_setup.SiriusSetup = mock.MagicMock()
+    platform_constants = types.ModuleType("platform_constants")
+    platform_constants.taf = mock.MagicMock()
+    stubs = {"platform_constants": platform_constants,
+             "sirius_client_framework": types.ModuleType(
+                 "sirius_client_framework"),
+             "sirius_client_framework.sirius_setup": sirius_setup}
+    path = os.path.join(LIB_DIR, "framework_lib", "framework.py")
+    spec = importlib.util.spec_from_file_location("_framework_under_test",
+                                                  path)
+    module = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(sys.modules, stubs):
+        spec.loader.exec_module(module)
+    return module
+
+
+class TestAbortCallbacks(unittest.TestCase):
+    """
+    HelperLib abort callbacks in lib/framework_lib/framework.py.
+
+    A Jenkins abort sends SIGTERM and then SIGKILL a few seconds later, so
+    tearDown() never runs and anything it would have deleted keeps billing.
+    Three aborted fusion_cloud_volume_vibhav builds left DocLoader fleet
+    ASGs (5 x c8g.8xlarge) running in qe-7 for up to 9 days that way.
+    """
+
+    def setUp(self):
+        from unittest import mock
+        self.framework = _import_framework_with_stubs()
+        self.helper = self.framework.HelperLib
+        self.mock = mock
+
+    def test_kill_signal_runs_callbacks_before_exit(self):
+        calls = []
+        self.helper.register_abort_callback(lambda: calls.append("fleet"))
+        with self.mock.patch.object(self.helper, "cleanup",
+                                    side_effect=lambda: calls.append("sirius")):
+            with self.assertRaises(SystemExit):
+                self.helper.handle_kill_signal(15, None)
+        self.assertEqual(calls, ["fleet", "sirius"])
+        self.assertTrue(self.framework.Parameters.ABORTED)
+
+    def test_failing_callback_does_not_block_the_others(self):
+        calls = []
+
+        def boom():
+            raise RuntimeError("AWS unreachable")
+
+        self.helper.register_abort_callback(lambda: calls.append("first"))
+        self.helper.register_abort_callback(boom)
+        self.helper.register_abort_callback(lambda: calls.append("last"))
+        self.helper.run_abort_callbacks()
+        # newest first; boom in the middle did not stop "first"
+        self.assertEqual(calls, ["last", "first"])
+
+    def test_unregistered_callback_does_not_run(self):
+        calls = []
+
+        def cb():
+            calls.append("ran")
+
+        self.helper.register_abort_callback(cb)
+        self.helper.register_abort_callback(cb)  # registered once only
+        self.assertEqual(self.helper._abort_callbacks, [cb])
+        self.helper.unregister_abort_callback(cb)
+        self.helper.unregister_abort_callback(cb)  # no error when absent
+        self.helper.run_abort_callbacks()
+        self.assertEqual(calls, [])
+
+
+class TestDocLoaderFleetAbortTeardown(unittest.TestCase):
+    """
+    DocLoaderFleet.abort_teardown() in
+    pytests/aGoodDoctor/fusion/docloader_fleet/fleet.py: the fast path run
+    from the abort callback. It must force-delete the ASG (which terminates
+    the instances) without any polling, and must stop a launch that is still
+    running in the background thread from leaving an ASG behind.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        # Load fleet.py on its own: the package __init__ pulls in the
+        # dispatcher, which needs the Couchbase SDK.
+        import importlib.util
+        path = os.path.join(PROJECT_ROOT, "pytests", "aGoodDoctor", "fusion",
+                            "docloader_fleet", "fleet.py")
+        spec = importlib.util.spec_from_file_location("_fleet_under_test",
+                                                      path)
+        cls.fleet_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.fleet_module)
+
+    def setUp(self):
+        from unittest import mock
+        self.asg = mock.MagicMock(name="autoscaling")
+        self.ec2 = mock.MagicMock(name="ec2")
+        clients = {"autoscaling": self.asg, "ec2": self.ec2}
+        session = mock.MagicMock()
+        session.client.side_effect = \
+            lambda name, **kwargs: clients.get(name, mock.MagicMock())
+        self.session = session
+        self.fleet = self.fleet_module.DocLoaderFleet(
+            mock.MagicMock(), session, "us-east-1", taf_path="/tmp",
+            launch_template="taf-docloader-fleet")
+
+    def test_force_deletes_asg_and_run_resources_without_waiting(self):
+        self.fleet.asg_name = self.fleet.run_id
+        self.fleet.ingress_sg_id = "sg-1"
+        self.fleet.ingress_rule_ids = ["sgr-1"]
+        self.fleet.lt_run_version = ("LaunchTemplateName", 7)
+        self.fleet.abort_teardown()
+
+        self.asg.delete_auto_scaling_group.assert_called_once_with(
+            AutoScalingGroupName=self.fleet.run_id, ForceDelete=True)
+        self.asg.describe_auto_scaling_groups.assert_not_called()
+        self.ec2.revoke_security_group_ingress.assert_called_once_with(
+            GroupId="sg-1", SecurityGroupRuleIds=["sgr-1"])
+        self.ec2.delete_launch_template_versions.assert_called_once_with(
+            LaunchTemplateName="taf-docloader-fleet", Versions=["7"])
+        self.assertTrue(self.fleet.aborted)
+        # fail-fast clients, not the fleet's default (retrying) ones
+        for call in self.session.client.call_args_list[-2:]:
+            self.assertIs(call.kwargs.get("config"),
+                          self.fleet_module.ABORT_CLIENT_CONFIG)
+
+    def test_never_raises_when_aws_calls_fail(self):
+        self.fleet.asg_name = self.fleet.run_id
+        self.fleet.lt_run_version = ("LaunchTemplateName", 7)
+        self.asg.delete_auto_scaling_group.side_effect = \
+            RuntimeError("timeout")
+        self.fleet.abort_teardown()  # must not raise
+        # a failed ASG delete does not skip the remaining steps
+        self.ec2.delete_launch_template_versions.assert_called_once()
+
+    def test_abort_before_asg_exists_blocks_its_creation(self):
+        self.fleet.abort_teardown()
+        self.asg.delete_auto_scaling_group.assert_not_called()
+        with self.assertRaises(Exception):
+            self.fleet._create_asg(["subnet-1"], {"LaunchTemplateName": "x"})
+        self.asg.create_auto_scaling_group.assert_not_called()
+
+    def test_abort_during_asg_create_deletes_it(self):
+        # abort_teardown() runs on the main thread while the launch thread
+        # is inside create_auto_scaling_group, before asg_name is usable
+        def create(**kwargs):
+            self.fleet.aborted = True
+        self.asg.create_auto_scaling_group.side_effect = create
+        with self.assertRaises(Exception):
+            self.fleet._create_asg(["subnet-1"], {"LaunchTemplateName": "x"})
+        self.asg.delete_auto_scaling_group.assert_called_once_with(
+            AutoScalingGroupName=self.fleet.run_id, ForceDelete=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,86 +1,85 @@
 """
-Fusion Billing Volume Test — validates CP database billing entries after every rebalance.
+Fusion Billing Volume Test -- CP database billing verification layered onto
+the VolumeTest flows.
 
-Layer 3 test class. Extends VolumeTest to reuse all cluster setup, data loading,
-and rebalance orchestration.  After every fusion rebalance completes (accelerator
-nodes killed), queries the CP Couchbase database via kubectl to verify that the
-correct PagerTask billing documents were written.
+Layer 3 test class. Extends VolumeTest and runs its flows UNCHANGED, with
+billing checks hooked around every VolumeTest.rebalance_all_clusters():
 
-Key invariants validated per rebalance:
-  - One PagerTask per completed accelerator node (no missing records)
-  - shardSizeInBytes >= 0 for every task
-  - downloadCompletedAt is non-zero and after registeredAt
-  - usageCategory = "Fusion 2"
-  - No duplicate nodeIDs (idempotency: the /complete handler is best-effort)
-  - TTL (META.expiration) is set on every PagerTask
-  - billing.variable creditQuantity matches usage*basePrice*uplift AND
-    usage*live-credit-factors, cross-checked against summed PagerTask GiB
-    (BillPagerTasks triggered on demand, see module docstring)
+  test_billing_volume            VolumeTest.test_volume_scaling() + billing,
+                                 INLINE on the main thread. Billing is the
+                                 point of this test: every billing problem is
+                                 recorded as it is found and the test fails
+                                 once, at the end, with the full list (one
+                                 bad rebalance does not hide the rest).
+  test_volume_peak_accelerators  VolumeTest.test_volume_peak_accelerators()
+                                 + billing on a SEPARATE BACKGROUND THREAD.
+                                 Billing must never break, slow down or fail
+                                 this (very expensive) run: every billing
+                                 query/trigger/check runs on one daemon
+                                 thread (_BillingWorker), every problem or
+                                 error is only logged as a WARNING
+                                 ("[billing] ANOMALY"), and at the end the
+                                 main thread waits at most
+                                 billing_end_wait_secs for billing work.
+                                 Run it through this class to get billing;
+                                 through VolumeTest it has none.
 
-Separately, once per wall-clock UTC hour (not per rebalance — see below):
-  - models.HourlyBillingRecord's billed node count for that hour is compared
-    against the true peak live node count TAF itself observed during that
-    hour, and every scaling operation that overlapped it is logged alongside
+What is verified (both tests):
+  per rebalance  billing.pagerTask: waits for one per accelerator the test
+                 observed and fails on a different count; shardSizeInBytes,
+                 downloadCompletedAt, usageCategory, TTL; no duplicate
+                 nodeIDs; billing.variable for every UTC day the rebalance
+                 touched (BillPagerTasks triggered on demand); AWS-burn-vs-
+                 bill estimate (informational); a fresh re-read of every
+                 earlier rebalance's variable record (overwrite check)
+  per UTC hour   HourlyBillingWindowTracker: CP-billed node count vs the
+                 nodes TAF observed (fusion_cp_billing_monitor.py)
+  end of run     fixed SSD + bucket charge VALUES on every hourly record since
+                 the first full hour after setup (verify_fixed_billing_values),
+                 and at least one rebalance billed (require_fusion_rebalance)
 
-Required test parameters (in addition to VolumeTest params):
-  cp_eks_cluster_name   CP EKS cluster name (e.g. "qe-7-cp-eks", required)
-  cp_role_arn           IAM role to assume for CP cluster access, e.g.
-                        jenkins-cp-cli (required)
-  cp_external_id        External ID required by the role's trust policy
-                        (optional, depends on the role)
-  cp_namespace          k8s namespace where CP Couchbase runs (optional)
+models.HourlyBillingRecord is deliberately not checked per rebalance: an
+on-demand ClusterBilling right after a rebalance gives a misleading picture
+of the hour (see the CAUTION note in fusion_cp_billing_monitor.py). The
+hourly tracker triggers it once per hour after phone-home data settles.
 
-CP Couchbase credentials are never passed as test params — KubectlCPDBUtil
+Params (on top of the VolumeTest flow's own params):
+  billing_verification           default True; False = no billing at all
+  verify_variable_and_hourly_billing  default True; False skips the
+                                 on-demand billing.variable check and the
+                                 hourly tracker (both trigger real CP jobs)
+  require_fusion_rebalance       default True
+  verify_fixed_billing_values    default True
+  fail_on_hourly_billing_mismatch  default True (a mismatch is a billing
+                                 problem; False only logs it)
+  inter_rebalance_wait_secs      gap after every rebalance (main thread);
+                                 default 600 (billing) / 0 (peak)
+  billing_end_wait_secs          peak only: max wait at the end for billing
+                                 work (default 1800)
+  hourly_billing_flush_at_end    wait for the last hour(s) to become
+                                 reportable; default True (billing) /
+                                 False (peak)
+  hourly_billing_poll_interval_secs, hourly_billing_report_delay_minutes,
+  hourly_billing_flush_timeout_secs (grace after the last pending hour is
+  due, default 2400), cp_db_refresh_secs (reconnect age, default 2400)
+  cp_eks_cluster_name, cp_role_arn, cp_external_id (or
+  jenkins_cpcli_role_external_id), cp_namespace -- CP DB access; names are
+  auto-derived from the pod URL / account_id when not given
+
+CP Couchbase credentials are never passed as test params -- KubectlCPDBUtil
 reads them from the cluster-wide cp-couchbase-auth Secret once connected.
 
-test_billing_volume() verifies, per rebalance, the billing.variable
-document — normally only written by its own daily cron job, but
-FusionCPBillingMonitor's trigger_and_verify_variable_record() fires that
-job on demand via the internal-support API, so this check runs inline
-without waiting for cron. Controlled by verify_variable_and_hourly_billing
-(default True, independent of billing_verification so it can be disabled
-on its own) — the name is historical; it now also gates whether
-HourlyBillingWindowTracker runs at all.
-
-models.HourlyBillingRecord is deliberately NOT checked per-rebalance
-anymore. It used to be, via the same kind of on-demand trigger as
-billing.variable, but that gives an inaccurate/misleading picture of an
-hour's billing — see the CAUTION note in fusion_cp_billing_monitor.py's
-module docstring for why. Instead, HourlyBillingWindowTracker
-(fusion_cp_billing_monitor.py) runs as a background thread for the
-lifetime of test_billing_volume(), independently tracking the true peak
-live node count and every scaling operation per wall-clock UTC hour, then
-— once phone-home data has had time to settle (hourly_billing_report_delay_minutes,
-default 20 minutes past the hour) — triggers ClusterBilling exactly once
-per hour and logs a comparison. See fusion_cp_billing_monitor.py's
-HourlyBillingWindowTracker docstring for the on-demand-trigger mechanics.
-A mismatch counts as a billing failure unless
-fail_on_hourly_billing_mismatch=False (then it is only logged).
-
-Billing failures do not stop the run: each one is recorded and the test
-fails once at the end with the full list, so one bad rebalance does not
-hide problems in the rebalances after it.
-
-A minimum inter_rebalance_wait_secs gap (default 10 minutes) is enforced
-between the end of one rebalance batch and the start of the next. After
-every rebalance's billing checks, the billing.variable record of every prior
-rebalance seen in the run so far is also re-fetched fresh from the CP
-database (not reused/cached) and logged, so a later rebalance's on-demand
-BillPagerTasks trigger silently overwriting an earlier rebalance's record
-would show up in the logs.
-
 test_verify_variable_billing_records() remains as a standalone utility for
-checking billing.variable against arbitrary planUUIDs from a PAST
-test_billing_volume() run (e.g. one that predates this on-demand-trigger
-capability, or ran with verify_variable_and_hourly_billing=False) without
-re-running the whole volume test — pass the planUUIDs logged by that earlier
-run (grep its log for "Scheduled billing check:").
+checking billing.variable against planUUIDs from a past run (grep its log for
+"Scheduled billing check:").
 """
 
+import queue
 import re
 import threading
 import time
-from datetime import datetime, timezone
+import traceback
+from datetime import datetime, timedelta, timezone
 
 from capellaAPI.capella.dedicated.CapellaAPI import CapellaAPI
 from capella_utils.dedicated import CapellaUtils
@@ -103,32 +102,174 @@ CP_EKS_REGION = "us-east-1"
 # dedicatedbasetestcase.py itself already sniffs via url.find("qe-")/"sbx-"/"dev".
 _SANDBOX_SLUG_RE = re.compile(r"(qe|sbx|dev)-\d+")
 
+# Test methods whose billing runs on the background thread and never fails
+# the test (see module docstring).
+_BACKGROUND_BILLING_TESTS = {"test_volume_peak_accelerators"}
+
+# ClusterBilling runs at :15 for the hour that just ended; give a fixed-cost
+# check this long past its first billingPeriod before expecting records.
+_FIRST_HOURLY_RECORD_GRACE = timedelta(minutes=20)
+
+
+class _SafeAcceleratorCostTracker(AcceleratorCostTracker):
+    """observe() is called from inside VolumeTest's own accelerator-monitor
+    loop (main flow) -- it must never raise there."""
+
+    def observe(self, instances):
+        try:
+            super().observe(instances)
+        except Exception:
+            pass
+
+
+class _BillingWorker:
+    """Single daemon thread running billing jobs one at a time, in submit
+    order. A job can never propagate an exception out of the thread."""
+
+    def __init__(self, log, on_error):
+        self.log = log
+        self._on_error = on_error
+        self._q = queue.Queue()
+        self._thread = threading.Thread(
+            target=self._run, name="billing-sidecar", daemon=True)
+        self._thread.start()
+
+    def submit(self, label, fn, *args, **kwargs):
+        self._q.put((label, fn, args, kwargs))
+
+    def _run(self):
+        while True:
+            item = self._q.get()
+            try:
+                if item is None:
+                    return
+                label, fn, args, kwargs = item
+                start = time.time()
+                try:
+                    fn(*args, **kwargs)
+                    self.log.info(f"[billing] {label}: done in {time.time() - start:.0f}s")
+                except BaseException as e:  # noqa: BLE001 -- isolation is the point
+                    try:
+                        self._on_error(label, e, traceback.format_exc())
+                    except BaseException:
+                        pass
+            finally:
+                self._q.task_done()
+
+    def wait_idle(self, timeout_secs):
+        """Wait until every submitted job finished; False on timeout."""
+        deadline = time.time() + max(0, timeout_secs)
+        while self._q.unfinished_tasks:
+            if time.time() >= deadline:
+                return False
+            time.sleep(5)
+        return True
+
+    def stop(self):
+        self._q.put(None)
+
 
 class FusionBillingVolumeTest(VolumeTest):
-    """
-    Fusion billing volume test.
+    """VolumeTest flows with CP billing verification -- inline for
+    test_billing_volume, on a background thread for
+    test_volume_peak_accelerators (see module docstring)."""
 
-    Runs the same horizontal scaling loop as VolumeTest.test_volume_scaling() and
-    adds billing verification after every rebalance: queries the CP Couchbase
-    database to confirm PagerTask records were written correctly.
-    """
+    # -------------------------------------------------------------------------
+    # setUp / tearDown
+    # -------------------------------------------------------------------------
 
     def setUp(self):
         super().setUp()
 
-        # CP EKS cluster access parameters -- auto-derived (see
-        # _derive_cp_eks_cluster_name/_derive_cp_role_arn) so a billing run
-        # doesn't need extra Jenkins-side params on top of the usual fusion
-        # ones; still overridable via test params for a differently-named
-        # CP cluster/role.
+        # Background (never-fail) mode is decided by which test is running,
+        # so setUp itself already knows whether a billing problem may raise.
+        self._billing_background = self._testMethodName in _BACKGROUND_BILLING_TESTS
+
+        # Defaults first, so hooks and tearDown can rely on these existing
+        # even if the background-mode setup below fails.
+        self.billing_monitor = None
+        self.kubectl_cp_db_util = None
+        self.cost_monitor = None
+        self._cp_db_connected_at = 0.0
+        self._billing_lock = threading.Lock()
+        self._billing_failures = []
+        self._billing_reported = False
+        self._billing_worker = None
+        self._billing_hooks_enabled = False
+        self._billing_setup_error = None
+        self._hourly_trackers = {}
+        # Every (tenant, cluster, plan_uuid) seen over the run, never cleared
+        # -- re-read after every rebalance to catch a later rebalance's
+        # BillPagerTasks overwriting an earlier rebalance's variable record.
+        self._all_billing_checks = []
+        self._rebalance_counter = 0
+        self._last_step_label = None
+        self._batch_cost_trackers = {}
+        self._batch_monitor_end = None
+        self._fixed_billing_since = None
+        self.cp_eks_cluster_name = None
+        self.cp_role_arn = None
+        self.cp_external_id = None
+        self.cp_namespace = None
+
+        # billing_verification=False disables CP DB checks entirely -- the
+        # connect is skipped too, so a broken CP connection can't abort setUp.
+        self.billing_verification = self.input.param("billing_verification", True)
+        # Gates the on-demand billing.variable check and the hourly tracker:
+        # those trigger real CP jobs rather than only reading.
+        self.verify_variable_and_hourly_billing = self.input.param(
+            "verify_variable_and_hourly_billing", True)
+        self.require_fusion_rebalance = self.input.param("require_fusion_rebalance", True)
+        self.verify_fixed_billing_values = self.input.param("verify_fixed_billing_values", True)
+
+        bg = self._billing_background
+        self.inter_rebalance_wait_secs = int(self.input.param(
+            "inter_rebalance_wait_secs", 0 if bg else 600))
+        self.billing_end_wait_secs = int(self.input.param("billing_end_wait_secs", 1800))
+        self.hourly_billing_flush_at_end = self.input.param(
+            "hourly_billing_flush_at_end", not bg)
+
+        self.hourly_billing_poll_interval_secs = self.input.param(
+            "hourly_billing_poll_interval_secs",
+            HourlyBillingWindowTracker.DEFAULT_POLL_INTERVAL_SECS)
+        self.hourly_billing_report_delay_minutes = self.input.param(
+            "hourly_billing_report_delay_minutes",
+            HourlyBillingWindowTracker.DEFAULT_REPORT_DELAY_MINUTES)
+        # Grace AFTER the last pending hour becomes due (stop_and_flush
+        # measures from there): room for the tracker's retries.
+        self.hourly_billing_flush_timeout_secs = self.input.param(
+            "hourly_billing_flush_timeout_secs", 2400)
+        # On by default. AV-140399/AV-140402 were closed "As Designed" and
+        # neither is about the billed node count, so a billed-vs-observed
+        # node count mismatch for an hour is a finding, not known noise.
+        self.fail_on_hourly_billing_mismatch = self.input.param(
+            "fail_on_hourly_billing_mismatch", True)
+        # The jenkins-cp-cli session KubectlCPDBUtil assumes expires after
+        # about an hour; _fresh_billing_monitor() reconnects once older.
+        self.cp_db_refresh_secs = self.input.param("cp_db_refresh_secs", 2400)
+
+        if not self.billing_verification:
+            return
+        if not bg:
+            self._init_cp_access()
+            return
+        try:
+            self._init_cp_access(connect=False)
+        except Exception as e:
+            self._billing_setup_error = f"billing setup failed, billing disabled: {e}"
+            self.billing_verification = False
+            self.log.warning(f"[billing] {self._billing_setup_error}")
+
+    def _init_cp_access(self, connect=True):
+        """Resolve CP access params (and connect, inline mode). Raises."""
+        # Auto-derived so a billing run needs no extra Jenkins-side params;
+        # still overridable for a differently-named CP cluster/role.
         self.cp_eks_cluster_name = self.input.param(
             "cp_eks_cluster_name", None) or self._derive_cp_eks_cluster_name()
         self.cp_role_arn = self.input.param(
             "cp_role_arn", None) or self._derive_cp_role_arn()
-        # Same external ID already used elsewhere in this suite to assume
-        # cp-cli-adjacent roles (jenkins_cpcli_role_external_id) -- cp_role_arn
-        # is the same jenkins-cp-cli role, so its trust policy expects the
-        # same external ID unless a test explicitly overrides cp_external_id.
+        # cp_role_arn is the same jenkins-cp-cli role, so its trust policy
+        # expects the same external ID unless overridden.
         self.cp_external_id = self.input.param(
             "cp_external_id",
             self.input.param("jenkins_cpcli_role_external_id", None))
@@ -139,120 +280,24 @@ class FusionBillingVolumeTest(VolumeTest):
                 f"'{self.pod.url_public}' has no recognizable sandbox slug, "
                 "and/or no account_id is available via tenant.account_id or "
                 "the ini-wide [capella] account_id) -- pass them explicitly "
-                "via -p cp_eks_cluster_name=<name>,cp_role_arn=<arn>"
-            )
-
-        # billing_verification=False disables CP DB checks (useful for debugging
-        # connectivity issues without stopping the whole test) — so the initial
-        # connect must be skipped too, not just the later assertions, otherwise
-        # a broken CP connection still aborts setUp() regardless of this flag.
-        self.billing_verification = self.input.param("billing_verification", True)
-
-        # Independent of billing_verification: gates the on-demand
-        # billing.variable / models.HourlyBillingRecord checks specifically,
-        # since those mutate real billing state (trigger real CP jobs) rather
-        # than just reading it, unlike the PagerTask checks.
-        self.verify_variable_and_hourly_billing = self.input.param(
-            "verify_variable_and_hourly_billing", True
-        )
-
-        if self.billing_verification:
+                "via -p cp_eks_cluster_name=<name>,cp_role_arn=<arn>")
+        # AWS burn-vs-CP-bill estimate, logged (never asserted).
+        self.cost_monitor = FusionCostMonitor(self.fusion_aws_util, self.log)
+        if connect:
             self._connect_cp_db()
 
-        # Minimum gap enforced between the end of one rebalance batch and the
-        # start of the next.
-        self.inter_rebalance_wait_secs = self.input.param(
-            "inter_rebalance_wait_secs", 600
-        )
-
-        # Tracks (cluster, plan_uuid) pairs collected during the current rebalance
-        # batch; reset after each batch's billing check
-        self._pending_billing_checks = []
-
-        # Every (tenant, cluster, plan_uuid) triple seen over the whole test
-        # run, never cleared -- used to re-verify, fresh from the CP database,
-        # that older rebalances' billing.variable records are still intact
-        # (not overwritten) after each new rebalance
-        self._all_billing_checks = []
-
-        # AWS burn-vs-CP-bill cost estimate, logged (never asserted -- see
-        # fusion_cost_monitor.py module docstring) alongside every rebalance's
-        # billing verification. self.cost_monitor is stateless/reusable
-        # across rebalances (only caches on-demand pricing lookups);
-        # self._cost_trackers holds one AcceleratorCostTracker per
-        # in-flight plan_uuid, populated live during monitor_cluster_status()
-        # and consumed (then discarded) in _run_billing_checks_for_batch().
-        self.cost_monitor = FusionCostMonitor(self.fusion_aws_util, self.log)
-        self._cost_trackers = {}
-
-        # HourlyBillingWindowTracker params -- see module docstring on
-        # fusion_cp_billing_monitor.py for why this replaces triggering
-        # ClusterBilling immediately after every rebalance. Trackers
-        # themselves are created per-cluster in test_billing_volume() once
-        # clusters exist (initial_setup()), not here.
-        self.hourly_billing_poll_interval_secs = self.input.param(
-            "hourly_billing_poll_interval_secs",
-            HourlyBillingWindowTracker.DEFAULT_POLL_INTERVAL_SECS,
-        )
-        self.hourly_billing_report_delay_minutes = self.input.param(
-            "hourly_billing_report_delay_minutes",
-            HourlyBillingWindowTracker.DEFAULT_REPORT_DELAY_MINUTES,
-        )
-        self.hourly_billing_flush_timeout_secs = self.input.param(
-            # Grace AFTER the last pending hour becomes due (stop_and_flush
-            # measures from there): room for the tracker's retries.
-            "hourly_billing_flush_timeout_secs",
-            2400,
-        )
-        # On by default. This used to be off, citing AV-140399/AV-140402 as
-        # an open CP gap, but both were closed "As Designed" and neither is
-        # about the billed node count -- so a billed-vs-observed node count
-        # mismatch for an hour is a finding, not known noise. Like every
-        # other billing check here it is collected and reported at the end
-        # of the run (see _billing_failure), not raised mid-run.
-        self.fail_on_hourly_billing_mismatch = self.input.param(
-            "fail_on_hourly_billing_mismatch", True
-        )
-        self._hourly_trackers = {}
-
-        # Billing problems found during the run. A volume run is long and
-        # expensive, so a billing mismatch on rebalance 2 must not stop
-        # rebalances 3..N from being checked: every billing check records
-        # its failure here and the test fails once, at the end, with the
-        # full list (see _fail_on_billing_failures).
-        self._billing_failures = []
-
-        # The jenkins-cp-cli session KubectlCPDBUtil assumes expires after
-        # about an hour, and a single rebalance at 27 nodes can outlast
-        # that. Anything that queries the CP DB goes through
-        # _fresh_billing_monitor(), which reconnects once the connection is
-        # older than this.
-        self.cp_db_refresh_secs = self.input.param("cp_db_refresh_secs", 2400)
-
     def _derive_cp_eks_cluster_name(self):
-        """
-        Derive the CP EKS cluster name from the pod URL's sandbox slug (see
-        _SANDBOX_SLUG_RE above). Returns None if no slug is found (e.g. a
-        "stage"/prod-style URL with no such convention) -- setUp then raises
-        with a clear message rather than silently proceeding with None.
-        """
+        """CP EKS cluster name from the pod URL's sandbox slug, or None (e.g.
+        a "stage"/prod-style URL with no such convention)."""
         match = _SANDBOX_SLUG_RE.search(self.pod.url_public)
         if not match:
             return None
         return f"{match.group(0)}-cp-eks"
 
     def _derive_cp_role_arn(self):
-        """
-        Derive cp_role_arn using the same arn:aws:iam::{account_id}:role/
-        jenkins-cp-cli convention as resolve_fusion_aws_credentials() in
-        fusion_aws_util.py, and the same account_id source: the primary
-        tenant's own account_id (multi-account runs), falling back to the
-        ini-wide [capella] account_id (single-account, the common case).
-        VolumeTest (this class's base) only ever exposes self.tenants (a
-        list) -- there is no singular self.tenant here, unlike
-        _FusionTestBase-derived test classes.
-        Returns None if no account_id is available from either source.
-        """
+        """arn:aws:iam::{account_id}:role/jenkins-cp-cli, account_id from the
+        primary tenant (multi-account runs) or the ini-wide [capella]
+        account_id; None if neither. VolumeTest only exposes self.tenants."""
         primary_tenant = self.tenants[0] if self.tenants else None
         account_id = getattr(primary_tenant, "account_id", None) \
             or self.input.capella.get("account_id")
@@ -261,32 +306,36 @@ class FusionBillingVolumeTest(VolumeTest):
         return f"arn:aws:iam::{account_id}:role/{FUSION_ASSUME_ROLE_NAME}"
 
     def tearDown(self):
-        # Defensive cleanup only -- the normal path is test_billing_volume()
-        # itself calling _stop_hourly_billing_trackers() (which flushes
-        # pending hours) before returning. If the test failed/raised before
-        # reaching that call, any leftover trackers are still daemon
-        # threads and won't block process exit, but signal them to stop
-        # rather than leaving them polling against a connection tearDown is
-        # about to close. Not a flush (no point waiting minutes in a
-        # tearDown for a test that already failed).
-        for tracker in getattr(self, "_hourly_trackers", {}).values():
-            tracker.stop()
+        # Best-effort billing cleanup; must never stop VolumeTest's own
+        # tearDown (cluster cleanup, log collection) from running. Trackers
+        # are only stopped here (no flush): the normal path flushes them at
+        # the end of the test itself.
+        try:
+            self._billing_hooks_enabled = False
+            if getattr(self, "_billing_worker", None):
+                self._billing_worker.stop()
+        except Exception as e:
+            self.log.warning(f"Error stopping billing worker: {e}")
+        for tracker in list(getattr(self, "_hourly_trackers", {}).values()):
+            try:
+                tracker.stop()
+            except Exception as e:
+                self.log.warning(f"Error stopping hourly billing tracker: {e}")
         self._hourly_trackers = {}
 
-        # If the test died before reaching its own end-of-run report, still
-        # print whatever billing problems were found so far.
-        failures = getattr(self, "_billing_failures", [])
-        if failures:
+        # If the test died before its own end-of-run report, still print
+        # whatever billing problems were found so far.
+        failures = list(getattr(self, "_billing_failures", []))
+        if failures and not getattr(self, "_billing_reported", False):
             self.log.error(
                 f"Billing problems found before the test stopped "
                 f"({len(failures)}):\n" + "\n".join(f"  - {f}" for f in failures))
 
-        kubectl_cp_db_util = getattr(self, "kubectl_cp_db_util", None)
-        if kubectl_cp_db_util:
-            try:
-                kubectl_cp_db_util.disconnect()
-            except Exception as e:
-                self.log.warning(f"Error while disconnecting CP DB kubectl util: {e}")
+        try:
+            if getattr(self, "kubectl_cp_db_util", None):
+                self.kubectl_cp_db_util.disconnect()
+        except Exception as e:
+            self.log.warning(f"Error while disconnecting CP DB kubectl util: {e}")
         super().tearDown()
 
     # -------------------------------------------------------------------------
@@ -295,38 +344,22 @@ class FusionBillingVolumeTest(VolumeTest):
 
     def _connect_cp_db(self):
         """
-        (Re)establish the CP EKS connection, replacing any previous connection.
+        (Re)establish the CP EKS connection, replacing any previous one.
+        Raises on failure.
 
         KubectlCPDBUtil must be given genuine BASE credentials so its own
-        nested IAMLib can independently assume cp_role_arn -- never
-        self.aws_iam.get_credentials(), which is the *already-assumed*
-        jenkins-cp-cli session self.fusion_aws_util/etc. use for general
-        EC2/S3/FIS access. Passing an already-assumed role's temp
-        credentials through as if they were base creds makes KubectlCPDBUtil
-        try to re-assume the SAME role from a session that's already that
-        role, which AWS rejects (seen live: "arn:aws:sts::<acct>:assumed-
-        role/jenkins-cp-cli/<session> isn't the right user to assume the
-        role"). Same fix/reasoning as fusion_billing_test.py's
-        _connect_cp_db (Gerrit 249816): use only explicit raw
-        aws_access_key/aws_secret_key test-param overrides, or leave them
-        unset entirely -- KubectlCPDBUtil's own IAMLib then falls back to
-        the AWS_ACCESS_KEY_ID_004/AWS_SECRET_ACCESS_KEY_004 base ("004
-        test IAM user") env vars and does its own one-time AssumeRole of
-        cp_role_arn from that clean base, same as every other fusion
-        test's default credential path (resolve_fusion_aws_credentials).
+        IAMLib can assume cp_role_arn -- never self.aws_iam.get_credentials()
+        (an already-assumed jenkins-cp-cli session; AWS rejects re-assuming
+        the same role from it: "...assumed-role/jenkins-cp-cli/<session>
+        isn't the right user to assume the role"). Only explicit
+        aws_access_key/aws_secret_key params are passed; otherwise
+        KubectlCPDBUtil falls back to the AWS_ACCESS_KEY_ID_004/
+        AWS_SECRET_ACCESS_KEY_004 env vars (Gerrit 249816).
 
-        This is called again at each rebalance batch boundary
-        (_run_billing_checks_for_batch), not just once in setUp(), since
-        cp_role_arn's own assumed session has its own TTL that a
-        multi-hour billing-volume run can easily outlive.
-
-        Known narrow race: any HourlyBillingWindowTracker resolves
-        self.billing_monitor fresh on every use (see its
-        get_billing_monitor_fn), specifically so it never holds a stale
-        reference across a reconnect -- but if this method's old.disconnect()
-        lands mid-query from a tracker's background thread, that one query
-        can fail. The reconnect now holds FusionCPBillingMonitor.N1QL_LOCK,
-        the same lock every query takes, so it waits for an in-flight query
+        Called again at every rebalance batch, since cp_role_arn's assumed
+        session has a TTL a multi-hour run outlives. Holds
+        FusionCPBillingMonitor.N1QL_LOCK, the lock every query takes, so a
+        reconnect waits for an in-flight query (e.g. from an hourly tracker)
         instead of killing its port-forward.
         """
         with FusionCPBillingMonitor.N1QL_LOCK:
@@ -334,70 +367,67 @@ class FusionBillingVolumeTest(VolumeTest):
 
     def _fresh_billing_monitor(self):
         """
-        Return self.billing_monitor, reconnecting first if the connection is
-        older than cp_db_refresh_secs (the assumed jenkins-cp-cli session
-        behind it lasts about an hour). Used by the hourly trackers, which
-        run in the background while a long rebalance is in progress and
-        would otherwise keep using an expired session until the next
-        rebalance batch reconnects.
+        self.billing_monitor, reconnecting first if the connection is older
+        than cp_db_refresh_secs. Used by the hourly trackers, which run while
+        a long rebalance is in progress and would otherwise keep using an
+        expired session until the next rebalance batch reconnects.
         """
         with FusionCPBillingMonitor.N1QL_LOCK:
-            age = time.time() - getattr(self, "_cp_db_connected_at", 0.0)
+            age = time.time() - self._cp_db_connected_at
             if age > self.cp_db_refresh_secs:
-                self.log.info(
-                    f"CP DB connection is {int(age)}s old, reconnecting")
+                self.log.info(f"CP DB connection is {int(age)}s old, reconnecting")
                 self._connect_cp_db_locked()
             return self.billing_monitor
 
     def _connect_cp_db_locked(self):
         """Body of _connect_cp_db(); caller holds FusionCPBillingMonitor.N1QL_LOCK."""
-        old = getattr(self, "kubectl_cp_db_util", None)
+        if not self.cp_eks_cluster_name or not self.cp_role_arn:
+            raise RuntimeError("cp_eks_cluster_name/cp_role_arn not set")
+        old = self.kubectl_cp_db_util
         if old:
             try:
                 old.disconnect()
             except Exception as e:
                 self.log.warning(f"Error disconnecting previous CP DB kubectl util: {e}")
 
-        # Raw test-param overrides only (never self.aws_access_key/secret_key/
-        # session_token -- those may be the already-assumed session described
-        # above). None falls through to KubectlCPDBUtil's own 004-env fallback.
+        # Raw test-param overrides only (never self.aws_access_key/... --
+        # those may be the already-assumed session described above).
         access_key = self.input.param("aws_access_key", None)
         secret_key = self.input.param("aws_secret_key", None)
         session_token = self.input.param("aws_session_token", None)
 
-        # CP_EKS_REGION (always us-east-1), not self.aws_region: the base
-        # access_key/secret_key/session_token above aren't region-scoped, but
-        # the region KubectlCPDBUtil is constructed with is what it uses for
-        # both the AssumeRole STS call and locating the CP EKS cluster itself
-        # -- self.aws_region is the test's own CBS cluster region and can
-        # legitimately differ (e.g. a non-us-east-1 volume test run), which
-        # would otherwise break CP DB access entirely.
+        # CP_EKS_REGION, not self.aws_region (the CBS cluster's region): it is
+        # used for both the AssumeRole STS call and locating the CP EKS cluster.
         self.kubectl_cp_db_util = KubectlCPDBUtil(
-            access_key, secret_key, session_token, region=CP_EKS_REGION,
-        )
-        connected = self.kubectl_cp_db_util.connect(
-            self.cp_eks_cluster_name, self.cp_role_arn, self.cp_external_id
-        )
-        if not connected:
+            access_key, secret_key, session_token, region=CP_EKS_REGION)
+        if not self.kubectl_cp_db_util.connect(
+                self.cp_eks_cluster_name, self.cp_role_arn, self.cp_external_id):
             raise RuntimeError(
-                f"Failed to connect to CP EKS cluster '{self.cp_eks_cluster_name}'"
-            )
+                f"Failed to connect to CP EKS cluster '{self.cp_eks_cluster_name}'")
         self.billing_monitor = FusionCPBillingMonitor(
-            self.log, self.kubectl_cp_db_util, namespace=self.cp_namespace
-        )
+            self.log, self.kubectl_cp_db_util, namespace=self.cp_namespace)
         self._cp_db_connected_at = time.time()
 
     # -------------------------------------------------------------------------
-    # Billing helpers
+    # Billing problems and dispatch (inline vs background)
     # -------------------------------------------------------------------------
 
     def _billing_failure(self, message):
-        """Record a billing problem; the test fails on all of them at the end."""
-        self.log.error(f"BILLING CHECK FAILED: {message}")
-        self._billing_failures.append(message)
+        """Record a billing problem. Inline mode: the test fails on all of
+        them at the end. Background mode: logged as a WARNING only."""
+        try:
+            with self._billing_lock:
+                self._billing_failures.append(message)
+            if self._billing_background:
+                self.log.warning(f"[billing] ANOMALY: {message}")
+            else:
+                self.log.error(f"BILLING CHECK FAILED: {message}")
+        except Exception:
+            pass
 
     def _fail_on_billing_failures(self):
-        """Fail the test once, listing every billing problem found in the run."""
+        """Inline mode: fail the test once, listing every billing problem."""
+        self._billing_reported = True
         if not self._billing_failures:
             self.log.info("All billing checks passed for every rebalance and hour")
             return
@@ -405,6 +435,110 @@ class FusionBillingVolumeTest(VolumeTest):
         self.fail(
             f"{len(self._billing_failures)} billing problem(s) found during the "
             f"run:\n{summary}")
+
+    def _on_billing_job_error(self, label, exc, tb):
+        self._billing_failure(f"{label}: {type(exc).__name__}: {exc}")
+        try:
+            self.log.warning(f"[billing] {label} traceback:\n{tb}")
+        except Exception:
+            pass
+
+    def _run_billing(self, label, fn, *args, **kwargs):
+        """Inline mode: run fn now (it may raise, like any other check).
+        Background mode: queue it on the billing thread; never raises."""
+        if not self._billing_hooks_enabled:
+            return
+        if not self._billing_background:
+            fn(*args, **kwargs)
+            return
+        try:
+            self._billing_worker.submit(label, fn, *args, **kwargs)
+        except Exception as e:
+            self.log.warning(f"[billing] could not queue '{label}': {e}")
+
+    def _guarded(self, label, fn, *args, **kwargs):
+        """Main-thread billing bookkeeping. Background mode swallows (logs)
+        any error so the VolumeTest flow is never affected."""
+        if not self._billing_background:
+            return fn(*args, **kwargs)
+        try:
+            return fn(*args, **kwargs)
+        except Exception as e:
+            self.log.warning(f"[billing] {label} failed: {e}")
+            return None
+
+    def _enable_billing(self):
+        """First thing in a test method."""
+        if self._billing_setup_error:
+            self._billing_failure(self._billing_setup_error)
+            return
+        if not self.billing_verification:
+            self.log.warning("billing_verification=False -- no billing checks this run")
+            return
+        if self._billing_background:
+            try:
+                self._billing_worker = _BillingWorker(self.log, self._on_billing_job_error)
+            except Exception as e:
+                self._billing_failure(f"could not start billing thread: {e}")
+                return
+        self._billing_hooks_enabled = True
+        mode = ("background thread, never fails the test"
+                if self._billing_background else "inline")
+        self.log.info(
+            f"[billing] enabled ({mode}, inter_rebalance_wait_secs="
+            f"{self.inter_rebalance_wait_secs}, hourly_billing_flush_at_end="
+            f"{self.hourly_billing_flush_at_end}"
+            + (f", billing_end_wait_secs={self.billing_end_wait_secs}"
+               if self._billing_background else "")
+            + ")")
+
+    def _finish_billing(self, flow_completed):
+        """End of a test method. Runs the end-of-run checks (only if the
+        VolumeTest flow completed), then: inline mode fails on every billing
+        problem; background mode waits at most billing_end_wait_secs, logs a
+        summary and never raises."""
+        if not self._billing_background:
+            if self._billing_hooks_enabled and flow_completed:
+                self._billing_hooks_enabled = False
+                self._billing_final_job()
+            self._billing_hooks_enabled = False
+            self._fail_on_billing_failures()
+            return
+        try:
+            if self._billing_hooks_enabled and flow_completed:
+                self._billing_worker.submit("end-of-run billing checks", self._billing_final_job)
+                self.log.info(f"[billing] waiting up to {self.billing_end_wait_secs}s "
+                              f"for billing work to finish")
+                if not self._billing_worker.wait_idle(self.billing_end_wait_secs):
+                    self._billing_failure(
+                        f"billing work still running after {self.billing_end_wait_secs}s "
+                        f"-- abandoned, results above are partial")
+            elif self._billing_hooks_enabled:
+                self.log.warning("[billing] test flow did not complete -- "
+                                 "skipping end-of-run billing checks")
+            self._billing_hooks_enabled = False
+            self._billing_reported = True
+            with self._billing_lock:
+                failures = list(self._billing_failures)
+            if failures:
+                self.log.warning(
+                    f"[billing] SUMMARY: {len(failures)} billing anomaly(ies) over "
+                    f"{len(self._all_billing_checks)} fusion rebalance(s) "
+                    f"(never fails this test):\n  " + "\n  ".join(failures))
+            else:
+                self.log.info(
+                    f"[billing] SUMMARY: no billing anomalies over "
+                    f"{len(self._all_billing_checks)} fusion rebalance(s) / "
+                    f"{self._rebalance_counter} rebalance step(s)")
+        except Exception as e:
+            try:
+                self.log.warning(f"[billing] error finishing billing: {e}")
+            except Exception:
+                pass
+
+    # -------------------------------------------------------------------------
+    # Billing helpers
+    # -------------------------------------------------------------------------
 
     @staticmethod
     def _usage_days_from_pager_tasks(pager_tasks):
@@ -432,56 +566,20 @@ class FusionBillingVolumeTest(VolumeTest):
             days.add(day)
         return sorted(days) or [datetime.now(timezone.utc)]
 
-    def _collect_billing_info_for_rebalance(self, rebalance_task, uuid_before: int, cost_tracker=None):
-        """
-        Record the (tenant, cluster, plan_uuid) triple produced by a single
-        rebalance task.
-
-        Must be called immediately after monitor_cluster_status() for that task,
-        while self.fusion_rebalances still reflects the just-completed rebalance.
-
-        :param rebalance_task: Completed rebalance task object
-        :param uuid_before: len(self.fusion_rebalances.get(rebalance_task.cluster.id, []))
-            recorded BEFORE monitor_cluster_status() -- scoped to this task's OWN
-            cluster, since self.fusion_rebalances is keyed per cluster.id and other
-            clusters' entries must not be mistaken for this task's plan_uuid.
-        :param cost_tracker: the AcceleratorCostTracker passed into that
-            monitor_cluster_status() call (if any) -- stashed under the
-            newly-discovered plan_uuid so _run_billing_checks_for_batch()
-            can hand it to FusionCostMonitor later.
-        """
-        cluster_rebalances = self.fusion_rebalances.get(rebalance_task.cluster.id, [])
-        uuid_after = len(cluster_rebalances)
-        if uuid_after > uuid_before:
-            # A new planUUID was appended by monitor_cluster_accelerator_instances()
-            plan_uuid = cluster_rebalances[uuid_after - 1]
-            self._pending_billing_checks.append(
-                (rebalance_task.tenant, rebalance_task.cluster, plan_uuid)
-            )
-            self._all_billing_checks.append(
-                (rebalance_task.tenant, rebalance_task.cluster, plan_uuid)
-            )
-            if cost_tracker is not None:
-                self._cost_trackers[plan_uuid] = cost_tracker
-            self.log.info(
-                f"Scheduled billing check: cluster={rebalance_task.cluster.id}, "
-                f"planUUID={plan_uuid}"
-            )
-        else:
-            # No accelerator instances were launched (DCP rebalance, below threshold)
-            self.log.info(
-                f"No fusion planUUID recorded for cluster={rebalance_task.cluster.id} "
-                f"— DCP rebalance or below threshold, skipping billing check"
-            )
+    def _new_plan_uuid(self, cluster, uuid_before):
+        """planUUID appended to self.fusion_rebalances[cluster.id] by the
+        rebalance just finished, or None (DCP rebalance / below threshold).
+        self.fusion_rebalances is keyed per cluster.id, so other clusters'
+        entries are never mistaken for this one's."""
+        cluster_rebalances = self.fusion_rebalances.get(cluster.id, [])
+        if len(cluster_rebalances) > uuid_before:
+            return cluster_rebalances[-1]
+        return None
 
     def _build_capella_api(self, tenant) -> CapellaAPI:
-        """
-        Build a CapellaAPI instance carrying TOKEN_FOR_INTERNAL_SUPPORT
-        (self.pod.TOKEN), for use with FusionCPBillingMonitor's on-demand
-        job-trigger methods. Same construction pattern already used by
-        CapellaUtils.create_tenant_feature_flag() for the same
-        internal-support API.
-        """
+        """CapellaAPI carrying TOKEN_FOR_INTERNAL_SUPPORT (self.pod.TOKEN) for
+        FusionCPBillingMonitor's on-demand job triggers (same construction as
+        CapellaUtils.create_tenant_feature_flag())."""
         return CapellaAPI(
             self.pod.url_public,
             tenant.api_secret_key,
@@ -496,37 +594,33 @@ class FusionBillingVolumeTest(VolumeTest):
         return len(CapellaUtils.get_nodes(self.pod, tenant, cluster.id))
 
     def _get_live_node_ids(self, tenant, cluster) -> set:
-        """Current live node hostnames for a cluster, via the Capella nodes API.
-
-        Used by HourlyBillingWindowTracker to track every distinct node
-        observed across an hour (not just the peak concurrent count) --
-        see its get_live_node_ids_fn docstring.
-        """
+        """Current live node hostnames, via the Capella nodes API (every
+        distinct node seen in an hour feeds HourlyBillingWindowTracker)."""
         return {n.get("hostname") for n in CapellaUtils.get_nodes(self.pod, tenant, cluster.id)}
+
+    def _live_node_count_or_none(self, tenant, cluster):
+        try:
+            return self._get_live_node_count(tenant, cluster)
+        except Exception as e:
+            self.log.warning(
+                f"Could not fetch live node count for hourly billing tracker, "
+                f"cluster={cluster.id}: {e}")
+            return None
 
     # -------------------------------------------------------------------------
     # HourlyBillingWindowTracker lifecycle
     # -------------------------------------------------------------------------
 
     def _start_hourly_billing_trackers(self):
-        """
-        Start one HourlyBillingWindowTracker per cluster once clusters exist
-        (must be called after initial_setup()). No-op if billing
-        verification is disabled entirely.
-        """
-        if not (self.billing_verification and self.verify_variable_and_hourly_billing):
+        """One HourlyBillingWindowTracker per cluster (clusters must exist)."""
+        if not self.verify_variable_and_hourly_billing:
             return
         for tenant in self.tenants:
             for cluster in tenant.clusters:
                 tracker = HourlyBillingWindowTracker(
                     self.log, cluster.id,
-                    # Callables, not frozen objects: self.billing_monitor is
-                    # rebuilt (fresh CP DB connection) at every rebalance
-                    # batch boundary -- see _connect_cp_db() docstring --
-                    # and self.pod.TOKEN-backed CapellaAPI creds can
-                    # likewise need rebuilding, so the tracker must always
-                    # resolve the CURRENT object, not the one that existed
-                    # when it was constructed.
+                    # Callables, not frozen objects: the CP DB connection and
+                    # CapellaAPI creds are rebuilt during the run.
                     get_billing_monitor_fn=self._fresh_billing_monitor,
                     get_capella_api_fn=lambda t=tenant: self._build_capella_api(t),
                     get_live_node_ids_fn=lambda t=tenant, c=cluster: self._get_live_node_ids(t, c),
@@ -536,22 +630,28 @@ class FusionBillingVolumeTest(VolumeTest):
                 tracker.start()
                 self._hourly_trackers[cluster.id] = tracker
 
-    def _stop_hourly_billing_trackers(self):
+    def _stop_hourly_billing_trackers(self, flush=True):
         """
-        Stop every tracker, waiting for each to flush its still-pending
-        hour(s). Call before the cluster/CP DB connection go away, and
-        before final test assertions so mismatches (if
-        fail_on_hourly_billing_mismatch) are known.
+        Stop every tracker. With flush, wait for each still-pending hour to
+        become due and get reported (stop_and_flush), and report any hour
+        that was never checked; without flush (peak default) the last
+        hour(s) of the run are simply not compared.
         """
         all_mismatches = []
         unreported = []
-        for cluster_id, tracker in self._hourly_trackers.items():
-            tracker.stop_and_flush(timeout=self.hourly_billing_flush_timeout_secs)
+        for cluster_id, tracker in list(self._hourly_trackers.items()):
+            if flush:
+                tracker.stop_and_flush(timeout=self.hourly_billing_flush_timeout_secs)
+                gave_up = tracker.given_up_hours()
+                unreported.extend(
+                    (cluster_id, h, h in gave_up) for h in tracker.unreported_hours())
+            else:
+                tracker.stop()
             all_mismatches.extend(tracker.mismatches)
-            gave_up = tracker.given_up_hours()
-            unreported.extend(
-                (cluster_id, h, h in gave_up) for h in tracker.unreported_hours())
         self._hourly_trackers.clear()
+        if not flush:
+            self.log.info("hourly_billing_flush_at_end=False -- the last hour(s) "
+                          "of the run were not compared")
 
         for m in all_mismatches:
             message = (
@@ -574,498 +674,315 @@ class FusionBillingVolumeTest(VolumeTest):
                 f"hourly billing for cluster={cluster_id} hour={hour.isoformat()} "
                 f"was never checked ({why})")
 
-    def _run_billing_checks_for_batch(self):
-        """
-        Run CP DB billing verification for all rebalances collected in the current batch.
+    # -------------------------------------------------------------------------
+    # Billing jobs (inline, or on the billing thread in background mode)
+    # -------------------------------------------------------------------------
 
-        Clears self._pending_billing_checks after processing.
-        """
-        if not self.billing_verification:
-            self.log.info("billing_verification=False — skipping CP DB billing checks")
-            self._pending_billing_checks.clear()
-            return
-
-        # Refresh the CP EKS connection with freshly resolved credentials at
-        # this natural batch boundary — see _connect_cp_db() docstring.
+    def _billing_setup_job(self):
+        self._start_hourly_billing_trackers()
         self._connect_cp_db()
+        if not self.billing_monitor.verify_billing_factors_exist():
+            self._billing_failure(
+                "required fusion billing factors missing from billing.credit_factors")
 
-        for tenant, cluster, plan_uuid in self._pending_billing_checks:
-            self.log.info(
-                f"=== Billing verification: cluster={cluster.id}, planUUID={plan_uuid} ==="
-            )
+    def _billing_batch_job(self, step_label, step_start, step_end,
+                           batch, nodes_before, all_checks):
+        """
+        :param batch: [(tenant, cluster, plan_uuid_or_None, cost_tracker)]
+            for every cluster rebalanced in this step
+        :param nodes_before: {cluster_id: node count before the step}
+        :param all_checks: snapshot of every (tenant, cluster, plan_uuid) so far
+        """
+        for tenant, cluster, _plan_uuid, _tracker in batch:
+            tracker = self._hourly_trackers.get(cluster.id)
+            if not tracker:
+                continue
+            try:
+                before = nodes_before.get(cluster.id)
+                after = self._live_node_count_or_none(tenant, cluster)
+                node_change = (f"{before}->{after}"
+                               if before is not None and after is not None else "unknown")
+                tracker.record_scaling_operation(step_label, node_change, step_start, step_end)
+            except Exception as e:
+                self.log.warning(f"Could not record scaling op for cluster={cluster.id}: {e}")
 
-            # Accelerator instances this test itself saw for the rebalance
-            # (polled every 5s by monitor_cluster_accelerator_instances).
-            # Each accelerator writes one pagerTask when it completes, so
-            # this is the count the pagerTasks are compared against.
-            accel_tracker = self._cost_trackers.get(plan_uuid)
-            observed_accelerators = len(accel_tracker.snapshot()) if accel_tracker else None
-
-            # Primary check: correct PagerTask documents exist in CP DB.
-            # The pagerTask write is fire-and-forget from each accelerator's
-            # /complete call, so with hundreds of accelerators they arrive
-            # over time: wait until the count reaches the observed
-            # accelerator count or stops growing, and use THAT set for
-            # every later check (expected GiB included) -- not a snapshot
-            # taken before the wait.
-            pager_tasks = self.billing_monitor.wait_for_pager_tasks(
-                cluster.id, plan_uuid, expected_count=observed_accelerators
-            )
-            result = self.billing_monitor.verify_pager_tasks_after_rebalance(
-                cluster.id, plan_uuid, tasks=pager_tasks,
-                expected_count=observed_accelerators,
-            )
-            if not result:
-                self._billing_failure(
-                    f"pagerTask check failed for cluster={cluster.id}, "
-                    f"planUUID={plan_uuid} ({len(pager_tasks or [])} pagerTask(s), "
-                    f"{observed_accelerators} accelerator instance(s) observed) -- "
-                    f"see the PagerTask validation errors above")
-
-            # Secondary check: idempotency — no duplicate nodeIDs
-            dedup_result = self.billing_monitor.verify_no_duplicate_pager_tasks(
-                cluster.id, plan_uuid
-            )
-            if not dedup_result:
-                self._billing_failure(
-                    f"duplicate pagerTask for cluster={cluster.id}, "
-                    f"planUUID={plan_uuid} -- double-billing risk")
-
-            # Informational: log GiB summary for the rebalance
-            self.billing_monitor.log_billing_summary(cluster.id, plan_uuid)
-
-            # Tertiary check: billing.variable, triggered on demand (no more
-            # waiting for cron) — see module docstring and
-            # FusionCPBillingMonitor.trigger_and_verify_variable_record().
-            #
-            # models.HourlyBillingRecord is intentionally NOT checked here
-            # anymore (it used to be, via trigger_and_verify_hourly_billing_records()
-            # right after every rebalance) — see the CAUTION note in
-            # fusion_cp_billing_monitor.py's module docstring for why
-            # triggering ClusterBilling this early/often is actively
-            # misleading. HourlyBillingWindowTracker (started in
-            # test_billing_volume()) checks it instead, once per wall-clock
-            # hour, after phone-home data has had time to settle.
-            if self.verify_variable_and_hourly_billing:
-                capella_api = self._build_capella_api(tenant)
-                expected_gib = sum(
-                    max(0, t.get("shardSizeInBytes", 0)) for t in (pager_tasks or [])
-                ) / self.billing_monitor.BYTES_PER_GIB
-
-                variable_result = self.billing_monitor.trigger_and_verify_variable_record(
-                    capella_api, cluster.id, plan_uuid,
-                    usage_dates=self._usage_days_from_pager_tasks(pager_tasks),
-                    expected_gib=expected_gib,
-                )
-                if not variable_result:
-                    self._billing_failure(
-                        f"billing.variable check failed for cluster={cluster.id}, "
-                        f"planUUID={plan_uuid} (expected {expected_gib:.4f} GiB from "
-                        f"pagerTasks) -- see the variable record errors above")
-
-                # AWS burn vs. CP-billed cost -- informational only, never
-                # asserted (see fusion_cost_monitor.py module docstring).
-                # Re-query rather than reuse trigger_and_verify_variable_record's
-                # bool return so we have the actual creditQuantity to compare against.
-                credit_quantity = None
+        checks = [(t, c, p, ct) for t, c, p, ct in batch if p]
+        if not checks:
+            self.log.info(f"{step_label}: no fusion planUUID on any cluster "
+                          f"(DCP rebalance / below threshold) -- nothing to verify")
+            return
+        # Fresh CP EKS session at this batch boundary (see _connect_cp_db).
+        self._connect_cp_db()
+        for tenant, cluster, plan_uuid, cost_tracker in checks:
+            if self._billing_background:
+                # One rebalance's error must not skip the others' checks.
                 try:
-                    variable_records = self.billing_monitor.query_variable_records(cluster.id, plan_uuid)
-                    if variable_records:
-                        # One record per UTC day the rebalance touched
-                        credit_quantity = sum(
-                            r.get("creditQuantity") or 0 for r in variable_records)
+                    self._verify_one_rebalance(tenant, cluster, plan_uuid, cost_tracker)
                 except Exception as e:
-                    self.log.warning(
-                        f"Could not re-query billing.variable creditQuantity for cost "
-                        f"comparison, cluster={cluster.id} planUUID={plan_uuid}: {e}"
-                    )
-                accel_tracker = self._cost_trackers.pop(plan_uuid, None)
+                    self._billing_failure(
+                        f"billing checks for cluster={cluster.id} planUUID={plan_uuid} "
+                        f"raised {type(e).__name__}: {e}")
+                    self.log.warning(traceback.format_exc())
+            else:
+                self._verify_one_rebalance(tenant, cluster, plan_uuid, cost_tracker)
+
+        # Re-fetch (fresh, uncached) billing.variable for every rebalance seen
+        # so far -- guards against this rebalance's on-demand BillPagerTasks
+        # clobbering an earlier rebalance's record.
+        if self.verify_variable_and_hourly_billing:
+            self.billing_monitor.log_all_variable_records_summary(
+                [(c.id, p) for _, c, p in all_checks])
+
+    def _verify_one_rebalance(self, tenant, cluster, plan_uuid, cost_tracker):
+        self.log.info(f"=== Billing verification: cluster={cluster.id}, planUUID={plan_uuid} ===")
+        bm = self.billing_monitor
+
+        # Accelerator instances this test itself saw for the rebalance
+        # (polled every 5s by monitor_cluster_accelerator_instances: every
+        # instance seen during the rebalance, including ones from a CP
+        # deployment retry). Each accelerator writes one pagerTask when it
+        # completes, so this is the count the pagerTasks are compared against.
+        observed_accelerators = len(cost_tracker.snapshot()) if cost_tracker else None
+
+        # The pagerTask write is fire-and-forget from each accelerator's
+        # /complete call, so with hundreds of accelerators they arrive over
+        # time: wait until the count reaches the observed accelerator count
+        # or stops growing, and use THAT set for every later check.
+        pager_tasks = bm.wait_for_pager_tasks(
+            cluster.id, plan_uuid, expected_count=observed_accelerators)
+        if not bm.verify_pager_tasks_after_rebalance(
+                cluster.id, plan_uuid, tasks=pager_tasks,
+                expected_count=observed_accelerators):
+            self._billing_failure(
+                f"pagerTask check failed for cluster={cluster.id}, "
+                f"planUUID={plan_uuid} ({len(pager_tasks or [])} pagerTask(s), "
+                f"{observed_accelerators} accelerator instance(s) observed) -- "
+                f"see the PagerTask validation errors above")
+
+        # Idempotency -- no duplicate nodeIDs
+        if not bm.verify_no_duplicate_pager_tasks(cluster.id, plan_uuid):
+            self._billing_failure(
+                f"duplicate pagerTask (or dedup query failed) for cluster={cluster.id}, "
+                f"planUUID={plan_uuid} -- double-billing risk")
+
+        bm.log_billing_summary(cluster.id, plan_uuid)
+
+        if not self.verify_variable_and_hourly_billing:
+            return
+        expected_gib = sum(
+            max(0, t.get("shardSizeInBytes", 0)) for t in (pager_tasks or [])
+        ) / bm.BYTES_PER_GIB
+        if not bm.trigger_and_verify_variable_record(
+                self._build_capella_api(tenant), cluster.id, plan_uuid,
+                usage_dates=self._usage_days_from_pager_tasks(pager_tasks),
+                expected_gib=expected_gib):
+            self._billing_failure(
+                f"billing.variable check failed for cluster={cluster.id}, "
+                f"planUUID={plan_uuid} (expected {expected_gib:.4f} GiB from "
+                f"pagerTasks) -- see the variable record errors above")
+
+        # AWS burn vs CP bill -- informational only, never asserted.
+        credit_quantity = None
+        try:
+            records = bm.query_variable_records(cluster.id, plan_uuid)
+            if records:
+                # One record per UTC day the rebalance touched
+                credit_quantity = sum(r.get("creditQuantity") or 0 for r in records)
+        except Exception as e:
+            self.log.warning(
+                f"Could not re-query billing.variable creditQuantity for cost "
+                f"comparison, cluster={cluster.id} planUUID={plan_uuid}: {e}")
+        if self.cost_monitor:
+            try:
                 self.cost_monitor.estimate_and_log_rebalance_cost(
                     cluster.id, plan_uuid,
-                    accel_tracker.snapshot() if accel_tracker else {},
-                    expected_gib, credit_quantity,
-                )
+                    cost_tracker.snapshot() if cost_tracker else {},
+                    expected_gib, credit_quantity)
+            except Exception as e:
+                self.log.warning(f"AWS cost comparison failed for planUUID={plan_uuid}: {e}")
 
-        self._pending_billing_checks.clear()
+    def _billing_final_job(self):
+        self._connect_cp_db()
+        self._stop_hourly_billing_trackers(flush=self.hourly_billing_flush_at_end)
 
-        # Re-fetch (fresh, uncached) billing.variable data for every rebalance
-        # seen so far in this test run -- not just the one that just
-        # completed -- and log it. This guards against the current
-        # rebalance's on-demand BillPagerTasks trigger clobbering/blanking an
-        # earlier rebalance's variable cost record instead of leaving it as
-        # its own independent, untouched document.
-        if self.verify_variable_and_hourly_billing:
-            self.billing_monitor.log_all_variable_records_summary([
-                (cluster.id, plan_uuid)
-                for _, cluster, plan_uuid in self._all_billing_checks
-            ])
+        if self.require_fusion_rebalance and not self._all_billing_checks:
+            self._billing_failure(
+                "no rebalance in this run produced a fusion planUUID (every step "
+                "fell back to DCP?) -- no variable billing was verified. Load "
+                "more data or set require_fusion_rebalance=False")
+        self.log.info(
+            f"Variable billing checked for {len(self._all_billing_checks)} "
+            f"fusion rebalance(s) over {self._rebalance_counter} rebalance step(s)")
 
-    def _run_rebalance_batch_with_billing(self, rebalance_tasks, step_label=None):
-        """
-        Monitor a batch of rebalance tasks and verify billing after all complete.
-
-        Mirrors the pattern in VolumeTest.test_volume_scaling():
-          1. monitor_cluster_status() per task
-          2. sleep 60s
-          3. monitor_fusion_accelerator_nodes_killed_after_rebalance() per task
-          4. Standard post-rebalance diagnostics (unchanged from parent)
-          5. [NEW] billing verification per task
-          6. [NEW] Enforce inter_rebalance_wait_secs gap before returning
-
-        Diagnostics (step 4) intentionally run BEFORE billing verification
-        (step 5): billing checks are the newest, least-proven code path here,
-        and if they fail, we still want the same rebalance-report evidence any
-        other VolumeTest failure would produce — an assertTrue failure inside
-        billing verification must not suppress it.
-
-        :param rebalance_tasks: List of rebalance task objects
-        :param step_label: e.g. "4.2 (UP)" — recorded against
-            HourlyBillingWindowTracker for whichever wall-clock hour(s) this
-            step overlaps (no-op if that cluster has no tracker)
-        """
-        # Phase 1: Monitor rebalance progress (populates self.fusion_rebalances).
-        # Sequential (unlike VolumeTest.monitor_cluster_status_batch) --
-        # billing verification here doesn't need multiple clusters/rebalances
-        # monitored concurrently, and keeping it one-at-a-time avoids
-        # interleaving CP DB billing checks across clusters. Still safe with
-        # respect to self.fusion_rebalances/uuid_before/uuid_after being
-        # scoped per cluster.id (see _collect_billing_info_for_rebalance's
-        # docstring) rather than a single flat list shared across clusters.
-        for rebalance_task in rebalance_tasks:
-            uuid_before = len(self.fusion_rebalances.get(rebalance_task.cluster.id, []))
-            tracker = self._hourly_trackers.get(rebalance_task.cluster.id)
-
-            node_count_before = None
-            if tracker:
-                try:
-                    node_count_before = self._get_live_node_count(
-                        rebalance_task.tenant, rebalance_task.cluster
-                    )
-                except Exception as e:
-                    self.log.warning(
-                        f"Could not fetch pre-rebalance node count for "
-                        f"hourly billing tracker: {e}"
-                    )
-
-            # One AcceleratorCostTracker per rebalance task -- populated live
-            # by monitor_cluster_status()'s accelerator-instance polling, then
-            # stashed under this rebalance's plan_uuid (once known) below, for
-            # FusionCostMonitor to consume in _run_billing_checks_for_batch().
-            accel_cost_tracker = AcceleratorCostTracker()
-
-            step_start = datetime.now(timezone.utc)
-            self.monitor_cluster_status(
-                rebalance_task.tenant, rebalance_task.cluster, rebalance_task,
-                cost_tracker=accel_cost_tracker,
-            )
-            step_end = datetime.now(timezone.utc)
-            self.fusion_monitor.get_fusion_uploader_map(
-                rebalance_task.tenant, rebalance_task.cluster, self.find_master
-            )
-            self._collect_billing_info_for_rebalance(rebalance_task, uuid_before, accel_cost_tracker)
-
-            if tracker:
-                node_count_after = None
-                try:
-                    node_count_after = self._get_live_node_count(
-                        rebalance_task.tenant, rebalance_task.cluster
-                    )
-                except Exception as e:
-                    self.log.warning(
-                        f"Could not fetch post-rebalance node count for "
-                        f"hourly billing tracker: {e}"
-                    )
-                node_change = (
-                    f"{node_count_before}->{node_count_after}"
-                    if node_count_before is not None and node_count_after is not None
-                    else "unknown"
-                )
-                tracker.record_scaling_operation(
-                    step_label or "rebalance", node_change, step_start, step_end
-                )
-
-        self.sleep(60, "Wait 60s after rebalance before checking accelerator cleanup")
-
-        # Phase 2: Verify accelerator nodes are killed
-        for rebalance_task in rebalance_tasks:
-            result = self.cp_monitor.monitor_fusion_accelerator_nodes_killed_after_rebalance(
-                rebalance_task.cluster, timeout=self.fusion_infra_timeout
-            )
-            self.assertTrue(
-                result,
-                f"Fusion accelerator nodes not killed after rebalance "
-                f"for cluster={rebalance_task.cluster.id}"
-            )
-
-        # Phase 3: Standard post-rebalance diagnostics — runs before billing
-        # verification so a billing failure never costs us this evidence (see
-        # docstring above). All log-scanning intentionally omitted here (dp-agent,
-        # memcached, accelerator logs): the dp-agent/memcached scanners are not
-        # bare self. calls on VolumeTest to begin with (only
-        # _cp_monitor_for_tenant(tenant).scan_*_logs_for_errors(cluster),
-        # differently-shaped per-tenant/cluster calls), and none of them are
-        # needed for billing verification -- this test cares about the CP
-        # database's billing documents, not server/accelerator log content.
-        self.log_rebalance_report()
-        self.check_asg_cleanup_after_rebalance()
-
-        # Phase 4: Billing verification in CP database
-        self._run_billing_checks_for_batch()
-
-        # Phase 5: Enforce a minimum gap before the next rebalance starts
-        self.sleep(
-            self.inter_rebalance_wait_secs,
-            f"Wait {self.inter_rebalance_wait_secs}s before next rebalance"
-        )
+        if not (self.verify_fixed_billing_values and self._fixed_billing_since):
+            return
+        since = self._fixed_billing_since
+        if datetime.now(timezone.utc) < since + _FIRST_HOURLY_RECORD_GRACE:
+            self.log.info(
+                f"Fixed SSD/bucket billing check skipped: the run ended before "
+                f"the first full billing hour after setup ({since.isoformat()}) "
+                f"was billed")
+            return
+        since_str = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+        for tenant in self.tenants:
+            for cluster in tenant.clusters:
+                if not self.billing_monitor.verify_fixed_fusion_costs(
+                        cluster.id, since_str, len(cluster.buckets)):
+                    self._billing_failure(
+                        f"fixed fusion billing (SSD/bucket) check failed for "
+                        f"cluster={cluster.id} since {since_str} -- see the "
+                        f"fixed fusion billing errors above")
 
     # -------------------------------------------------------------------------
-    # Test method
+    # VolumeTest hooks -- no-ops unless billing is enabled for this test
+    # -------------------------------------------------------------------------
+
+    def PrintStep(self, msg=None):
+        # Rebalance steps print a "Rebalance Config:" banner after the real
+        # step heading; keep the heading as the label for billing logs.
+        if msg and not str(msg).startswith("Rebalance Config"):
+            self._last_step_label = msg
+        super().PrintStep(msg)
+
+    def run_initial_setup_with_monitors(self):
+        super().run_initial_setup_with_monitors()
+        if not self._billing_hooks_enabled:
+            return
+        # First full hour after setup: buckets exist and fusion is enabled for
+        # the whole of every billingPeriod from here on.
+        self._fixed_billing_since = (
+            datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+            + timedelta(hours=1))
+        if not self._billing_background:
+            self.PrintStep("Verify fusion billing factors in CP database")
+        self._run_billing("billing setup (trackers, CP DB, factors)", self._billing_setup_job)
+
+    def monitor_cluster_status_batch(self, rebalance_tasks, cost_tracker_map=None):
+        if not self._billing_hooks_enabled or cost_tracker_map is not None:
+            return super().monitor_cluster_status_batch(rebalance_tasks, cost_tracker_map)
+        self._batch_cost_trackers = self._guarded(
+            "cost tracker setup",
+            lambda: {t: _SafeAcceleratorCostTracker() for t in rebalance_tasks}) or {}
+        try:
+            return super().monitor_cluster_status_batch(
+                rebalance_tasks, self._batch_cost_trackers or None)
+        finally:
+            self._batch_monitor_end = datetime.now(timezone.utc)
+
+    def rebalance_all_clusters(self, config, check_max_slots=False):
+        """VolumeTest.rebalance_all_clusters, unchanged, then that step's
+        billing checks (inline, or queued to the billing thread), then the
+        inter-rebalance gap."""
+        if not self._billing_hooks_enabled:
+            return super().rebalance_all_clusters(config, check_max_slots=check_max_slots)
+
+        pre = self._guarded("pre-rebalance bookkeeping", self._billing_pre_rebalance)
+        rebalance_tasks = super().rebalance_all_clusters(config, check_max_slots=check_max_slots)
+        if pre is not None:
+            self._guarded("post-rebalance bookkeeping",
+                          self._billing_post_rebalance, pre, rebalance_tasks)
+
+        if self.inter_rebalance_wait_secs:
+            self.sleep(self.inter_rebalance_wait_secs,
+                       f"Wait {self.inter_rebalance_wait_secs}s before next rebalance")
+        return rebalance_tasks
+
+    def _billing_pre_rebalance(self):
+        self._rebalance_counter += 1
+        uuids_before = {}
+        tracked = []
+        for tenant in self.tenants:
+            for cluster in tenant.clusters:
+                uuids_before[cluster.id] = len(self.fusion_rebalances.get(cluster.id, []))
+                if cluster.id in self._hourly_trackers:
+                    tracked.append((tenant, cluster))
+        self._batch_cost_trackers = {}
+        self._batch_monitor_end = None
+
+        # "Before" node counts (hourly tracker labels only) are a Capella REST
+        # call -- fetched on a throwaway daemon thread so the main flow never
+        # waits on it.
+        nodes_before = {}
+
+        def _fetch():
+            for tenant, cluster in tracked:
+                nodes_before[cluster.id] = self._live_node_count_or_none(tenant, cluster)
+        if tracked:
+            threading.Thread(target=_fetch, name="billing-nodes-before", daemon=True).start()
+
+        return {
+            "step_label": f"#{self._rebalance_counter} {self._last_step_label or 'rebalance'}",
+            "uuids_before": uuids_before,
+            "nodes_before": nodes_before,
+            "step_start": datetime.now(timezone.utc),
+        }
+
+    def _billing_post_rebalance(self, pre, rebalance_tasks):
+        step_end = self._batch_monitor_end or datetime.now(timezone.utc)
+        batch = []
+        for rebalance_task in rebalance_tasks:
+            cluster = rebalance_task.cluster
+            plan_uuid = self._new_plan_uuid(cluster, pre["uuids_before"].get(cluster.id, 0))
+            if plan_uuid:
+                self._all_billing_checks.append((rebalance_task.tenant, cluster, plan_uuid))
+                self.log.info(f"Scheduled billing check: cluster={cluster.id}, "
+                              f"planUUID={plan_uuid}")
+            else:
+                self.log.info(f"No fusion planUUID recorded for cluster={cluster.id} "
+                              f"-- DCP rebalance or below threshold, skipping billing check")
+            batch.append((rebalance_task.tenant, cluster, plan_uuid,
+                          self._batch_cost_trackers.get(rebalance_task)))
+        self._run_billing(
+            f"billing checks for rebalance {pre['step_label']}",
+            self._billing_batch_job, pre["step_label"], pre["step_start"], step_end,
+            batch, pre["nodes_before"], list(self._all_billing_checks))
+
+    # -------------------------------------------------------------------------
+    # Test methods
     # -------------------------------------------------------------------------
 
     def test_billing_volume(self):
         """
-        Fusion billing volume test: horizontal scaling with billing verification.
-
-        For every rebalance iteration (scale-up and scale-down), verifies that the
-        correct PagerTask and billing.variable documents were written to the CP
-        Couchbase database. Separately, once per wall-clock UTC hour,
-        HourlyBillingWindowTracker compares CP's billed node count for that
-        hour against the true peak TAF itself observed — see module
-        docstring for why this replaced a per-rebalance HourlyBillingRecord
-        check.
-
-        Parameters:
-          h_scaling        Enable horizontal (node add/remove) scaling (default: True)
-          iterations       Number of scale-up / scale-down steps (default: 10)
-          rebl_steps       Hyphen-separated target node counts (default: "3-5-7-8")
-          services         Service group for rebalance (default: "data")
-          provider         Cloud provider: aws|azure|gcp (default: "aws")
-          billing_verification  Set False to run test without CP DB checks (default: True)
-          verify_variable_and_hourly_billing  Set False to skip the on-demand
-                           billing.variable check and HourlyBillingWindowTracker
-                           both, while keeping PagerTask checks (default: True)
-          hourly_billing_poll_interval_secs  How often HourlyBillingWindowTracker
-                           samples live node count (default: 30)
-          hourly_billing_report_delay_minutes  Minutes past an hour's close
-                           before checking its billing record (default: 20)
-          hourly_billing_flush_timeout_secs  Grace in seconds, at the end of
-                           the run, after the last pending hour becomes due
-                           (hour end + report delay) (default: 2400)
-          fail_on_hourly_billing_mismatch  Set False to only log hourly
-                           billed-vs-observed mismatches instead of failing
-                           (default: True)
-          inter_rebalance_wait_secs  Minimum gap enforced between the end of
-                           one rebalance batch and the start of the next
-                           (default: 600)
+        VolumeTest.test_volume_scaling() exactly as the volume suite runs it
+        (h/v/vh scaling, parallel per-tenant monitoring, log scans,
+        backups/XDCR), with billing checked inline after every rebalance (see
+        module docstring). Every billing problem is collected and the test
+        fails once at the end, after the whole volume flow, with the list.
         """
-        # Background store / DCP monitors (same as parent test_volume_scaling)
-        self._log_store_stop_event = threading.Event()
+        self._enable_billing()
+        self.test_volume_scaling()
+        self._finish_billing(flow_completed=True)
 
-        def _log_store_monitor():
-            while not self._log_store_stop_event.is_set():
-                self.log_fusion_log_store_data_size()
-                self.log_fusion_pending_bytes()
-                self._log_store_stop_event.wait(300)
-
-        self._log_store_thread = threading.Thread(
-            target=_log_store_monitor, name="log-store-monitor", daemon=True
-        )
-        self._log_store_thread.start()
-
-        self.dcp_check_thread = threading.Thread(
-            target=self.log_fusion_dcp_items_remaining,
-            name="dcp-check-thread",
-            daemon=True
-        )
-        self.dcp_check_thread.start()
-
-        # Data load and cluster initialisation
-        self.initial_setup()
-        self._log_store_stop_event.set()
-
-        # Start per-cluster HourlyBillingWindowTracker(s) now that clusters
-        # exist -- see fusion_cp_billing_monitor.py's module docstring for
-        # why hourly billing is checked this way (once per wall-clock hour,
-        # after a settle buffer) instead of via an on-demand trigger
-        # immediately after every rebalance.
-        self._start_hourly_billing_trackers()
-
-        # ---------------------------------------------------------------
-        # Pre-test: verify billing factors exist in CP database
-        # ---------------------------------------------------------------
-        if self.billing_verification:
-            self.PrintStep("Step 3: Verify fusion billing factors in CP database")
-            factors_ok = self.billing_monitor.verify_billing_factors_exist()
-            self.assertTrue(
-                factors_ok,
-                "Required fusion billing factors missing from CP database. "
-                "Check billing.credit_factors collection."
-            )
-
-        # ---------------------------------------------------------------
-        # Horizontal scaling loop
-        # ---------------------------------------------------------------
-        # Scale on the deploy compute unless fusion_compute says otherwise.
-        # The old m5.4xlarge default moved every scaling step to an x86
-        # 4xlarge, whatever the cluster was deployed on.
-        self.compute["data"] = self.input.param("fusion_compute", self.compute["data"])
-        self.fusion_rebalances = dict()  # cluster.id -> list of rebalance IDs; see VolumeTest.setUp
-
-        h_scaling = self.input.param("h_scaling", True)
-        if not h_scaling:
-            self.log.info("h_scaling=False — skipping horizontal scaling loop")
-            self._stop_hourly_billing_trackers()
-            return
-
-        self.rebl_steps = [
-            int(n) for n in str(self.input.param("rebl_steps", "3-5-7-8")).split("-")
-        ]
-        self.services = self.input.param("services", "data")
-        self.rebl_services = self.input.param("rebl_services", self.services).split("-")
-        self.cycles = self.input.param("cycles", 1)
-
-        # Start background EBS monitoring (same as parent)
-        ebs_cleanup_threads = []
-        ebs_available_threads = []
-        for tenant in self.tenants:
-            for cluster in tenant.clusters:
-                ebs_cleanup_thread = threading.Thread(
-                    target=self.cp_monitor.check_ebs_guest_vol_deletion,
-                    kwargs={
-                        "tenant": tenant,
-                        "cluster": cluster,
-                        "fusion_monitor_util": self.fusion_monitor,
-                        "stop_run_event": self.stop_run_event,
-                        "find_master_func": self.find_master,
-                    },
-                    daemon=True,
-                )
-                ebs_cleanup_thread.start()
-                ebs_cleanup_threads.append(ebs_cleanup_thread)
-
-                ebs_available_thread = threading.Thread(
-                    target=self.cp_monitor.monitor_available_volumes_by_fusion_rebalance,
-                    kwargs={
-                        "cluster": cluster,
-                        "fusion_rebalances": self.fusion_rebalances,
-                        "stop_run_event": self.stop_run_event,
-                    },
-                    daemon=True,
-                )
-                ebs_available_thread.start()
-                ebs_available_threads.append(ebs_available_thread)
-
-        # ---------------------------------------------------------------
-        # Scale-up / scale-down cycles
-        # ---------------------------------------------------------------
-        for cycle in range(self.cycles):
-            self.log.info(f"Starting scaling cycle {cycle + 1}/{self.cycles}")
-
-            # Scale UP
-            for rebl_step in range(self.iterations):
-                self.log_fusion_log_store_data_size()
-                self.log_fusion_pending_bytes()
-                self.PrintStep(
-                    f"Step 4.{rebl_step}: Scale UP with loading of docs "
-                    f"(cycle {cycle + 1}/{self.cycles})"
-                )
-                for service in self.rebl_services:
-                    rebalance_tasks = []
-                    config = self.rebalance_config(service, self.rebl_steps[rebl_step])
-                    for tenant in self.tenants:
-                        for cluster in tenant.clusters:
-                            rebalance_task = self.task.async_rebalance_capella(
-                                self.pod, tenant, cluster, config,
-                                timeout=self.rebalance_timeout
-                            )
-                            rebalance_tasks.append(rebalance_task)
-
-                    self._run_rebalance_batch_with_billing(
-                        rebalance_tasks, step_label=f"4.{rebl_step} (UP)"
-                    )
-
-                self.test_cluster_on_off()
-
-            # Scale DOWN
-            for rebl_step in range(self.iterations):
-                self.log_fusion_log_store_data_size()
-                self.log_fusion_pending_bytes()
-                self.PrintStep(
-                    f"Step 5.{rebl_step}: Scale DOWN with loading of docs "
-                    f"(cycle {cycle + 1}/{self.cycles})"
-                )
-                for service in self.rebl_services:
-                    rebalance_tasks = []
-                    config = self.rebalance_config(
-                        service, -self.rebl_steps[rebl_step]
-                    )
-                    for tenant in self.tenants:
-                        for cluster in tenant.clusters:
-                            rebalance_task = self.task.async_rebalance_capella(
-                                self.pod, tenant, cluster, config,
-                                timeout=self.rebalance_timeout
-                            )
-                            rebalance_tasks.append(rebalance_task)
-
-                    self._run_rebalance_batch_with_billing(
-                        rebalance_tasks, step_label=f"5.{rebl_step} (DOWN)"
-                    )
-
-                self.test_cluster_on_off()
-
-        # ---------------------------------------------------------------
-        # Scaling is over: stop sampling so the trackers don't open new
-        # hours while the EBS cleanup wait runs. The flush comes after that
-        # wait, which usually lets the last (still-open) hour become due
-        # without adding wall time.
-        # ---------------------------------------------------------------
-        for tracker in self._hourly_trackers.values():
-            tracker.stop()
-
+    def test_volume_peak_accelerators(self):
+        """
+        VolumeTest.test_volume_peak_accelerators() unchanged, with billing on
+        a background thread. Billing NEVER fails or blocks this test: every
+        billing result/error is logged as a WARNING, no inter-rebalance gap
+        is added (unless inter_rebalance_wait_secs is set), and at the end
+        the main thread waits at most billing_end_wait_secs (default 1800).
+        """
+        self._enable_billing()
+        flow_completed = False
         try:
-            # -----------------------------------------------------------
-            # Final EBS cleanup verification
-            # -----------------------------------------------------------
-            for tenant in self.tenants:
-                for cluster in tenant.clusters:
-                    result = self.check_ebs_cleanup_for_cluster(cluster)
-                    self.assertTrue(
-                        result,
-                        f"EBS cleanup check failed for cluster={cluster.id}"
-                    )
-                    self.log.info(
-                        f"EBS cleanup verified for cluster={cluster.id}"
-                    )
+            super().test_volume_peak_accelerators()
+            flow_completed = True
         finally:
-            # Flush every still-pending hour (waits for the last one to be due)
-            self._stop_hourly_billing_trackers()
-
-        # Every billing problem found across the whole run, in one failure
-        self._fail_on_billing_failures()
+            self._finish_billing(flow_completed)
 
     def test_verify_variable_billing_records(self):
         """
-        Standalone follow-up check for the daily billing.variable aggregate.
-
-        Must be run SEPARATELY from test_billing_volume(), at least one full
+        Standalone follow-up check for the daily billing.variable aggregate
+        of planUUIDs from an earlier run. Must run at least one full
         BillPagerTasks cron cycle (18:30 UTC daily, for the previous UTC day)
-        after the rebalances being checked. Not wired into
-        test_billing_volume() itself for that reason.
-
-        This reuses FusionBillingVolumeTest.setUp() (same as
-        test_billing_volume()) purely for its CP DB connection/credential
-        plumbing — it does not exercise the cluster/rebalance/scaling
-        machinery at all, so provisioning a fresh Capella cluster just to run
-        this check is wasted setup cost. Left as-is for now since this is a
-        first cut at the check; revisit with a lighter-weight setUp path if
-        this becomes a frequently-run standalone job.
+        after the rebalances being checked. Reuses setUp() purely for the CP
+        DB connection -- provisioning a cluster for it is wasted setup cost;
+        revisit with a lighter setUp if this becomes a frequently-run job.
 
         Parameters:
           verify_cluster_id   Cluster ID whose rebalances to check (required)
-          verify_plan_uuids   Hyphen-separated planUUIDs to check, e.g. the
-                               ones logged as "Scheduled billing check:
-                               cluster=..., planUUID=..." by an earlier
-                               test_billing_volume() run (required)
+          verify_plan_uuids   Hyphen-separated planUUIDs, e.g. the ones logged
+                              as "Scheduled billing check: cluster=...,
+                              planUUID=..." by an earlier run (required)
         """
         cluster_id = self.input.param("verify_cluster_id", None)
         plan_uuids_param = self.input.param("verify_plan_uuids", None)
@@ -1082,7 +999,6 @@ class FusionBillingVolumeTest(VolumeTest):
                 f"=== Variable billing verification: cluster={cluster_id}, "
                 f"planUUID={plan_uuid} ==="
             )
-
             pager_tasks = self.billing_monitor.query_pager_tasks_for_rebalance(
                 cluster_id, plan_uuid
             )

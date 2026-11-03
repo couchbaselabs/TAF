@@ -127,7 +127,31 @@ echo ""
 # Format: "Jan 16 16:09:14" - assumes year 2026
 parse_syslog_time() {
     local timestamp="$1"
-    date -j -f "%b %d %H:%M:%S %Y" "${timestamp} 2026" "+%s" 2>/dev/null || echo "0"
+    # GNU date (Linux Jenkins agents) first, BSD date (macOS) as fallback.
+    # BSD-only `date -j` used to fail on Linux and return 0 for every
+    # journal, so the RUNTIME column always printed 00:00:00.
+    date -d "${timestamp} 2026" "+%s" 2>/dev/null \
+        || date -j -f "%b %d %H:%M:%S %Y" "${timestamp} 2026" "+%s" 2>/dev/null \
+        || echo "0"
+}
+
+# Function to convert a Go time.Duration string (e.g. "31.53s", "1m33.428s",
+# "850.2ms", "1h2m3s", "12µs") to seconds
+go_duration_to_secs() {
+    echo "$1" | sed 's/µs/us/g' | awk '{
+        s = $0; total = 0
+        while (match(s, /^[0-9]+(\.[0-9]+)?/)) {
+            num = substr(s, 1, RLENGTH); s = substr(s, RLENGTH + 1)
+            if (substr(s, 1, 2) == "ms")      { total += num / 1000;       s = substr(s, 3) }
+            else if (substr(s, 1, 2) == "us") { total += num / 1000000;    s = substr(s, 3) }
+            else if (substr(s, 1, 2) == "ns") { total += num / 1000000000; s = substr(s, 3) }
+            else if (substr(s, 1, 1) == "h")  { total += num * 3600;       s = substr(s, 2) }
+            else if (substr(s, 1, 1) == "m")  { total += num * 60;         s = substr(s, 2) }
+            else if (substr(s, 1, 1) == "s")  { total += num;              s = substr(s, 2) }
+            else break
+        }
+        printf "%.6f\n", total
+    }'
 }
 
 # Function to format duration in human-readable form
@@ -165,24 +189,33 @@ while read -r journal_file; do
     journal_content=$(gunzip -c "${journal_file}" 2>/dev/null)
     
     # Extract throughput from journal (e.g., "Throughput: 1.59 GB/s")
-    throughput=$(echo "${journal_content}" | grep "Throughput:" | tail -1 | grep -oE '[0-9]+\.[0-9]+ GB/s' || echo "N/A")
-    
+    # Every field below must be a single value: each journal writes ONE
+    # line to STATS_TEMP and ONE report row. A grep -o that returned two
+    # matches used to add a second line, which inflated "Total Journals"
+    # (e.g. 980 for 528 accelerators) and skewed the percentiles with
+    # bogus values -- hence the trailing `tail -1`s.
+    throughput=$(echo "${journal_content}" | grep "Throughput:" | tail -1 | grep -oE '[0-9]+\.[0-9]+ GB/s' | tail -1)
+    [ -z "${throughput}" ] && throughput="N/A"
+
     # Extract instance type from DMI line (e.g., "DMI: Amazon EC2 c6in.xlarge/, BIOS")
-    instance_type=$(echo "${journal_content}" | grep "DMI: Amazon EC2" | tail -1 | grep -oE 'EC2 [^/]+' | sed 's/EC2 //' || echo "N/A")
-    
-        # Extract download duration from journal (e.g., "Duration: 31.534570069s" or "Duration: 1m33.428s")
-        dl_duration_raw=$(echo "${journal_content}" | grep "Duration:" | tail -1 | grep -oE '[0-9]+m[0-9.]+s|[0-9.]+s' || echo "N/A")
+    instance_type=$(echo "${journal_content}" | grep "DMI: Amazon EC2" | tail -1 | grep -oE 'EC2 [^/]+' | sed 's/EC2 //' | tail -1)
+    [ -z "${instance_type}" ] && instance_type="N/A"
+
+        # Extract download duration from the last "Duration:" line. That
+        # line can carry an earlier duration-shaped token (it showed up as
+        # a bogus "1s" ahead of the real value), so take the LAST token,
+        # in Go time.Duration format: "31.53s", "1m33.428s", "850.2ms" --
+        # sub-second values used to not match at all.
+        dl_duration_raw=$(echo "${journal_content}" | grep "Duration:" | tail -1 \
+            | grep -oE '([0-9]+(\.[0-9]+)?(h|ms|us|µs|ns|m|s))+' | tail -1)
+        [ -z "${dl_duration_raw}" ] && dl_duration_raw="N/A"
         dl_duration="${dl_duration_raw}"
-        
-        # Convert duration to seconds (handle "1m33.428s" and "33.428s" formats)
-        if echo "${dl_duration_raw}" | grep -q 'm'; then
-            # Format: 1m33.428s - extract minutes and seconds
-            dl_mins=$(echo "${dl_duration_raw}" | grep -oE '^[0-9]+' || echo "0")
-            dl_secs=$(echo "${dl_duration_raw}" | grep -oE '[0-9.]+s$' | grep -oE '[0-9.]+' || echo "0")
-            dl_duration_num=$(echo "scale=6; ${dl_mins} * 60 + ${dl_secs}" | bc)
+
+        # Convert duration to seconds (handles h/m/s/ms/us/ns units)
+        if [ "${dl_duration_raw}" = "N/A" ]; then
+            dl_duration_num="0"
         else
-            # Format: 33.428s - just seconds
-            dl_duration_num=$(echo "${dl_duration_raw}" | grep -oE '[0-9.]+' || echo "0")
+            dl_duration_num=$(go_duration_to_secs "${dl_duration_raw}")
         fi
     
     # Extract total files from journal (e.g., "Total files: 93")

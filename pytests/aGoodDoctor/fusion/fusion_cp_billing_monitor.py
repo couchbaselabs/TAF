@@ -113,6 +113,9 @@ class FusionCPBillingMonitor:
     # for float64 accumulation error across many summed PagerTasks, not a sign
     # of an intentionally loose check)
     CREDIT_REL_TOLERANCE = 1e-6
+    # biller.HoursInMonth = 30.5 * 24 (fixed SSD monthly -> hourly divisor)
+    HOURS_PER_MONTH = 732
+    N1QL_TIMEOUT_ATTEMPTS = 3
 
     # -------------------------------------------------------------------------
     # Timing constants
@@ -196,12 +199,24 @@ class FusionCPBillingMonitor:
         :param query: N1QL query string
         :return: List of result dicts, or None on error
         """
+        # The CP query service times out (code 1080, retry: True) under load;
+        # a single timeout must not read as "no data" to callers.
+        timeout = self.cp_db_util.DEFAULT_QUERY_TIMEOUT_SECONDS
         with self.N1QL_LOCK:
-            try:
-                return self.cp_db_util.run_n1ql_query(query, namespace=self.namespace)
-            except RuntimeError as e:
-                self.log.error(f"N1QL query failed: {e}")
-                return None
+            for attempt in range(1, self.N1QL_TIMEOUT_ATTEMPTS + 1):
+                try:
+                    return self.cp_db_util.run_n1ql_query(
+                        query, namespace=self.namespace, timeout=timeout)
+                except RuntimeError as e:
+                    if "Timeout" in str(e) and attempt < self.N1QL_TIMEOUT_ATTEMPTS:
+                        self.log.warning(
+                            f"N1QL query timed out after {timeout}s (attempt "
+                            f"{attempt}/{self.N1QL_TIMEOUT_ATTEMPTS}), retrying "
+                            f"with {timeout * 2}s: {e}")
+                        timeout *= 2
+                        continue
+                    self.log.error(f"N1QL query failed: {e}")
+                    return None
 
     def _query_factor_multiplier(self, factor_name: str):
         """
@@ -898,6 +913,157 @@ class FusionCPBillingMonitor:
             f"billingPeriod={billing_period}: {len(node_records)} node record(s), "
             f"1 bucket record"
         )
+        return True
+
+    def query_hourly_billing_records_since(self, cluster_id: str, since_period: str):
+        """All HourlyBillingRecord docs for a cluster with billingPeriod >= since_period."""
+        cluster_id = self._n1ql_escape(cluster_id)
+        since_period = self._n1ql_escape(since_period)
+        query = (
+            f"SELECT b.nodeId, b.fusionEnabled, b.billingPeriod, "
+            f"b.debug.fusionCosts AS fusionCosts, "
+            f"b.debug.fusionBucketCosts AS fusionBucketCosts "
+            f"FROM `{self.DEFAULT_BUCKET}` b "
+            f"WHERE b.`_type` = '{self.HOURLY_BILLING_RECORD_TYPE}' "
+            f"AND b.databaseId = '{cluster_id}' "
+            f"AND b.billingPeriod >= '{since_period}' "
+            f"ORDER BY b.billingPeriod;"
+        )
+        return self._run_n1ql(query)
+
+    def verify_fixed_fusion_costs(self, cluster_id: str, since_period: str,
+                                  num_buckets: int) -> bool:
+        """
+        Verify the fixed fusion charges VALUES on every hourly record since
+        since_period (unlike verify_hourly_billing_record_for_period, which
+        only checks record shape):
+
+          SSD (per node):  fusionSSDCost = (diskGb * ebsListPrice / 732) * SSDUplift
+            Disk can change mid-run (auto-scale / vertical scaling), so each
+            non-zero record must imply a WHOLE-GiB disk and carry the live
+            SSD Uplift factor. At least one non-zero record is required;
+            zero-cost fusion-enabled records are logged (AV-140399 signature).
+          Bucket (per cluster, nodeId=""): exactly one doc per billingPeriod
+            with credits = max(0, num_buckets - freeTier) * globalPrice and
+            nodeCount == num_buckets. Below the free tier, a missing doc or a
+            zero-credit doc are both accepted.
+
+        :return: True if every check passes, False otherwise
+        """
+        records = self.query_hourly_billing_records_since(cluster_id, since_period)
+        if records is None:
+            self.log.error("Failed to query HourlyBillingRecords from CP database")
+            return False
+        if not records:
+            self.log.error(
+                f"No HourlyBillingRecord for cluster={cluster_id} since {since_period}")
+            return False
+
+        ssd_uplift = self._query_factor_multiplier("SSD Uplift")
+        free_tier = self._query_factor_multiplier("Buckets - Free Tier")
+        bucket_price = self._query_factor_multiplier("Buckets - Global Price")
+        if None in (ssd_uplift, free_tier, bucket_price):
+            return False
+        ssd_uplift, free_tier, bucket_price = (
+            float(ssd_uplift), float(free_tier), float(bucket_price))
+        expected_bucket_credits = max(0, num_buckets - free_tier) * bucket_price
+
+        failures = []
+        nonzero_ssd, zero_ssd_enabled = 0, []
+        bucket_docs_by_period = {}
+        table = PrettyTable()
+        table.field_names = ["billingPeriod", "nodeId", "fusionEnabled",
+                             "fusionSSDCost", "ebsListPrice", "impliedDiskGiB",
+                             "bucketCredits", "bucketCount"]
+
+        for rec in records:
+            period = rec.get("billingPeriod")
+            node_id = rec.get("nodeId") or ""
+            if not node_id:
+                bucket_costs = rec.get("fusionBucketCosts")
+                if bucket_costs is not None:
+                    bucket_docs_by_period.setdefault(period, []).append(bucket_costs)
+                    table.add_row([period, "<cluster>", rec.get("fusionEnabled"), "",
+                                   "", "", bucket_costs.get("credits"),
+                                   bucket_costs.get("nodeCount")])
+                continue
+
+            fc = rec.get("fusionCosts") or {}
+            ssd_cost = float(fc.get("fusionSSDCost") or 0)
+            ebs_price = float(fc.get("ebsListPrice") or 0)
+            if ssd_cost <= 0:
+                if rec.get("fusionEnabled"):
+                    zero_ssd_enabled.append((period, node_id))
+                table.add_row([period, node_id, rec.get("fusionEnabled"), ssd_cost,
+                               ebs_price, "", "", ""])
+                continue
+
+            nonzero_ssd += 1
+            rec_uplift = float(fc.get("fusionSSDUplift") or 0)
+            if abs(rec_uplift - ssd_uplift) > self.CREDIT_REL_TOLERANCE:
+                failures.append(
+                    f"{period} node={node_id}: fusionSSDUplift {rec_uplift} != "
+                    f"credit factor {ssd_uplift}")
+            implied = None
+            if ebs_price > 0 and rec_uplift > 0:
+                implied = ssd_cost * self.HOURS_PER_MONTH / (ebs_price * rec_uplift)
+                if abs(implied - round(implied)) > 1e-3:
+                    failures.append(
+                        f"{period} node={node_id}: implied disk {implied:.4f} GiB is "
+                        f"not whole — (disk*ebs/{self.HOURS_PER_MONTH})*uplift does "
+                        f"not hold (ssd={ssd_cost}, ebs={ebs_price}, uplift={rec_uplift})")
+            else:
+                failures.append(
+                    f"{period} node={node_id}: fusionSSDCost={ssd_cost} but "
+                    f"ebsListPrice={ebs_price} / fusionSSDUplift={rec_uplift}")
+            table.add_row([period, node_id, True, ssd_cost, ebs_price,
+                           round(implied, 3) if implied is not None else "", "", ""])
+
+        self.log.info(
+            f"Fixed fusion billing records for cluster={cluster_id} since "
+            f"{since_period} (SSD Uplift={ssd_uplift}, freeTier={free_tier}, "
+            f"bucketPrice={bucket_price}, num_buckets={num_buckets}):\n{table}")
+
+        if nonzero_ssd == 0:
+            failures.append(
+                f"no node record carried a non-zero fusionSSDCost since "
+                f"{since_period} — matches AV-140399 (fixed SSD cost never populates)")
+        if zero_ssd_enabled:
+            self.log.warning(
+                f"{len(zero_ssd_enabled)} fusion-enabled node record(s) with "
+                f"fusionSSDCost=0 (AV-140399 signature), first few: "
+                f"{zero_ssd_enabled[:5]}")
+
+        for period, docs in sorted(bucket_docs_by_period.items()):
+            if len(docs) != 1:
+                failures.append(
+                    f"{period}: {len(docs)} bucket docs, expected exactly 1 "
+                    f"per-cluster doc")
+                continue
+            credits = float(docs[0].get("credits") or 0)
+            if abs(credits - expected_bucket_credits) > max(
+                    self.CREDIT_REL_TOLERANCE,
+                    abs(expected_bucket_credits) * self.CREDIT_REL_TOLERANCE):
+                failures.append(
+                    f"{period}: bucket credits {credits} != max(0,{num_buckets}-"
+                    f"{free_tier})*{bucket_price} = {expected_bucket_credits}")
+            if int(docs[0].get("nodeCount", -1)) != num_buckets:
+                failures.append(
+                    f"{period}: bucket doc nodeCount {docs[0].get('nodeCount')} != "
+                    f"num_buckets {num_buckets}")
+        if expected_bucket_credits > 0 and not bucket_docs_by_period:
+            failures.append(
+                f"num_buckets={num_buckets} > freeTier={free_tier} but no "
+                f"per-cluster bucket charge doc since {since_period}")
+
+        if failures:
+            for failure in failures:
+                self.log.error(f"Fixed fusion billing validation FAILED: {failure}")
+            return False
+        self.log.info(
+            f"Fixed fusion billing verified for cluster={cluster_id}: "
+            f"{nonzero_ssd} SSD record(s), {len(bucket_docs_by_period)} bucket "
+            f"period(s), expected bucket credits {expected_bucket_credits}")
         return True
 
     # -------------------------------------------------------------------------
