@@ -1,9 +1,11 @@
 import copy
 import random
 from random import choice
-from time import time
+from threading import Thread
+from time import sleep, time
 
 from BucketLib.bucket import Bucket
+from bucket_utils.bucket_ready_functions import DocLoaderUtils
 from cb_server_rest_util.buckets.buckets_api import BucketRestApi
 from cb_server_rest_util.cluster_nodes.cluster_nodes_api import ClusterRestAPI
 from cb_server_rest_util.server_groups.server_groups_api import ServerGroupsAPI
@@ -24,6 +26,8 @@ from scenario_plugins.ns_server_scenarios import NsServerFeaturePlugins
 
 class ConcurrentFailoverTests(AutoFailoverBaseTest):
     def setUp(self):
+        # Set before the base setUp so tearDown can use it if setUp fails
+        self.background_doc_loading_task = None
         super(ConcurrentFailoverTests, self).setUp()
 
         self.log_setup_status(self.__class__.__name__, "started",
@@ -117,17 +121,24 @@ class ConcurrentFailoverTests(AutoFailoverBaseTest):
     def tearDown(self):
         self.log_setup_status(self.__class__.__name__, "started",
                               self.tearDown.__name__)
-        # Select KV node as a cluster master to perform tearDown rebalance out
-        self.cluster_util.update_cluster_nodes_service_list(self.cluster)
-        self.cluster.master = self.cluster.kv_nodes[0]
+        # Always run the base tearDown (FBR restore, cluster cleanup), so a
+        # failure here doesn't break every later test's setUp
+        try:
+            # Wait for (don't validate) a load the test left running
+            self.__finish_background_doc_load_in_teardown()
 
-        self.log.info("Resetting auto-failover settings to default")
-        self.rest.update_auto_failover_settings(
-            enabled="true", timeout=120, max_count=1)
-        self.log_setup_status(self.__class__.__name__, "complete",
-                              self.tearDown.__name__)
+            # Select KV node as a cluster master to perform tearDown
+            # rebalance out
+            self.cluster_util.update_cluster_nodes_service_list(self.cluster)
+            self.cluster.master = self.cluster.kv_nodes[0]
 
-        super(ConcurrentFailoverTests, self).tearDown()
+            self.log.info("Resetting auto-failover settings to default")
+            self.rest.update_auto_failover_settings(
+                enabled="true", timeout=120, max_count=1)
+            self.log_setup_status(self.__class__.__name__, "complete",
+                                  self.tearDown.__name__)
+        finally:
+            super(ConcurrentFailoverTests, self).tearDown()
 
     def find_minimum_bucket_replica(self):
         self.min_bucket_replica = Bucket.ReplicaNum.THREE
@@ -182,7 +193,10 @@ class ConcurrentFailoverTests(AutoFailoverBaseTest):
             MetaCrudParams.DOC_TTL: doc_ttl,
             MetaCrudParams.DURABILITY_LEVEL: d_level,
             MetaCrudParams.SKIP_READ_ON_ERROR: True,
-            MetaCrudParams.SUPPRESS_ERROR_TABLE: False,
+            # A failover can fail most docs in a batch and a row per doc
+            # grew logs to 300MB. Failures still count; a failed load logs
+            # a bounded summary (log_doc_loading_failure_summary).
+            MetaCrudParams.SUPPRESS_ERROR_TABLE: True,
             # The below is to skip populating success dictionary for reads
             MetaCrudParams.SKIP_READ_SUCCESS_RESULTS: True,
 
@@ -322,7 +336,70 @@ class ConcurrentFailoverTests(AutoFailoverBaseTest):
         load_spec["doc_crud"][
             MetaCrudParams.DocCrud.NUM_ITEMS_FOR_NEW_COLLECTIONS] = 10000
 
+    # Max tearDown wait for a background load before stopping it (on an
+    # unreachable cluster every op runs to its SDK timeout)
+    BACKGROUND_LOAD_TEARDOWN_TIMEOUT = 600
+
+    def __finish_background_doc_load_in_teardown(self):
+        doc_loading_task = self.background_doc_loading_task
+        if doc_loading_task is None:
+            return
+        self.background_doc_loading_task = None
+
+        def wait_for_load():
+            try:
+                self.task_manager.get_task_result(doc_loading_task)
+            except Exception as e:
+                self.log.warning("Background doc load failed: %s" % e)
+
+        # Bounded here: get_task_result() ignores timeout for Sirius loaders
+        waiter = Thread(target=wait_for_load, daemon=True)
+        waiter.start()
+        waiter.join(self.BACKGROUND_LOAD_TEARDOWN_TIMEOUT)
+        if not waiter.is_alive():
+            return
+        self.log.warning("Background doc load still running after %ss in "
+                         "tearDown, stopping it"
+                         % self.BACKGROUND_LOAD_TEARDOWN_TIMEOUT)
+        for sub_task in (getattr(doc_loading_task, "load_gen_tasks", [])
+                         + getattr(doc_loading_task,
+                                   "load_subdoc_gen_tasks", [])
+                         + getattr(doc_loading_task,
+                                   "cont_load_gen_tasks", [])):
+            try:
+                sub_task.end_task(abort=True)
+            except TypeError:
+                sub_task.end_task()
+            except Exception as e:
+                self.log.warning("Could not stop %s: %s"
+                                 % (sub_task.thread_name, e))
+        try:
+            self.task_manager.stop_task(doc_loading_task)
+        except Exception as e:
+            self.log.warning("Could not stop the background doc load: %s"
+                             % e)
+        waiter.join(60)
+
+    def __wait_for_background_doc_load(self):
+        """
+        Wait for the load __perform_doc_ops left running and retry its
+        failed ops, as a synchronous load does. Otherwise the next load
+        deletes docs whose creates failed while nodes were down
+        (287534, 287536).
+        """
+        doc_loading_task = self.background_doc_loading_task
+        if doc_loading_task is None:
+            return
+        self.background_doc_loading_task = None
+        self.task_manager.get_task_result(doc_loading_task)
+        self.bucket_util.validate_doc_loading_results(self.cluster,
+                                                      doc_loading_task)
+        if doc_loading_task.result is False:
+            DocLoaderUtils.log_doc_loading_failure_summary(doc_loading_task)
+            self.fail("Collection CRUDs failure in the background doc load")
+
     def __perform_doc_ops(self, durability=None, validate_num_items=True):
+        self.__wait_for_background_doc_load()
         load_spec = self.__get_collection_load_spec()
         if self.skip_collections_during_data_load is not None:
             load_spec['skip_dict'] = self.skip_collections_during_data_load
@@ -343,16 +420,21 @@ class ConcurrentFailoverTests(AutoFailoverBaseTest):
                 process_concurrency=self.process_concurrency,
                 load_using=self.load_docs_using)
 
+        if not validate_num_items:
+            # The next __perform_doc_ops waits for it and retries failures
+            self.background_doc_loading_task = doc_loading_task
+            return
+
         if doc_loading_task.result is False:
+            DocLoaderUtils.log_doc_loading_failure_summary(doc_loading_task)
             self.fail("Collection CRUDs failure")
 
-        if validate_num_items:
-            # Verify initial doc load count
-            self.bucket_util._wait_for_stats_all_buckets(self.cluster,
-                                                         self.cluster.buckets,
-                                                         timeout=1200)
-            self.bucket_util.validate_docs_per_collections_all_buckets(
-                self.cluster)
+        # Verify initial doc load count
+        self.bucket_util._wait_for_stats_all_buckets(self.cluster,
+                                                     self.cluster.buckets,
+                                                     timeout=1200)
+        self.bucket_util.validate_docs_per_collections_all_buckets(
+            self.cluster)
 
     def get_nodes_to_fail(self, services_to_fail, dynamic_fo_method=False):
         nodes = dict()
@@ -416,7 +498,17 @@ class ConcurrentFailoverTests(AutoFailoverBaseTest):
         self.test_status_tbl.display(message)
 
     def __update_unaffected_node(self):
-        cluster_nodes = self.cluster_util.get_nodes(self.cluster.master)
+        # If the master is being failed, bootstrap from another node in
+        # nodes_in_cluster (not servers, which may not have joined)
+        failed_ips = {node.ip for node in self.nodes_to_fail}
+        if self.cluster.master.ip in failed_ips:
+            bootstrap_node = next(
+                (server for server in self.cluster.nodes_in_cluster
+                 if server.ip not in failed_ips),
+                self.cluster.master)
+        else:
+            bootstrap_node = self.cluster.master
+        cluster_nodes = self.cluster_util.get_nodes(bootstrap_node)
         for cluster_node in cluster_nodes:
             for failure_node in self.nodes_to_fail:
                 if cluster_node.ip == failure_node.ip:
@@ -482,32 +574,43 @@ class ConcurrentFailoverTests(AutoFailoverBaseTest):
                 if failover_task.result is False:
                     self.fail("Failure during concurrent failover procedure")
             elif self.current_fo_strategy == CbServer.Failover.Type.GRACEFUL:
-                fo_err_msg = "Failover Node failed: Failover cannot be done " \
-                             "gracefully for a node " \
-                             "without data service. Use hard failover"
+                # Graceful failover of a non-KV node must be rejected with
+                # 400 "... for a node without data service. Use hard
+                # failover." perform_graceful_failover() returns that as
+                # status=False with a plain-text (bytes) body, not as an
+                # exception. Any other outcome (exception, timeout, another
+                # error) is a real failure, not the expected rejection.
                 for node in self.nodes_to_fail:
                     node = [t_node for t_node in rest_nodes
                             if t_node.ip == node.ip][0]
+                    node_has_kv = CbServer.Services.KV in node.services
                     try:
-                        status, _ = self.rest.perform_graceful_failover(
+                        status, content = self.rest.perform_graceful_failover(
                             node.id)
-                    except Exception as e_msg:
-                        if CbServer.Services.KV in node.services:
-                            self.fail("Graceful failover failed for %s:%s"
-                                      % (node, node.services))
-                        if fo_err_msg not in str(e_msg):
-                            self.fail("Unexpected message: %s" % e_msg)
-                    else:
-                        if status and \
-                                CbServer.Services.KV not in node.services:
-                            self.fail("Graceful FO happened without KV %s: %s"
-                                      % (node, node.services))
-                        if status is False:
-                            self.fail("Graceful failover failed for %s: %s"
-                                      % (node, node.services))
+                    except Exception as e:
+                        self.fail("Graceful failover request for %s (%s) "
+                                  "raised: %s" % (node, node.services, e))
+                    if isinstance(content, bytes):
+                        content = content.decode("utf-8", errors="replace")
+                    if node_has_kv:
+                        if not status:
+                            self.fail("Graceful failover failed for %s: %s "
+                                      "- %s" % (node, node.services, content))
                         self.sleep(5, "Wait for failover to start")
                         reb_result = reb_util.monitor_rebalance()
-                        self.assertTrue(reb_result, "Graceful failover failed")
+                        self.assertTrue(reb_result,
+                                        "Graceful failover failed")
+                    elif status:
+                        self.fail("Graceful FO happened without KV %s: %s"
+                                  % (node, node.services))
+                    elif "without data service" not in str(content):
+                        self.fail("Graceful failover of non-KV node %s (%s) "
+                                  "failed for an unexpected reason: %s"
+                                  % (node, node.services, content))
+                    else:
+                        self.log.info("Graceful failover of non-KV node %s "
+                                      "rejected as expected: %s"
+                                      % (node, content))
             elif self.current_fo_strategy == CbServer.Failover.Type.FORCEFUL:
                 for node in self.nodes_to_fail:
                     node = [t_node for t_node in rest_nodes
@@ -720,7 +823,9 @@ class ConcurrentFailoverTests(AutoFailoverBaseTest):
                 ssh_shell.execute_command("iptables -F")
                 ssh_shell.execute_command("nft flush ruleset")
                 ssh_shell.disconnect()
-            self.sleep(5, "Wait for nodes to be reachable")
+            # 5s wasn't enough for chronicle to settle after the split
+            # heals and the auto-failovers it triggered
+            self.sleep(30, "Wait for nodes to be reachable")
 
         def post_failover_procedure():
             RebalanceUtil(self.cluster).monitor_rebalance()
@@ -776,6 +881,23 @@ class ConcurrentFailoverTests(AutoFailoverBaseTest):
             self.nodes_to_fail = fo_nodes
             num_nodes_to_fo = self.num_nodes_to_be_failover
 
+        def post_test_cleanup():
+            recover_from_split(node_split_1 + node_split_2)
+            # Let the cluster settle after the auto-failovers, as above
+            self.sleep(30, "Wait for n/w split to heal")
+            rest_nodes = self.cluster_util.get_nodes(self.cluster.master,
+                                                     inactive_added=True,
+                                                     inactive_failed=True)
+            for t_node in rest_nodes:
+                if t_node.clusterMembership == "active":
+                    for node in self.cluster.servers:
+                        if node.ip == t_node.ip:
+                            self.cluster.master = node
+                            break
+                    break
+            reb_result = self.cluster_util.rebalance(self.cluster)
+            self.assertTrue(reb_result, "Final rebalance failed")
+
         self.rest = ClusterRestAPI(self.orchestrator)
         self.log.info("N/w split between -> [%s] || [%s]. Expect %s fo_events"
                       % ([n.ip for n in node_split_1],
@@ -807,21 +929,15 @@ class ConcurrentFailoverTests(AutoFailoverBaseTest):
                     self.cluster.master = new_master
 
                     post_failover_procedure()
-        finally:
-            recover_from_split(node_split_1 + node_split_2)
-            self.sleep(5, "Wait for n/w split to heal")
-            rest_nodes = self.cluster_util.get_nodes(self.cluster.master,
-                                                     inactive_added=True,
-                                                     inactive_failed=True)
-            for t_node in rest_nodes:
-                if t_node.clusterMembership == "active":
-                    for node in self.cluster.servers:
-                        if node.ip == t_node.ip:
-                            self.cluster.master = node
-                            break
-                    break
-            reb_result = self.cluster_util.rebalance(self.cluster)
-            self.assertTrue(reb_result, "Final rebalance failed")
+        except Exception:
+            try:
+                post_test_cleanup()
+            except Exception as cleanup_exc:
+                self.log.error("Cleanup after test failure also failed: %s"
+                               % cleanup_exc)
+            raise
+        else:
+            post_test_cleanup()
 
     def test_concurrent_failover_timer_reset(self):
         """
@@ -1142,6 +1258,17 @@ class ConcurrentFailoverTests(AutoFailoverBaseTest):
             self.fail("Exception occurred: %s" % str(e))
         self.cluster_util.rebalance(self.cluster)
 
+    def __get_failover_task(self):
+        """
+        The failover entry of /pools/default/tasks, or {} if there is none
+        (get_cluster_tasks() returns the whole task list when nothing
+        matches).
+        """
+        task = self.cluster_util.get_cluster_tasks(
+            self.orchestrator, task_type="rebalance",
+            task_sub_type="failover")
+        return task if isinstance(task, dict) else {}
+
     def test_MB_51219(self):
         """
         5 node cluster with all nodes running (kv, index, n1ql, fts) services
@@ -1164,6 +1291,9 @@ class ConcurrentFailoverTests(AutoFailoverBaseTest):
         self.cluster_util.update_cluster_nodes_service_list(self.cluster)
         self.nodes_to_fail = nodes_to_fo
         self.__update_server_obj()
+        # Baseline the failover statusId so an older failover task
+        # doesn't count as the one this test expects
+        prev_failover_status_id = self.__get_failover_task().get("statusId")
         try:
             failover_task = ConcurrentFailoverTask(
                 task_manager=self.task_manager, master=self.orchestrator,
@@ -1181,16 +1311,15 @@ class ConcurrentFailoverTests(AutoFailoverBaseTest):
             self.task_manager.get_task_result(failover_task)
             timeout = int(time()) + 15
             task_id_changed = False
-            self.prev_rebalance_status_id = None
             while not task_id_changed and int(time()) < timeout:
-                server_task = self.cluster_util.get_cluster_tasks(
-                    task_type="rebalance", task_sub_type="failover")
-                if server_task and server_task["statusId"] != \
-                        self.prev_rebalance_status_id:
+                server_task = self.__get_failover_task()
+                if server_task and server_task.get("statusId") != \
+                        prev_failover_status_id:
                     task_id_changed = True
-                    self.prev_rebalance_status_id = server_task["statusId"]
                     self.log.debug("New failover status id: %s"
                                    % server_task["statusId"])
+                else:
+                    sleep(1)
             self.assertTrue(task_id_changed,
                             "Fail-over did not happen as expected")
             self.bucket_util._wait_warmup_completed(self.cluster.buckets[0],
