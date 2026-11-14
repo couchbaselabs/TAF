@@ -5,6 +5,7 @@ from backup_restore.continuous_backup.encrypted_file_validator import (
 from couchbase_utils.backup_utils.backup_utils import ContinuousBackupUtil
 from pytests.bucket_collections.collections_base import CollectionBase
 from shell_util.remote_connection import RemoteMachineShellConnection
+from StatsLib.StatsOperations import StatsHelper
 
 """
 NFS setup requirements:
@@ -17,6 +18,16 @@ Scipts to setup NFS Server : https://github.com/couchbaselabs/test_infra_runner/
 
 
 class ContinuousBackupBase(CollectionBase):
+    # cont_backup runs retention hourly and consolidates metadata 30 min
+    # after each run (continuousBackupRetentionPeriod only sets the age at
+    # which data is deleted); the longest a wait for either may take
+    RETENTION_RUN_PERIOD_SECS = 60 * 60
+    CONT_BACKUP_LOG = "/opt/couchbase/var/lib/couchbase/logs/cont_backup.log"
+    # cbcontbk can print WARN lines on stderr next to a complete answer. A
+    # test class that sets this to True has `cbcontbk info` and
+    # `cbcontbk restore` judged by their result, not by those lines.
+    ignore_cbcontbk_warnings = False
+
     def setUp(self):
         super(ContinuousBackupBase, self).setUp()
 
@@ -84,7 +95,8 @@ class ContinuousBackupBase(CollectionBase):
             bucket_names or [self.bucket.name],
             interval or self.continuous_backup_interval,
             since=since_timestamp, timeout=timeout,
-            poll_interval=poll_interval, log=self.log)
+            poll_interval=poll_interval, log=self.log,
+            ignore_warnings=self.ignore_cbcontbk_warnings)
 
     @staticmethod
     def _restore_failed(output, error):
@@ -98,9 +110,56 @@ class ContinuousBackupBase(CollectionBase):
         """CbContBk.restore only logs failures and returns (output, error),
         so unchecked calls let a failed/partial restore surface much later
         as a doc-count mismatch. Fail here with the cbcontbk output instead."""
+        if self.ignore_cbcontbk_warnings:
+            warnings, error = self.cont_bk_mgr.split_warnings(error)
+            if warnings:
+                self.log.warning(
+                    f"cbcontbk restore to timestamp {timestamp} printed "
+                    f"{len(warnings)} warning line(s), first: {warnings[0]}")
         if self._restore_failed(output, error):
             self.fail(f"cbcontbk restore to timestamp {timestamp} failed. "
                       f"stdout: {output}, stderr: {error}")
+
+    def _get_contbk_metrics(self):
+        """Fetch contbk_* metric lines from each KV node via StatsHelper.get_all_metrics()."""
+        contbk_lines = []
+        for server in self.cluster.kv_nodes:
+            lines = StatsHelper(server).get_all_metrics()
+            for line in lines:
+                if line.startswith("contbk_"):
+                    contbk_lines.append(line.strip())
+        return contbk_lines
+
+    @staticmethod
+    def _sum_metric_value(lines, metric_name, labels=None):
+        """Sum a Prometheus counter across every KV node's metric lines.
+
+        Each KV node reports its own copy of the counter, so a per-node
+        total is needed. Returns (total, matched_lines).
+        """
+        total = 0.0
+        matched = []
+        for line in lines:
+            if not line.startswith(metric_name):
+                continue
+            # Guard against prefix collisions (contbk_retention_runs vs
+            # contbk_retention_run_time_count): whatever follows the name
+            # must open the label block or be the value separator.
+            suffix = line[len(metric_name):]
+            if suffix and suffix[0] not in "{ ":
+                continue
+            if labels and not all(f'{k}="{v}"' in line
+                                  for k, v in labels.items()):
+                continue
+            parts = line.rsplit(" ", 1)
+            if len(parts) != 2:
+                continue
+            try:
+                total += float(parts[1])
+            except ValueError:
+                continue
+            matched.append(line)
+        return total, matched
 
     def _restore_entire_bucket(self, timestamp, target_bucket_name,
                                include_data=None, map_data=None,

@@ -53,6 +53,7 @@ backup_mgr.restore(archive_dir, repo_name, cluster_host)
 - `restore(..., enable_bucket_config=True, auto_create_buckets=True)` passes `--enable-bucket-config` / `--auto-create-buckets` (both off by default).
 - `info()` `range.end` is the end of the last closed activity interval (1525+): it advances every interval + 2 min even when idle. Wait on it with `ContinuousBackupUtil.wait_for_activity_end`, not on it settling.
 - Same `cloud_provider` injection pattern as `CbBackupMgr`: `restore()`/`collect_logs()` append `cloud_provider.get_cbconbk_flags(self.shellConn)` plus optional per-call `obj_staging_dir` (added only when both provider + `obj_staging_dir` given).
+- `info(location, ignore_warnings=True)` keeps cbcontbk's own `WARN` stderr lines from counting as a failure; `return_output=True` returns `(buckets, output, error)`. `split_warnings(error)` separates those lines from the rest of stderr.
 
 ```python
 from couchbase_utils.cb_tools.cbcontbk import CbContBk

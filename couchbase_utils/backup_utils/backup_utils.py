@@ -398,7 +398,7 @@ class ContinuousBackupUtil(object):
     @staticmethod
     def wait_for_activity_end(cont_bk_mgr, location, bucket_names, interval,
                               since=None, timeout=None, poll_interval=15,
-                              log=None):
+                              log=None, ignore_warnings=False):
         """
         Wait until data written at `since` is restorable from `location` for
         every bucket in `bucket_names`. Returns {bucket: range.end}.
@@ -424,6 +424,8 @@ class ContinuousBackupUtil(object):
             has no offset). None or "end" means the cluster's current time.
         :param timeout: seconds. Default: three activity intervals plus
             10 min of processing time.
+        :param ignore_warnings: passed to CbContBk.info(): cbcontbk's WARN
+            lines on stderr don't fail the read
         """
         log = log or logger.get("test")
         if since is None or since == "end":
@@ -452,7 +454,8 @@ class ContinuousBackupUtil(object):
         ends = {}
         status = {}
         while True:
-            info = cont_bk_mgr.info(location) or {}
+            info = cont_bk_mgr.info(
+                location, ignore_warnings=ignore_warnings) or {}
             for name in sorted(pending):
                 bucket_info = info.get(name, {})
                 end = (bucket_info.get("range") or {}).get("end")

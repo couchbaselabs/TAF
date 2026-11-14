@@ -239,6 +239,14 @@ class CbCli(CbCmdBase):
                 option = "--throttle-reserved"
             elif key == Bucket.throttleHardLimit:
                 option = "--throttle-hard-limit"
+            elif key == Bucket.continuousBackupEnabled:
+                option = "--continuous-backup-enabled"
+            elif key == Bucket.continuousBackupInterval:
+                option = "--continuous-backup-interval"
+            elif key == Bucket.continuousBackupLocation:
+                option = "--continuous-backup-location"
+            elif key == Bucket.continuousBackupRetentionPeriod:
+                option = "--continuous-backup-retention-period"
 
             if option:
                 cmd += " %s %s " % (option, value)

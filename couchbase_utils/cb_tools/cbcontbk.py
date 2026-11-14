@@ -1,4 +1,5 @@
 import json
+import re
 import threading
 import time
 
@@ -20,6 +21,20 @@ class CbContBk(CbCmdBase):
     # so the read's own error (which names the node and the command) is the
     # one that surfaces.
     TIMEOUT_GRACE = 60
+
+    # cbcontbk writes its own log lines to stderr, e.g.
+    # "2026/11/19 01:21:40 WARN no metadata file in node directory ..."
+    WARNING_LINE = re.compile(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} WARN ")
+
+    @classmethod
+    def split_warnings(cls, error):
+        """Split cbcontbk's stderr lines into (warning lines, the rest).
+        Blank lines are dropped."""
+        lines = [str(line).strip() for line in (error or [])]
+        warnings = [line for line in lines if cls.WARNING_LINE.match(line)]
+        rest = [line for line in lines
+                if line and not cls.WARNING_LINE.match(line)]
+        return warnings, rest
 
     def __init__(self, shell_conn, username="Administrator",
                  password="password", log=None,
@@ -289,7 +304,7 @@ class CbContBk(CbCmdBase):
 
         return output, error
 
-    def info(self, location):
+    def info(self, location, ignore_warnings=False, return_output=False):
         """
         cbcontbk's view of `location` as {bucket_name: bucket_info_dict}.
 
@@ -300,6 +315,13 @@ class CbContBk(CbCmdBase):
         "missing_vbuckets"; a restore fails while missing_vbuckets > 0.
 
         Returns None if the command fails or the output isn't valid JSON.
+
+        :param ignore_warnings: cbcontbk can print WARN lines on stderr next
+                                to a complete answer. True keeps those lines
+                                from counting as a failure
+        :param return_output: True returns (buckets, output, error) instead,
+                              for a caller that reports why the command
+                              failed
         """
         # No cli_flags: `info` never connects to the cluster, and cbcontbk
         # rejects --no-ssl-verify on it as an unknown flag.
@@ -315,20 +337,27 @@ class CbContBk(CbCmdBase):
 
         self.log.info(f"Command output: {output}")
 
-        if error or not output:
+        buckets = None
+        failure = error
+        if ignore_warnings:
+            warnings, failure = self.split_warnings(error)
+            if warnings:
+                self.log.warning(
+                    f"cbcontbk info printed {len(warnings)} warning "
+                    f"line(s), first: {warnings[0]}")
+        if failure or not output:
             self.log.error(f"cbcontbk info failed: {error}")
-            return None
-
-        try:
-            parsed = json.loads("".join(output))
-        except ValueError as e:
-            self.log.error(
-                f"cbcontbk info returned unparseable JSON: {e}. "
-                f"Output: {output}")
-            return None
-
-        return {bucket["name"]: bucket
-               for bucket in parsed.get("buckets", [])}
+        else:
+            try:
+                parsed = json.loads("".join(output))
+            except ValueError as e:
+                self.log.error(
+                    f"cbcontbk info returned unparseable JSON: {e}. "
+                    f"Output: {output}")
+            else:
+                buckets = {bucket["name"]: bucket
+                           for bucket in parsed.get("buckets", [])}
+        return (buckets, output, error) if return_output else buckets
 
     def collect_logs(self, location, temp_dir, obj_staging_dir=None):
         """

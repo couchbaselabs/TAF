@@ -5,17 +5,11 @@ from datetime import timedelta
 
 from backup_restore.continuous_backup.continuous_backup_base import ContinuousBackupBase
 from cb_server_rest_util.buckets.buckets_api import BucketRestApi
-from StatsLib.StatsOperations import StatsHelper
 from pytests.bucket_collections.collections_base import CollectionBase
 from py_constants import CbServer
 from shell_util.remote_connection import RemoteMachineShellConnection
 
 class ContinuousBackupRetentionTest(ContinuousBackupBase):
-    # cont_backup runs retention hourly and consolidates metadata 30 min
-    # after each run (continuousBackupRetentionPeriod only sets the age at
-    # which data is deleted); the longest a wait for either may take
-    RETENTION_RUN_PERIOD_SECS = 60 * 60
-    CONT_BACKUP_LOG = "/opt/couchbase/var/lib/couchbase/logs/cont_backup.log"
     # cont_backup.log messages; the bucket appears as bucket=<bucket>-<uuid>
     WORKER_CREATED_MSG = "creating retention worker"
     # After each run (after RETENTION_FAILED_MSG if it failed)
@@ -286,16 +280,6 @@ class ContinuousBackupRetentionTest(ContinuousBackupBase):
                 self.bucket_util.mark_scope_as_dropped(self.bucket, scope.name)
         self.log.info(f"Recreating bucket: {self.bucket.name}")
         self.bucket_util.create_bucket(self.cluster, self.bucket)
-
-    def _get_contbk_metrics(self):
-        """Fetch contbk_* metric lines from each KV node via StatsHelper.get_all_metrics()."""
-        contbk_lines = []
-        for server in self.cluster.kv_nodes:
-            lines = StatsHelper(server).get_all_metrics()
-            for line in lines:
-                if line.startswith("contbk_"):
-                    contbk_lines.append(line.strip())
-        return contbk_lines
 
     def _get_metric_value(self, lines, metric_name, labels=None):
         """
@@ -685,37 +669,6 @@ class ContinuousBackupRetentionTest(ContinuousBackupBase):
                 return "\n".join(str(item) for item in value)
             return str(value)
 
-        def sum_metric(lines, metric_name, labels=None):
-            """Sum a Prometheus counter across every KV node's metric lines.
-
-            _get_metric_value() returns only the first match, but each KV node
-            reports its own copy of the counter, so a per-node total is needed
-            here. Returns (total, matched_lines).
-            """
-            total = 0.0
-            matched = []
-            for line in lines:
-                if not line.startswith(metric_name):
-                    continue
-                # Guard against prefix collisions (contbk_retention_runs vs
-                # contbk_retention_run_time_count): whatever follows the name
-                # must open the label block or be the value separator.
-                suffix = line[len(metric_name):]
-                if suffix and suffix[0] not in "{ ":
-                    continue
-                if labels and not all(f'{k}="{v}"' in line
-                                      for k, v in labels.items()):
-                    continue
-                parts = line.rsplit(" ", 1)
-                if len(parts) != 2:
-                    continue
-                try:
-                    total += float(parts[1])
-                except ValueError:
-                    continue
-                matched.append(line)
-            return total, matched
-
         # continuousBackupRetentionPeriod is in hours.
         retention_secs = self.continuous_backup_retention_period * 60 * 60
         overshoot_secs = self.input.param("retention_overshoot_mins", 30) * 60
@@ -780,7 +733,7 @@ class ContinuousBackupRetentionTest(ContinuousBackupBase):
                                "before disabling continuous backup")
         # Matched on the bucket label alone, so this holds whether or not the
         # metric also carries a status label like its sibling counters.
-        files_deleted, files_deleted_lines = sum_metric(
+        files_deleted, files_deleted_lines = self._sum_metric_value(
             lines, "contbk_retention_files_deleted",
             labels={"bucket": self.bucket.name})
         self.log.info(f"contbk_retention_files_deleted before disabling "
@@ -862,11 +815,11 @@ class ContinuousBackupRetentionTest(ContinuousBackupBase):
         self.assertTrue(lines, "No contbk_* metrics found on any KV node at the "
                                "end of the test")
         labels = {"bucket": self.bucket.name, "status": "succeeded"}
-        runs, run_lines = sum_metric(lines, "contbk_retention_runs", labels)
-        consolidations, consolidation_lines = sum_metric(
+        runs, run_lines = self._sum_metric_value(lines, "contbk_retention_runs", labels)
+        consolidations, consolidation_lines = self._sum_metric_value(
             lines, "contbk_retention_consolidation_runs", labels)
         # Bucket-only label, matching the pre-disable check above.
-        files_deleted, files_deleted_lines = sum_metric(
+        files_deleted, files_deleted_lines = self._sum_metric_value(
             lines, "contbk_retention_files_deleted",
             labels={"bucket": self.bucket.name})
         self.log.info(f"Retention activity at the end of the test: "
