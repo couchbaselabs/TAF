@@ -100,22 +100,35 @@ class ConcurrentFailoverTests(AutoFailoverBaseTest):
 
         # Perform initial collection load
         self.__load_initial_collection_data()
+        self.delete_primary_indexes()
         self.log_setup_status(self.__class__.__name__, "complete",
                               self.setUp.__name__)
-        self.delete_primary_indexes()
 
     def delete_primary_indexes(self):
-        try:
-            if self.cluster.index_nodes and self.cluster.query_nodes:
-                for bucket in self.cluster.buckets:
-                    client = SDKClient([self.cluster.master], bucket)
+        """
+        Drop each bucket's unreplicated _system._query.#primary index
+        (CBQE-8078), likely so it can't block index-node auto-failover.
+        """
+        if not (self.cluster.index_nodes and self.cluster.query_nodes):
+            return
+        for bucket in self.cluster.buckets:
+            # Pass the cluster object; [master] raised and skipped this
+            try:
+                client = SDKClient(self.cluster, bucket)
+                try:
+                    # QueryResult is lazy: execute() sends the statement
                     client.run_query(
                         "DROP INDEX "
-                        "default:`%s`.`_system`.`_query`.`#primary` if exists;"
-                        % (bucket.name), timeout=300)
-        except Exception as e:
-            self.log.info("Exception %s occurred wile deleting primary "
-                          "indexes" % e)
+                        "default:`%s`.`_system`.`_query`.`#primary` "
+                        "if exists;" % (bucket.name), timeout=300).execute()
+                    self.log.info("Dropped _system._query.#primary on "
+                                  "bucket %s (if it existed)" % bucket.name)
+                finally:
+                    client.close()
+            except Exception as e:
+                # Per bucket and at WARNING: an INFO log hid this for years
+                self.log.warning("Failed to drop _system._query.#primary "
+                                 "on bucket %s: %s" % (bucket.name, e))
         self.sleep(8, "small sleep post primary index deletion")
 
     def tearDown(self):
