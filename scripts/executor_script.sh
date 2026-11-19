@@ -31,7 +31,7 @@ setup_test_infra_repo_for_installation() {
   cd test_infra_runner/
   git submodule update --init --force --remote
   pyenv local $PYENV_VERSION
-  python -m pip install `cat requirements.txt  | grep -v "#" | grep -v couchbase | xargs`
+  # python -m pip install `cat requirements.txt  | grep -v "#" | grep -v couchbase | xargs`
   cd ..
 }
 
@@ -128,10 +128,15 @@ if [[ "$load_docs_using" == "sirius_go_sdk" ]]; then
   export PATH="${GOPATH}/bin:${PATH}"
   export GO111MODULE=on
 fi
-# Set desired python env
-export PYENV_VERSION="3.10.14"
+# Set desired python env: prefer 3.14.10 if pyenv has it, else 3.10.14
 export PYENV_ROOT="$HOME/.pyenv"
 export PATH="$PYENV_ROOT/bin:$PATH"
+if [ -d "$PYENV_ROOT/versions/3.14.10" ]; then
+  export PYENV_VERSION="3.14.10"
+else
+  export PYENV_VERSION="3.10.14"
+fi
+echo "Using pyenv python version: $PYENV_VERSION"
 eval "$(pyenv init -)"
 pyenv local $PYENV_VERSION
 
@@ -211,7 +216,7 @@ if [ "$cherrypick" != "None" ] && [ "$cherrypick" != "" ] ; then
 fi
 
 echo "Running pip install to fix Python packages"
-python -m pip install -r requirements.txt
+# python -m pip install -r requirements.txt
 
 # Derived once and used twice: passed to populateIni.py so the generated .ini
 # declares the profile (TAF compares it against the cluster's reported
@@ -280,8 +285,6 @@ if [[ "$component" = "analytics" || "$component" = "columnar" ]]; then
 fi
 
 status=0
-# Adding this to install libraries
-$jython_pip install requests futures
 
 if [ "$server_type" != "CAPELLA_LOCAL" ]; then
   if [ "$os" = "windows" ] ; then
@@ -369,6 +372,11 @@ if [ $status -eq 0 ]; then
   fi
 
   echo "Building Java doc-loader using mvn"
+  # Jenkins injects MAVEN_OPTS="-Xmx2000m -XX:MaxPermSize=512m" on every slave.
+  # PermGen is gone since Java 8 and Java 17+ refuses to start with that flag
+  # ("Unrecognized VM option 'MaxPermSize=512m'"), so drop it and keep the rest.
+  export MAVEN_OPTS="$(echo "$MAVEN_OPTS" | sed 's/-XX:MaxPermSize=[^ ]*//g')"
+  echo "MAVEN_OPTS for doc-loader build: '$MAVEN_OPTS'"
   mkdir -p logs
   cd DocLoader
   mvn clean compile package > ../logs/sirius_build.log

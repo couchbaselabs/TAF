@@ -547,7 +547,7 @@ class SecurityTest(SecurityBase):
         resp = self.capellaAPI.org_ops_apis.list_org_users(self.tenant_id, projectId=self.project_id)
         content = resp.json()
 
-        # self.assertNotEquals(content['cursor']['pages']['totalItems'], total_users)       Bug
+        # self.assertNotEqual(content['cursor']['pages']['totalItems'], total_users)       Bug
 
         # perPage-> invalid -> null
         perPage_test_cases = [

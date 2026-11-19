@@ -16,7 +16,7 @@ setup_test_infra_repo_for_installation() {
   cd test_infra_runner/
   git submodule update --init --force --remote
   pyenv local $PYENV_VERSION
-  python -m pip install `cat requirements.txt  | grep -v "#" | grep -v couchbase | xargs`
+  # python -m pip install `cat requirements.txt  | grep -v "#" | grep -v couchbase | xargs`
   cd ..
 }
 
@@ -72,15 +72,20 @@ rm -f go${go_version}.linux-amd64.tar.gz
 export GOPATH=`pwd`/go
 export PATH="${GOPATH}/bin:${PATH}"
 export GO111MODULE=on
-# Set desired python env
-export PYENV_VERSION=3.10.14
+# Set desired python env: prefer 3.14.10 if pyenv has it, else 3.10.14
 export PYENV_ROOT="$HOME/.pyenv"
 export PATH="$PYENV_ROOT/bin:$PATH"
+if [ -d "$PYENV_ROOT/versions/3.14.10" ]; then
+  export PYENV_VERSION="3.14.10"
+else
+  export PYENV_VERSION="3.10.14"
+fi
+echo "Using pyenv python version: $PYENV_VERSION"
 eval "$(pyenv init -)"
 pyenv local $PYENV_VERSION
 
 # Install requirements for pip
-python -m pip install -r requirements.txt
+# python -m pip install -r requirements.txt
 
 # Export JAVA_HOME for delta_spark dependencies to work
 tem_java_home=`update-alternatives --list java | grep 'java-8' | sed  's|/bin/java||g'`

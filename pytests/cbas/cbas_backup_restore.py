@@ -61,21 +61,21 @@ class BackupRestoreTest(CBASBaseTest):
         if include:
             if not isinstance(include, list):
                 include = urllib.quote(include).split(",")
-            self.assertEquals(len(ds_after_restore), len(include))
-            self.assertEquals(len(idx_after_restore), len(include) * 2)
+            self.assertEqual(len(ds_after_restore), len(include))
+            self.assertEqual(len(idx_after_restore), len(include) * 2)
         elif exclude:
             if not isinstance(exclude, list):
                 exclude = urllib.quote(exclude).split(",")
-            self.assertEquals(len(ds_after_restore),
+            self.assertEqual(len(ds_after_restore),
                               len(ds_before_backup) - len(exclude))
-            self.assertEquals(len(idx_after_restore),
+            self.assertEqual(len(idx_after_restore),
                               len(idx_before_backup) - (len(exclude) * 2))
         else:
-            self.assertEquals(len(ds_after_restore), len(ds_before_backup))
-            self.assertEquals(len(idx_after_restore), len(idx_before_backup))
+            self.assertEqual(len(ds_after_restore), len(ds_before_backup))
+            self.assertEqual(len(idx_after_restore), len(idx_before_backup))
         if level == "cluster":
-            self.assertEquals(len(dv_after_restore), len(dv_before_backup))
-            self.assertEquals(len(syn_after_restore), len(syn_before_backup))
+            self.assertEqual(len(dv_after_restore), len(dv_before_backup))
+            self.assertEqual(len(syn_after_restore), len(syn_before_backup))
         if remap_bucket or remap_scope or remap_collection:
             original_ds = list(
                 filter(
@@ -94,11 +94,11 @@ class BackupRestoreTest(CBASBaseTest):
                                    ds['DataverseName'] == \
                                    ds_restored['DataverseName'], original_ds))
                 if backed_up_ds:
-                    self.assertEquals(ds_restored['BucketName'],
+                    self.assertEqual(ds_restored['BucketName'],
                                       remap_bucket.name)
-                    self.assertEquals(ds_restored['ScopeName'],
+                    self.assertEqual(ds_restored['ScopeName'],
                                       remap_scope.name)
-                    self.assertEquals(ds_restored['CollectionName'],
+                    self.assertEqual(ds_restored['CollectionName'],
                                       remap_collection.name)
 
     def create_datasets(self,
@@ -238,12 +238,12 @@ class BackupRestoreTest(CBASBaseTest):
         dv_after_restore = self.cbas_util.get_dataverses(self.cluster)
         ds_after_restore = self.cbas_util.get_datasets(self.cluster)
         idx_after_restore = self.cbas_util.get_indexes(self.cluster)
-        self.assertEquals(len(syn_before_backup), len(syn_after_restore))
-        self.assertEquals(len(dv_before_backup), len(dv_after_restore))
+        self.assertEqual(len(syn_before_backup), len(syn_after_restore))
+        self.assertEqual(len(dv_before_backup), len(dv_after_restore))
         if self.drop_datasets:
-            self.assertEquals(len(ds_after_restore), 0)
+            self.assertEqual(len(ds_after_restore), 0)
         if self.drop_indexes:
-            self.assertEquals(len(idx_after_restore), 0)
+            self.assertEqual(len(idx_after_restore), 0)
         self.log.debug("test_cluster_level_backup finished")
 
     def test_bucket_level_backup(self):

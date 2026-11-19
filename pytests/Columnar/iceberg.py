@@ -429,7 +429,9 @@ class IcebergTest(ColumnarBaseTest):
                         f"SELECT * FROM {self.iceberg_base.catalog_type}.{self.iceberg_base.database_name}.{self.iceberg_base.table_name}.history")
                     snapshots_df.show(truncate=False)
                 except Exception as e:
-                    self.log.error(f"Error querying history table: {e}")
+                    # snapshots_df is needed below; failing here reports the
+                    # real error instead of an UnboundLocalError later on.
+                    self.fail(f"Error querying history table: {e}")
 
                 # Create external collection with snapshot
                 snapshot_list = [
@@ -572,7 +574,9 @@ class IcebergTest(ColumnarBaseTest):
                         f"SELECT * FROM {self.iceberg_base.catalog_type}.{self.iceberg_base.database_name}.{self.iceberg_base.table_name}.history")
                     snapshots_df.show(truncate=False)
                 except Exception as e:
-                    self.log.error(f"Error querying history table: {e}")
+                    # snapshots_df is needed below; failing here reports the
+                    # real error instead of an UnboundLocalError later on.
+                    self.fail(f"Error querying history table: {e}")
 
                 # Create external collection with snapshot
                 snapshot_list = [
@@ -715,7 +719,9 @@ class IcebergTest(ColumnarBaseTest):
                         f"SELECT * FROM {self.iceberg_base.catalog_type}.{self.iceberg_base.database_name}.{self.iceberg_base.table_name}.history")
                     snapshots_df.show(truncate=False)
                 except Exception as e:
-                    self.log.error(f"Error querying history table: {e}")
+                    # snapshots_df is needed below; failing here reports the
+                    # real error instead of an UnboundLocalError later on.
+                    self.fail(f"Error querying history table: {e}")
 
                 # Create external collection with snapshot
                 snapshot_list = [
@@ -859,7 +865,9 @@ class IcebergTest(ColumnarBaseTest):
                         f"SELECT * FROM {self.iceberg_base.catalog_type}.{self.iceberg_base.database_name}.{self.iceberg_base.table_name}.history")
                     snapshots_df.show(truncate=False)
                 except Exception as e:
-                    self.log.error(f"Error querying history table: {e}")
+                    # snapshots_df is needed below; failing here reports the
+                    # real error instead of an UnboundLocalError later on.
+                    self.fail(f"Error querying history table: {e}")
 
                 # Create external collection with snapshot
                 snapshot_list = [

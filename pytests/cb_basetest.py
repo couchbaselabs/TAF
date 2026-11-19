@@ -261,11 +261,33 @@ class CouchbaseBaseTest(unittest.TestCase):
                self._testMethodName))
 
     def is_test_failed(self):
-        if hasattr(self, "_outcome") and len(self._outcome.errors) > 0:
-            for i in self._outcome.errors:
-                if i[1] is not None:
-                    return True
-        return False
+        """
+        True if setUp or the test body has already failed or errored.
+
+        Reads unittest's private _Outcome, whose shape changed in
+        Python 3.11: up to 3.10 failures are kept in _outcome.errors as
+        (test, exc_info) pairs; from 3.11 they are reported straight to
+        _outcome.result. If that internal ever looks different again,
+        log it and report "not failed" so tearDown still runs to the end.
+        """
+        outcome = getattr(self, "_outcome", None)
+        if outcome is None:
+            return False
+        try:
+            errors = getattr(outcome, "errors", None)
+            if errors is not None:
+                # Python <= 3.10
+                return any(exc_info is not None for _, exc_info in errors)
+            # Python >= 3.11 (a failed subTest is reported as a _SubTest
+            # whose test_case is this test)
+            result = outcome.result
+            return any(
+                test is self or getattr(test, "test_case", None) is self
+                for test, _ in list(result.errors) + list(result.failures))
+        except Exception as e:
+            self.log.warning("Unable to determine whether %s failed: %s"
+                             % (self._testMethodName, e))
+            return False
 
     def handle_setup_exception(self, exception_obj):
         # Shutdown client pool in case of any error before failing
