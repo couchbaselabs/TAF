@@ -54,14 +54,15 @@ class BackupRepoAPIs(CBRestConnection):
                                           params=repo_specification)
         return status, content
 
-    def delete_repository(self, repo_id, remove_repository=False):
+    def delete_repository(self, repo_id, remove_repository=False,
+                          repo_type="archived"):
         """
-        DELETE /cluster/self/repository/archived/<repo_id>
+        DELETE /cluster/self/repository/<"archived"|"imported">/<repo_id>
         DELETE /cluster/self/repository/archived/<repo_id>?remove_repository=true
         docs.couchbase.com/server/current/rest-api/backup-delete-repository.html
         """
         api = self.backup_url \
-            + "/api/v1/cluster/self/repository/archived/%s" % repo_id
+            + "/api/v1/cluster/self/repository/%s/%s" % (repo_type, repo_id)
         if remove_repository:
             api += "?remove_repository=true"
         status, content, _ = self.request(api, self.DELETE)

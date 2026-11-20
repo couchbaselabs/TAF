@@ -1,7 +1,5 @@
-import time
 import uuid
 
-from BucketLib.bucket import Bucket
 from backup_restore.continuous_backup.encrypted_file_validator import (
     aggregate_status, scan_remote_directory)
 from couchbase_utils.backup_utils.backup_utils import ContinuousBackupUtil
@@ -65,10 +63,6 @@ class ContinuousBackupBase(CollectionBase):
 
         super(ContinuousBackupBase, self).tearDown()
 
-    # cbcontbk / `date -u` timestamp -> aware datetime
-    _parse_cbcontbk_timestamp = staticmethod(
-        ContinuousBackupUtil.parse_cbcontbk_time)
-
     def _wait_for_continuous_backup_catchup(self, since_timestamp=None,
                                             timeout=None, poll_interval=15,
                                             bucket_names=None, location=None,
@@ -92,20 +86,6 @@ class ContinuousBackupBase(CollectionBase):
             since=since_timestamp, timeout=timeout,
             poll_interval=poll_interval, log=self.log)
 
-    def _verify_doc_count(self, expected_count, bucket_name=None, timeout=300):
-        if bucket_name is None:
-            bucket_name = self.bucket.name
-        self.log.info(f"Verifying document count for bucket '{bucket_name}'. Expected: {expected_count}")
-        end_time = time.time() + timeout
-        while time.time() < end_time:
-            actual_items = self.bucket_util.get_buckets_item_count(self.cluster, bucket_name)
-            if actual_items == expected_count:
-                self.log.info(f"Document count for bucket '{bucket_name}' verified: {actual_items}")
-                return
-            self.log.info(f"Current doc counts for bucket '{bucket_name}'. Actual: {actual_items}, Expected: {expected_count}. Retrying in 10s...")
-            self.sleep(10)
-        self.fail(f"Document count mismatch for bucket '{bucket_name}'. Expected: {expected_count}, Actual: {actual_items}")
-
     @staticmethod
     def _restore_failed(output, error):
         """True if a cbcontbk restore's (output, error) shows a failure:
@@ -121,19 +101,6 @@ class ContinuousBackupBase(CollectionBase):
         if self._restore_failed(output, error):
             self.fail(f"cbcontbk restore to timestamp {timestamp} failed. "
                       f"stdout: {output}, stderr: {error}")
-
-    def _create_restore_bucket(self, restore_bucket_name):
-        self.log.info("Creating new bucket for restore: %s" % restore_bucket_name)
-        ram_quota = self.input.param("bucket_size", 100)
-        # Flush-enabled so tests can reset the bucket between restores
-        # via flush instead of delete + recreate.
-        self.bucket_util.create_default_bucket(self.cluster,
-                                               bucket_name=restore_bucket_name,
-                                               bucket_type=self.bucket_type,
-                                               ram_quota=ram_quota,
-                                               replica=self.num_replicas,
-                                               storage=self.bucket_storage,
-                                               flush_enabled=Bucket.FlushBucket.ENABLED)
 
     def _restore_entire_bucket(self, timestamp, target_bucket_name,
                                include_data=None, map_data=None,

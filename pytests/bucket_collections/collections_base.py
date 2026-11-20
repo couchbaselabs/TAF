@@ -1,4 +1,5 @@
 import json
+import time
 import uuid
 from math import ceil
 from random import sample
@@ -171,6 +172,38 @@ class CollectionBase(ClusterSetup, FusionBase):
         if error or not output or error_lines:
             self.fail(f"cbbackupmgr {action_desc} failed. "
                       f"stdout: {output}, stderr: {error}")
+
+    # cbcontbk / `date -u` timestamp -> aware datetime
+    _parse_cbcontbk_timestamp = staticmethod(
+        ContinuousBackupUtil.parse_cbcontbk_time)
+
+    def _verify_doc_count(self, expected_count, bucket_name=None, timeout=300):
+        if bucket_name is None:
+            bucket_name = self.bucket.name
+        self.log.info(f"Verifying document count for bucket '{bucket_name}'. Expected: {expected_count}")
+        end_time = time.time() + timeout
+        while time.time() < end_time:
+            actual_items = self.bucket_util.get_buckets_item_count(self.cluster, bucket_name)
+            if actual_items == expected_count:
+                self.log.info(f"Document count for bucket '{bucket_name}' verified: {actual_items}")
+                return
+            self.log.info(f"Current doc counts for bucket '{bucket_name}'. Actual: {actual_items}, Expected: {expected_count}. Retrying in 10s...")
+            self.sleep(10)
+        self.fail(f"Document count mismatch for bucket '{bucket_name}'. Expected: {expected_count}, Actual: {actual_items}")
+
+    def _create_restore_bucket(self, restore_bucket_name, ram_quota=None):
+        self.log.info("Creating new bucket for restore: %s" % restore_bucket_name)
+        if ram_quota is None:
+            ram_quota = self.input.param("bucket_size", 100)
+        # Flush-enabled so tests can reset the bucket between restores
+        # via flush instead of delete + recreate.
+        self.bucket_util.create_default_bucket(self.cluster,
+                                               bucket_name=restore_bucket_name,
+                                               bucket_type=self.bucket_type,
+                                               ram_quota=ram_quota,
+                                               replica=self.num_replicas,
+                                               storage=self.bucket_storage,
+                                               flush_enabled=Bucket.FlushBucket.ENABLED)
 
     def setup_backup_locations(self):
         """
