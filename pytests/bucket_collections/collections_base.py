@@ -316,7 +316,16 @@ class CollectionBase(ClusterSetup, FusionBase):
         self.ear_contbk = self.input.param("ear_contbk", False)
         if not (self.ear_bk or self.ear_contbk):
             return
+        self.provision_backup_encryption()
 
+    def provision_backup_encryption(self):
+        """Run steps 1-3 of setup_backup_encryption() for self.ear_bk / ear_contbk.
+
+        To turn EaR on mid-test (bucket created unencrypted), set
+        ear_contbk=True and call this; teardown_backup_encryption() cleans up
+        as usual. enable_encryption_at_rest only affects buckets created
+        afterwards.
+        """
         km_provider_name = self.input.param("km_provider", "AWS")
         if km_provider_name not in CLOUD_PROVIDER_CLASSES:
             self.fail(f"Invalid km_provider {km_provider_name!r}. Expected "

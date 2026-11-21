@@ -174,6 +174,23 @@ class LocalstackProvider(CloudProviderInterface):
     def delete_kms_key(self, key_url=None):
         return
 
+    def list_objects(self, archive_uri, repo_name, relative_prefix=""):
+        location = self._parse_location(archive_uri)
+        prefix = self._object_path(location["prefix"], repo_name,
+                                   relative_prefix)
+        client = boto3.client(
+            "s3",
+            verify=self._boto3_verify(),
+            aws_access_key_id=self.localstack_access_key_id,
+            aws_secret_access_key=self.localstack_secret_access_key,
+            region_name=self.localstack_region,
+            endpoint_url=self.localstack_endpoint)
+        keys = []
+        for page in client.get_paginator("list_objects_v2").paginate(
+                Bucket=location["bucket"], Prefix=prefix):
+            keys.extend(item["Key"] for item in page.get("Contents", []))
+        return keys
+
     def get_km_flags(self, shell=None):
         raise NotImplementedError(
             "LocalstackProvider does not support KMS operations.")

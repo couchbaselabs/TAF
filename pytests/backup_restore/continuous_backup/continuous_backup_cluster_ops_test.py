@@ -23,9 +23,12 @@ Note: PITR is supported only on Magma buckets. All tests use
 
 import time
 
+from BucketLib.bucket import Bucket
 from backup_restore.continuous_backup.continuous_backup_base import ContinuousBackupBase
 from cb_server_rest_util.buckets.buckets_api import BucketRestApi
 from cb_server_rest_util.cluster_nodes.cluster_nodes_api import ClusterRestAPI
+from cb_server_rest_util.security.security_api import SecurityRestAPI
+from collections_helper.collections_spec_constants import MetaCrudParams
 from pytests.bucket_collections.collections_base import CollectionBase
 from shell_util.remote_connection import RemoteMachineShellConnection
 
@@ -37,6 +40,7 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
     All tests inherit NFS setup, shell connection, backup manager, and
     continuous backup configuration from ContinuousBackupBase -> CollectionBase.
     """
+    CONT_BACKUP_LOG = "/opt/couchbase/var/lib/couchbase/logs/cont_backup.log"
 
     def setUp(self):
         super(ContinuousBackupClusterOpsTest, self).setUp()
@@ -132,7 +136,6 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
 
     def _create_restore_bucket(self, restore_bucket_name):
         """Create a fresh Magma bucket to use as a PITR restore target."""
-        from BucketLib.bucket import Bucket
         ram_quota = self.input.param("bucket_size", 100)
         self.bucket_util.create_default_bucket(
             self.cluster,
@@ -809,4 +812,586 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
         self.log.info(
             f"Everything restore verified: {count_c3} items — DCP stream resumed without gaps")
 
+        self.log.info("Test completed successfully")
+
+    def _bucket_encryption_info(self):
+        return self.bucket_helper_obj.get_buckets_json(
+            self.bucket.name).get("encryptionAtRestInfo") or {}
+
+    def _wait_for_bucket_encryption_info(self, condition, description,
+                                         timeout=1800, poll_interval=60,
+                                         keep_writing=False):
+        """Poll the bucket's encryptionAtRestInfo until condition(info).
+
+        Transient `issues` (e.g. node_info pending right after a change)
+        don't fail the wait; the condition decides.
+        keep_writing: one small count-preserving update per poll. Magma
+        unpins a DEK (incl. "unencrypted") only on its next continuous backup
+        run, which needs new writes; ns_server's cont_backup_encryption_tests
+        keep writing for the same reason."""
+        end_time = time.time() + timeout
+        info = {}
+        while time.time() < end_time:
+            info = self._bucket_encryption_info()
+            self.log.info(f"{self.bucket.name} encryptionAtRestInfo: {info}")
+            if condition(info):
+                return info
+            if keep_writing:
+                CollectionBase.mutate_history_retention_data(
+                    self, update_percent=5, update_itrs=1)
+            self.sleep(poll_interval, f"Waiting for {description}")
+        self.fail(f"Timed out after {timeout}s waiting for {description}. "
+                  f"Last encryptionAtRestInfo: {info}")
+
+    def _backup_dek_files(self):
+        """Return cbcontbk's DEK files for self.bucket:
+        <location>/<bucket uuid>/keys/meta/deks/<dek id>.dat, as NFS paths or
+        object keys. The kek and active_dek.json are one level up, in
+        keys/meta."""
+        bucket_uuid = self.bucket_helper_obj.get_buckets_json(
+            self.bucket.name)["uuid"]
+        provider = self.contbk_cloud_provider
+        if provider:
+            objects = provider.list_objects(
+                self.continuous_backup_location, bucket_uuid, "keys")
+            if objects is None:
+                self.fail(f"{type(provider).__name__} does not implement "
+                          f"list_objects")
+            self.log.info(f"{self.continuous_backup_location}/{bucket_uuid}"
+                          f"/keys objects: {objects}")
+            return sorted(key for key in objects
+                          if "/keys/meta/deks/" in f"/{key}")
+        keys_dir = f"{self.continuous_backup_location}/{bucket_uuid}/keys"
+        shell = RemoteMachineShellConnection(self.cluster.master)
+        try:
+            listing, _ = shell.execute_command(f"ls -lR {keys_dir}")
+            self.log.info(f"{keys_dir} contents: {listing}")
+            files, _ = shell.execute_command(
+                f"find {keys_dir}/meta/deks -maxdepth 1 -type f")
+        finally:
+            shell.disconnect()
+        return sorted(f.strip() for f in files if f.strip())
+
+    def _pending_backup_files(self, node):
+        """Return files magma wrote on `node` for continuous backup that
+        cbcontbk hasn't uploaded yet (<data path>/@continuous_backup)."""
+        staging = f"{self.cluster_util.fetch_data_path(node)}" \
+                  f"/@continuous_backup"
+        shell = RemoteMachineShellConnection(node)
+        try:
+            output, _ = shell.execute_command(
+                f"find {staging} -type f 2>/dev/null | wc -l")
+        finally:
+            shell.disconnect()
+        try:
+            return int(output[0].strip())
+        except (IndexError, ValueError):
+            self.fail(f"Could not count the files in {staging} on "
+                      f"{node.ip}: {output}")
+
+    def _cont_backup_log_since(self, node, since, msgs, contains=None):
+        """Return `node`'s cont_backup.log lines at or after `since` (aware
+        datetime) whose msg starts with one of `msgs` and, if given,
+        contains `contains`; oldest first."""
+        patterns = " ".join(f"-e 'msg=\"{msg}'" for msg in msgs)
+        command = f"grep -h -F {patterns} {self.CONT_BACKUP_LOG}*"
+        if contains:
+            command += f" | grep -F '{contains}'"
+        shell = RemoteMachineShellConnection(node)
+        try:
+            output, _ = shell.execute_command(command)
+        finally:
+            shell.disconnect()
+        lines = []
+        for line in output:
+            # Every log line starts with "time=<RFC 3339 timestamp> "
+            if not line.startswith("time="):
+                continue
+            logged = self._parse_cbcontbk_timestamp(
+                line.split(" ", 1)[0][len("time="):])
+            if logged >= since:
+                lines.append((logged, line))
+        return [line for _, line in sorted(lines)]
+
+    def _create_docs_load(self, create_percent, async_load=False):
+        """Create create_percent% more docs in every collection.
+
+        Uses the data_spec_name template with only its create percentage
+        changed (initial_load creates 100%, doubling the bucket each run).
+        Sync loads are validated here, async ones by the caller."""
+        spec = self.bucket_util.get_crud_template_from_package(
+            self.data_spec_name)
+        spec["doc_crud"][
+            MetaCrudParams.DocCrud.CREATE_PERCENTAGE_PER_COLLECTION] = \
+            create_percent
+        CollectionBase.over_ride_doc_loading_template_params(self, spec)
+        CollectionBase.set_retry_exceptions(spec, self.durability_level)
+        task = self.bucket_util.run_scenario_from_spec(
+            self.task, self.cluster, self.cluster.buckets, spec,
+            mutation_num=0, async_load=async_load,
+            batch_size=self.batch_size,
+            process_concurrency=self.process_concurrency,
+            print_ops_rate=False, load_using=self.load_docs_using)
+        if not async_load and task.result is False:
+            self.fail(f"Creating {create_percent}% more docs failed")
+        return task
+
+    def _rebalance_with_load(self, description, create_percent,
+                             to_add=(), to_remove=()):
+        """Rebalance with a _create_docs_load() alongside. Neither to_add nor
+        to_remove: a recovery or replica-change rebalance."""
+        self.log.info(f"Starting {description} (in: "
+                      f"{[node.ip for node in to_add]}, out: "
+                      f"{[node.ip for node in to_remove]}) with a doc load")
+        rebalance = self.task.async_rebalance(
+            self.cluster, list(to_add), list(to_remove))
+        load = self._create_docs_load(create_percent, async_load=True)
+        self.task.jython_task_manager.get_task_result(rebalance)
+        self.task.jython_task_manager.get_task_result(load)
+        if not rebalance.result:
+            self.fail(f"{description} failed")
+        self.bucket_util.validate_doc_loading_results(self.cluster, load)
+        if load.result is False:
+            self.fail(f"Doc load during {description} failed")
+
+    def test_pitr_with_bucket_encryption_and_reencryption(self):
+        """
+        PITR across turning bucket EaR on, then 9 re-encryptions (DEK drops),
+        each followed by a topology change.
+
+        Covers:
+          - enabling bucket EaR on a live bucket with continuous backup on,
+            and force-encrypting data written before it
+          - re-encryption with rebalance in / out / swap, graceful failover +
+            delta recovery, hard failover + full recovery, hard failover +
+            rebalance out, replicas up / down; loads before, during, after
+          - PITR restores before EaR, after EaR, after each re-encryption +
+            topology change
+          - MB-74976: re-encrypting while backup files using the old bucket
+            DEKs wait to upload. ns_server must keep those DEKs until
+            cbcontbk uploads the files, with no gap.
+          - the backup's own DEK (keys/meta/deks) stays one unchanged file:
+            cbcontbk creates it once per bucket; re-encryption rotates only
+            bucket DEKs
+
+        Setup: unencrypted bucket, continuous backup on, data loaded,
+        traditional backup taken. Then:
+          1. load, wait 2 intervals -> timestamp1
+          2. turn bucket EaR on, force-encrypt existing data, wait for
+             dataStatus=encrypted
+          3. load, wait 2 intervals -> timestamp2
+          4. 9 iterations: re-encrypt, load, topology op, load, wait 2
+             intervals -> timestamp3_<n>. Every rebalance runs with a load.
+               1 none                      6 hard failover + full recovery
+               2 rebalance a node in       7 replicas +1
+               3 rebalance it out          8 replicas -1
+               4 rebalance in, swap it     9 hard failover + rebalance out
+               5 graceful failover + delta recovery
+             2-9 use one extra KV node; the cluster ends as it started.
+          5. flush, restore to timestamp1 / 2 / 3_1..3_9 / "everything" in
+             turn, verifying the doc count each time
+
+        Re-encryption (MB-74976): block uploads (chmod 000 on
+        <location>/<bucket uuid>/data), write, wait until every KV node has
+        files waiting, drop DEKs. Check every node's cbcontbk logged "keys in
+        use, will drop later" and old DEKs are kept (dekNumber >= 2 x KV
+        nodes). Unblock; check old DEKs are dropped (dekNumber = KV nodes),
+        every node logged "key drop complete", none recorded a gap or fatal
+        error. The block stays well under cbcontbk's retry deadline (~3
+        intervals seen), past which it discards the files and records a gap
+        by design. NFS only: object stores (cont_bkp_test=AWS/Azure/GCP/
+        localstack) can't be blocked, so there re-encryption just drops DEKs
+        and waits for them to change.
+
+        Also checked: live doc count = loader-tracked count at each
+        timestamp; after each topology op, dataStatus=encrypted with a DEK on
+        every KV node. keys/meta/deks mismatches (listed over SSH on NFS, via
+        the cloud provider otherwise) fail the test at the end, so the
+        restores still run.
+
+        In-iteration loads create reencrypt_load_percent (default 5)% docs
+        per collection: ~27 loads, too many for initial_load's doubling.
+        Needs 8.5.0-1466+ (MB-74976 fixed in cbcontbk 1442 and ns_server
+        MB-75046 1466), cont_bkp_test=NFS or an object store, 2 servers
+        outside the cluster in the ini, and no ear_bk/ear_contbk so the
+        bucket starts unencrypted.
+        """
+        if self.ear_bk or self.ear_contbk:
+            self.fail("This test turns encryption at rest on itself; run it "
+                      "without ear_bk/ear_contbk so the bucket starts "
+                      "unencrypted")
+        # Object stores can't be made unwritable, so no MB-74976 upload block
+        # there
+        block_uploads = self.contbk_cloud_provider is None
+        if block_uploads \
+                and not self.continuous_backup_location.startswith("/"):
+            self.fail(f"Needs an NFS (cont_bkp_test=NFS) or object-store "
+                      f"continuous backup location, got "
+                      f"{self.continuous_backup_location}")
+        in_cluster = {node.ip for node in self.cluster.nodes_in_cluster}
+        spare_nodes = [server for server in self.cluster.servers
+                       if server.ip not in in_cluster]
+        if len(spare_nodes) < 2:
+            self.fail(f"The rebalance-in and swap iterations need 2 servers "
+                      f"outside the cluster, got "
+                      f"{[node.ip for node in spare_nodes]}")
+        create_percent = self.input.param("reencrypt_load_percent", 5)
+        sec_rest = SecurityRestAPI(self.cluster.master)
+        cluster_rest = ClusterRestAPI(self.cluster.master)
+        bucket_uuid = self.bucket_helper_obj.get_buckets_json(
+            self.bucket.name)["uuid"]
+        base_kv_nodes = list(self.cluster.kv_nodes)
+        base_kv_count = len(base_kv_nodes)
+        # The KV node iterations 2-9 add, swap, fail over and remove
+        extra_node = None
+        # (label, timestamp, expected doc count); None means "everything"
+        restore_points = []
+
+        def capture(label):
+            self.bucket_util._wait_for_stats_all_buckets(
+                self.cluster, self.cluster.buckets)
+            # Loader-tracked total; REST counts lag at this volume, so wait for
+            # the live count to match it
+            count = self.bucket_util.get_expected_total_num_items(self.bucket)
+            self._verify_doc_count(count)
+            self.sleep(2 * self.continuous_backup_interval * 60,
+                       f"Waiting 2 continuous backup intervals before {label}")
+            timestamp = self.cont_bk_mgr.get_cluster_timestamp()
+            if not timestamp:
+                self.fail(f"Could not read the cluster time for {label}")
+            self.log.info(f"{label}={timestamp}, expected doc count={count}")
+            restore_points.append((label, timestamp, count))
+
+        def load_and_capture(label):
+            self._load_data_and_get_count()
+            capture(label)
+
+        def load():
+            self._create_docs_load(create_percent)
+
+        def rebalance_with_load(description, to_add=(), to_remove=()):
+            self._rebalance_with_load(description, create_percent,
+                                      to_add=to_add, to_remove=to_remove)
+
+        def rebalance_in():
+            nonlocal extra_node
+            extra_node = spare_nodes[0]
+            rebalance_with_load(f"rebalance-in of {extra_node.ip}",
+                                to_add=[extra_node])
+
+        def rebalance_out():
+            nonlocal extra_node
+            rebalance_with_load(f"rebalance-out of {extra_node.ip}",
+                                to_remove=[extra_node])
+            extra_node = None
+
+        def rebalance_in_and_swap():
+            nonlocal extra_node
+            rebalance_in()
+            load()
+            swapped_out, extra_node = extra_node, spare_nodes[1]
+            rebalance_with_load(
+                f"swap rebalance of {swapped_out.ip} with {extra_node.ip}",
+                to_add=[extra_node], to_remove=[swapped_out])
+
+        def failover(graceful):
+            kind = "graceful" if graceful else "hard"
+            if not graceful:
+                # A hard failover loses writes not yet replicated
+                self.bucket_util._wait_for_stats_all_buckets(
+                    self.cluster, self.cluster.buckets,
+                    check_ep_items_remaining=True)
+            self.log.info(f"{kind} failover of {extra_node.ip}")
+            if not self.task.failover(self.cluster,
+                                      failover_nodes=[extra_node],
+                                      graceful=graceful):
+                self.fail(f"{kind} failover of {extra_node.ip} failed")
+
+        def failover_and_recover(recovery_type, graceful):
+            failover(graceful)
+            status, content = cluster_rest.set_failover_recovery_type(
+                otp_node=f"ns_1@{extra_node.ip}",
+                recovery_type=recovery_type)
+            if not status:
+                self.fail(f"Setting {recovery_type} recovery for "
+                          f"{extra_node.ip} failed: {content}")
+            rebalance_with_load(f"{recovery_type} recovery of "
+                                f"{extra_node.ip}")
+
+        def failover_and_rebalance_out():
+            nonlocal extra_node
+            failover(graceful=False)
+            rebalance_with_load(f"rebalance-out of failed-over "
+                                f"{extra_node.ip}", to_remove=[extra_node])
+            extra_node = None
+
+        def change_replicas(delta):
+            replicas = self.bucket.replicaNumber + delta
+            self.log.info(f"Setting {self.bucket.name} replicas to "
+                          f"{replicas}")
+            self.bucket_util.update_bucket_property(
+                self.cluster.master, self.bucket, replica_number=replicas)
+            self.bucket.replicaNumber = replicas
+            rebalance_with_load(f"rebalance for replicas={replicas}")
+            actual = self.bucket_helper_obj.get_buckets_json(
+                self.bucket.name).get("replicaNumber")
+            if actual != replicas:
+                self.fail(f"{self.bucket.name} has replicaNumber={actual} "
+                          f"after the rebalance, expected {replicas}")
+
+        def kv_nodes_now():
+            return base_kv_nodes + ([extra_node] if extra_node else [])
+
+        def wait_for_each_node(nodes, description, done, timeout,
+                               poll_interval):
+            """Poll until done(node) for every node; fail on timeout."""
+            pending = list(nodes)
+            end_time = time.time() + timeout
+            while pending:
+                pending = [node for node in pending if not done(node)]
+                if not pending:
+                    return
+                if time.time() > end_time:
+                    self.fail(f"Timed out after {timeout}s waiting for "
+                              f"{description} on "
+                              f"{[node.ip for node in pending]}")
+                self.sleep(poll_interval, f"Waiting for {description}")
+
+        def key_log(node, since, msg):
+            return self._cont_backup_log_since(
+                node, since, [msg], contains=f"BucketUUID:{bucket_uuid}")
+
+        def drop_deks(label):
+            # Drop DEKs = re-encrypt: every node gets a new DEK and rewrites
+            # its data with it
+            status, content = sec_rest.drop_encryption_deks_for_bucket(
+                self.bucket.name)
+            if not status:
+                self.fail(f"Re-encryption (drop DEKs) of {self.bucket.name} "
+                          f"failed before {label}: {content}")
+            self.log.info(f"Re-encryption triggered before {label}: {content}")
+
+        def reencrypt(label):
+            if block_uploads:
+                reencrypt_with_pending_backup(label)
+                return
+            before = self._bucket_encryption_info()
+            drop_deks(label)
+            # New DEKs raise dekNumber; dropping the old ones moves
+            # oldestDekCreationDatetime. Either proves it took effect.
+            self._wait_for_bucket_encryption_info(
+                lambda info:
+                info.get("dataStatus") == "encrypted"
+                and (info.get("dekNumber"),
+                     info.get("oldestDekCreationDatetime"))
+                != (before.get("dekNumber"),
+                    before.get("oldestDekCreationDatetime")),
+                f"the bucket DEKs to change (re-encryption before {label})",
+                timeout=900, poll_interval=15)
+
+        def reencrypt_with_pending_backup(label):
+            """Re-encrypt while every KV node has backup files under the
+            current bucket DEKs that cbcontbk can't upload yet (MB-74976)."""
+            nodes = kv_nodes_now()
+            before = self._bucket_encryption_info()
+            since = self._parse_cbcontbk_timestamp(
+                self.cont_bk_mgr.get_cluster_timestamp())
+            data_dir = f"{self.continuous_backup_location}/{bucket_uuid}/data"
+            shell = RemoteMachineShellConnection(self.cluster.master)
+            try:
+                output, _ = shell.execute_command(f"stat -c %a {data_dir}")
+                mode = output[0].strip() if output else ""
+                if not mode.isdigit():
+                    self.fail(f"Could not read the mode of {data_dir}: "
+                              f"{output}")
+                self.log.info(f"Blocking uploads to {data_dir} (mode {mode}) "
+                              f"before {label}")
+                shell.execute_command(f"chmod 000 {data_dir}")
+                try:
+                    CollectionBase.mutate_history_retention_data(
+                        self, update_percent=5, update_itrs=1)
+                    # Magma hands its files over at the next interval
+                    wait_for_each_node(
+                        nodes, "backup files waiting to be uploaded",
+                        lambda node: self._pending_backup_files(node) > 0,
+                        timeout=self.continuous_backup_interval * 60 + 60,
+                        poll_interval=10)
+                    drop_deks(label)
+                    wait_for_each_node(
+                        nodes, "cbcontbk to report the old DEK in use",
+                        lambda node: key_log(
+                            node, since, "keys in use, will drop later"),
+                        timeout=90, poll_interval=10)
+                    held = self._bucket_encryption_info()
+                    self.log.info(f"encryptionAtRestInfo with uploads "
+                                  f"blocked: {held}")
+                    if held.get("dekNumber", 0) < 2 * len(nodes):
+                        self.fail(f"Old bucket DEKs were dropped while backup "
+                                  f"files still used them (MB-74976): "
+                                  f"dekNumber={held.get('dekNumber')}, "
+                                  f"expected >= {2 * len(nodes)} (old + new "
+                                  f"on each of {len(nodes)} KV nodes). "
+                                  f"Info: {held}")
+                finally:
+                    shell.execute_command(f"chmod {mode} {data_dir}")
+                    self.log.info(f"Unblocked uploads to {data_dir}")
+            finally:
+                shell.disconnect()
+
+            # cbcontbk rescans for the dropped keys periodically (~5 min)
+            self._wait_for_bucket_encryption_info(
+                lambda info:
+                info.get("dataStatus") == "encrypted"
+                and info.get("dekNumber") == len(nodes)
+                and info.get("oldestDekCreationDatetime")
+                != before.get("oldestDekCreationDatetime"),
+                f"the old bucket DEKs to be dropped once {label}'s backup "
+                f"files are uploaded", timeout=900, poll_interval=15)
+            wait_for_each_node(
+                nodes, "cbcontbk to complete the key drop",
+                lambda node: key_log(node, since, "key drop complete"),
+                timeout=120, poll_interval=15)
+            # "recorded an unbounded gap" has no bucket field; this is the
+            # only continuous backup bucket
+            gaps = {node.ip: self._cont_backup_log_since(
+                        node, since, ["recorded an unbounded gap",
+                                      "had a fatal error"])
+                    for node in nodes}
+            gaps = {ip: lines for ip, lines in gaps.items() if lines}
+            if gaps:
+                self.fail(f"cbcontbk gave up on backup files around the "
+                          f"re-encryption before {label}: {gaps}")
+
+        load_and_capture("timestamp1")
+
+        # Turn bucket EaR on with the KMS key in the same update: ns_server
+        # rejects an encrypted bucket with continuous backup on and no
+        # continuousBackupKmKeyUrl.
+        self.ear_contbk = True
+        self.provision_backup_encryption()
+        self.log.info(f"Enabling encryption at rest on {self.bucket.name} "
+                      f"with secret id={self.encryption_at_rest_id}, "
+                      f"continuous backup KMS key "
+                      f"{self.kms_provider.km_key_url}")
+        self.bucket_helper_obj.change_bucket_props(
+            self.bucket,
+            encryptionAtRestKeyId=self.encryption_at_rest_id,
+            continuous_backup_km_key_url=self.kms_provider.km_key_url,
+            continuous_backup_km_cred_id=self.km_cred_store_id)
+        # Bucket DEKs are per node, and dekNumber sums them
+        self._wait_for_bucket_encryption_info(
+            lambda info: info.get("dekNumber", 0) >= base_kv_count,
+            f"a bucket DEK on each of the {base_kv_count} KV nodes",
+            timeout=600, poll_interval=15)
+
+        # Pre-EaR data stays plaintext (dataStatus=partiallyEncrypted) until a
+        # DEK drop or force-encryption rewrites it; force it rather than wait
+        # for compaction.
+        status, content = sec_rest.force_encryption_at_rest_for_bucket(
+            self.bucket.name)
+        if not status:
+            self.fail(f"Force encryption of {self.bucket.name} failed: "
+                      f"{content}")
+        self._wait_for_bucket_encryption_info(
+            lambda info: info.get("dataStatus") == "encrypted"
+            and not info.get("issues"),
+            "bucket data to be fully encrypted", keep_writing=True)
+
+        load_and_capture("timestamp2")
+        # cbcontbk's own DEK for the bucket's backup, made once when EaR
+        # was turned on; re-encryption rotates only the bucket DEKs
+        backup_dek_files = self._backup_dek_files()
+        self.log.info(f"Backup DEK files before re-encrypting "
+                      f"({len(backup_dek_files)}): {backup_dek_files}")
+        dek_file_failures = []
+        if len(backup_dek_files) != 1:
+            dek_file_failures.append(
+                f"after turning encryption on: {len(backup_dek_files)} "
+                f"file(s), expected 1: {backup_dek_files}")
+
+        # (name, topology op between the "before" and "after" loads)
+        iterations = [
+            ("no topology change", None),
+            ("rebalance-in", rebalance_in),
+            ("rebalance-out", rebalance_out),
+            ("rebalance-in + swap rebalance", rebalance_in_and_swap),
+            ("graceful failover + delta recovery",
+             lambda: failover_and_recover("delta", graceful=True)),
+            ("hard failover + full recovery",
+             lambda: failover_and_recover("full", graceful=False)),
+            ("replicas +1", lambda: change_replicas(1)),
+            ("replicas -1", lambda: change_replicas(-1)),
+            ("hard failover + rebalance-out", failover_and_rebalance_out),
+        ]
+        for iteration, (name, topology_op) in enumerate(iterations, 1):
+            label = f"timestamp3_{iteration} ({name})"
+            self.log.info(f"Re-encryption iteration {iteration}: {name}")
+            reencrypt(label)
+            load()
+            if topology_op:
+                topology_op()
+                load()
+                kv_count = len(kv_nodes_now())
+                # Nodes that joined or recovered must hold the bucket's DEK
+                # and write encrypted data like the rest
+                self._wait_for_bucket_encryption_info(
+                    lambda info, kv_count=kv_count:
+                    info.get("dataStatus") == "encrypted"
+                    and not info.get("issues")
+                    and info.get("dekNumber", 0) >= kv_count,
+                    f"encrypted data and a DEK on all {kv_count} KV nodes "
+                    f"after the {name}",
+                    timeout=900, poll_interval=30, keep_writing=True)
+
+            capture(label)
+            dek_files = self._backup_dek_files()
+            self.log.info(f"Backup DEK files after {label}: {dek_files}")
+            if dek_files != backup_dek_files:
+                dek_file_failures.append(
+                    f"after {label}: {dek_files}, expected unchanged "
+                    f"{backup_dek_files}")
+
+        # cbcontbk rejects a target past its newest backed-up mutation, and
+        # nothing was written after the last timestamp. A count-preserving
+        # update extends the log; the catch-up wait covers "everything".
+        mutation_time = time.time()
+        CollectionBase.mutate_history_retention_data(
+            self, update_percent=10, update_itrs=1)
+        restore_points.append(
+            ("everything", None,
+             self.bucket_util.get_expected_total_num_items(self.bucket)))
+        self._wait_for_continuous_backup_catchup(mutation_time)
+
+        # Continuous backup off from here: flushing with it on breaks the log
+        # lineage; restoring with it on writes the restored data back into
+        # the log ("overlapping histories for target time", MB-71777 /
+        # MB-73520).
+        self.log.info(f"Disabling continuous backup on {self.bucket.name} "
+                      f"before the flush/restore cycle")
+        self.bucket_util.update_bucket_property(
+            self.cluster.master, self.bucket,
+            continuous_backup_enabled=False)
+        self.sleep(30, "Letting the continuous backup daemon stop before flush")
+        self.bucket_util.update_bucket_property(
+            self.cluster.master, self.bucket,
+            flush_enabled=Bucket.FlushBucket.ENABLED)
+
+        for label, timestamp, count in restore_points:
+            self.log.info(f"Flushing {self.bucket.name} and restoring to "
+                          f"{label} ({timestamp or 'everything'}), expecting "
+                          f"{count} docs")
+            if not self.bucket_util.flush_bucket(self.cluster, self.bucket):
+                self.fail(f"Flush of bucket {self.bucket.name} failed before "
+                          f"restoring to {label}")
+            self._verify_doc_count(0)
+            self._restore_entire_bucket(timestamp, self.bucket.name)
+            self.bucket_util._wait_for_stats_all_buckets(
+                self.cluster, self.cluster.buckets)
+            self._verify_doc_count(count)
+
+        if dek_file_failures:
+            self.fail("All restores passed, but keys/meta/deks in the "
+                      "continuous backup location is not the one backup DEK "
+                      "made when encryption was turned on: "
+                      + "; ".join(dek_file_failures))
         self.log.info("Test completed successfully")
