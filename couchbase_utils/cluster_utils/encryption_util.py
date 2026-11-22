@@ -297,6 +297,9 @@ class EncryptionUtil:
             test_obj.log_encryption_at_rest_id = encryption_result['log_encryption_at_rest_id']
         if 'audit_encryption_at_rest_id' in encryption_result and encryption_result['audit_encryption_at_rest_id'] is not None:
             test_obj.audit_encryption_at_rest_id = encryption_result['audit_encryption_at_rest_id']
+        if encryption_result.get('other_encryption_at_rest_id') is not None:
+            test_obj.other_encryption_at_rest_id = \
+                encryption_result['other_encryption_at_rest_id']
 
     def setup_encryption_at_rest(self, cluster_master, bypass_encryption_func,
                                  create_KMIP_secret=False, enable_encryption_at_rest=False,
@@ -308,7 +311,10 @@ class EncryptionUtil:
                                  config_dekRotationInterval=None, KMIP_for_log_encryption=False,
                                  log_dekLifetime=None, log_dekRotationInterval=None,
                                  KMIP_for_audit_encryption=False, audit_dekLifetime=None,
-                                 audit_dekRotationInterval=None):
+                                 audit_dekRotationInterval=None,
+                                 enable_other_encryption_at_rest=False,
+                                 other_dekLifetime=None,
+                                 other_dekRotationInterval=None):
         result = {}
         rest = RestConnection(cluster_master)
         bypass_encryption_func()
@@ -426,5 +432,40 @@ class EncryptionUtil:
             self.log.info("Audit encryption at rest status: {0}".format(status))
             if not status:
                 raise Exception("Failed to set valid Audit encryption values: {0}".format(response))
+
+        if enable_other_encryption_at_rest:
+            self.log.info("Initializing other encryption at rest")
+            secret_params = EncryptionUtil.create_secret_params(
+                name=EncryptionUtil.generate_random_name(
+                    "OtherEncryptionSecret"),
+                usage=["other-encryption"],
+                rotationIntervalInSeconds=secret_rotation_interval
+            )
+            status, response = rest.create_secret(secret_params)
+            if not status:
+                raise Exception("Failed to create the other encryption "
+                                "secret: {0}".format(response))
+            other_encryption_at_rest_id = json.loads(response).get('id')
+            result['other_encryption_at_rest_id'] = \
+                other_encryption_at_rest_id
+            self.log.info("Other encryption at rest ID: {0}".format(
+                other_encryption_at_rest_id))
+            # Unlike config/log/audit, "other" is its own sub-resource:
+            # fields take no "<type>." prefix
+            valid_params = {
+                "encryptionMethod": "encryptionKey",
+                "encryptionKeyId": other_encryption_at_rest_id
+            }
+            if other_dekLifetime is not None:
+                valid_params["dekLifetime"] = other_dekLifetime
+            if other_dekRotationInterval is not None:
+                valid_params["dekRotationInterval"] = other_dekRotationInterval
+            status, response = rest.configure_other_encryption_at_rest(
+                valid_params)
+            self.log.info("Other encryption at rest status: {0}".format(
+                status))
+            if not status:
+                raise Exception("Failed to set valid other encryption "
+                                "values: {0}".format(response))
 
         return result

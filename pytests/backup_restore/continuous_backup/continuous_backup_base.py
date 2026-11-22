@@ -51,7 +51,9 @@ class ContinuousBackupBase(CollectionBase):
         # continuous-backup interval by this point, so both locations have
         # content to scan. With initial_load=False it takes neither -- the
         # test owns its own load and backup -- so the archive surface has no
-        # repo yet and self-skips; see _check_location_encryption().
+        # repo yet and self-skips; see _check_location_encryption(). With
+        # continuous_backup_enabled=False the empty continuous-backup
+        # location is skipped too.
         self._verify_backup_file_encryption_state()
 
     def tearDown(self):
@@ -91,12 +93,15 @@ class ContinuousBackupBase(CollectionBase):
     def _wait_for_continuous_backup_catchup(self, since_timestamp,
                                             timeout=1200, poll_interval=15,
                                             quiet_checkpoints=2,
-                                            bucket_name=None):
+                                            bucket_name=None, location=None,
+                                            interval=None):
         """
         Wait for the continuous-backup log to actually cover
         `since_timestamp` (unix epoch seconds) before attempting an
         "everything" (latest) restore. `bucket_name` selects which bucket's
-        range.end to track (default: self.bucket).
+        range.end to track (default: self.bucket); `location` and
+        `interval` (minutes) are its continuous backup settings (default:
+        self.continuous_backup_location / _interval).
 
         Polls `cbcontbk info -l <location> --json`, which reports
         range.end -- cbcontbk's own authoritative bookkeeping of how far
@@ -128,21 +133,22 @@ class ContinuousBackupBase(CollectionBase):
         be mistaken for settling the way a single crossing can.
         """
         since_dt = datetime.fromtimestamp(since_timestamp, tz=timezone.utc)
-        quiet_period = quiet_checkpoints * self.continuous_backup_interval * 60
+        location = location or self.continuous_backup_location
+        interval = interval or self.continuous_backup_interval
+        quiet_period = quiet_checkpoints * interval * 60
         deadline = time.time() + timeout
         last_range_end_str = None
         last_range_end_dt = None
         quiet_since = None
         while time.time() < deadline:
-            info = self.cont_bk_mgr.info(self.continuous_backup_location)
+            info = self.cont_bk_mgr.info(location)
             bucket_info = (info or {}).get(
                 bucket_name or self.bucket.name, {})
             if info is not None and not bucket_info:
                 self.log.warning(
                     f"cbcontbk info lists no entry for bucket "
                     f"{bucket_name or self.bucket.name} at "
-                    f"{self.continuous_backup_location} (buckets listed: "
-                    f"{sorted(info)})")
+                    f"{location} (buckets listed: {sorted(info)})")
             range_end_str = bucket_info.get("range", {}).get("end")
             if range_end_str:
                 range_end_dt = self._parse_cbcontbk_timestamp(range_end_str)
@@ -163,7 +169,7 @@ class ContinuousBackupBase(CollectionBase):
                         # (observed: expected=20000, actual=19300). One more
                         # interval gives the underlying data time to land.
                         self.sleep(
-                            self.continuous_backup_interval * 60,
+                            interval * 60,
                             "Buffering one more backup interval after "
                             "catch-up settled, before trusting it")
                         return
@@ -216,18 +222,19 @@ class ContinuousBackupBase(CollectionBase):
 
     def _restore_entire_bucket(self, timestamp, target_bucket_name,
                                include_data=None, map_data=None,
-                               assert_success=True):
+                               assert_success=True, location=None):
         """Restore the whole bucket at `timestamp` into `target_bucket_name`.
 
         Always returns the raw (output, error) from cbcontbk. By default
         asserts the restore succeeded; pass assert_success=False to inspect an
-        expected failure at the call site instead (e.g. retention deleted data)."""
+        expected failure at the call site instead (e.g. retention deleted data).
+        `location` defaults to self.continuous_backup_location."""
         self.log.info(f"Restoring entire bucket to {target_bucket_name} at timestamp {timestamp}")
         if map_data is None:
             map_data = f"{self.bucket.name}={target_bucket_name}"
         output, error = self.cont_bk_mgr.restore(
             self.backup_archive_dir, self.backup_repo_name,
-            location=self.continuous_backup_location,
+            location=location or self.continuous_backup_location,
             temp_dir=self.restore_temp_dir,
             timestamp=timestamp,
             include_data=include_data,
@@ -265,7 +272,8 @@ class ContinuousBackupBase(CollectionBase):
         object-store URLs (s3://, gs://, az://).
         A surface backed by cloud storage is skipped with a per-surface warning while the other surface is still checked.
         So is a surface whose backup content doesn't exist yet -- see `content_subpath` below and in
-        _check_location_encryption().
+        _check_location_encryption() -- and the continuous-backup surface when
+        continuous_backup_enabled=False.
         """
         if not (self.ear_bk or self.ear_contbk):
             return
@@ -289,9 +297,18 @@ class ContinuousBackupBase(CollectionBase):
         surfaces = [
             (self.backup_archive_dir, self.ear_bk, "ear_bk",
              self.backup_repo_name),
-            (self.continuous_backup_location, self.ear_contbk, "ear_contbk",
-             None),
         ]
+        # continuous_backup_enabled=False: nothing is written here until the
+        # test enables it, and an empty root reads as `unencrypted`. Such
+        # tests check their locations once they hold backups.
+        if self.continuous_backup_enabled:
+            surfaces.append((self.continuous_backup_location,
+                             self.ear_contbk, "ear_contbk", None))
+        else:
+            self.log.warning(
+                f"_verify_backup_file_encryption_state: continuous backup is "
+                f"off, so {self.continuous_backup_location} holds no backups "
+                f"yet; skipping the ear_contbk={self.ear_contbk} check")
         scannable = [surface for surface in surfaces
                      if _is_scannable(surface[0])]
         for loc, expected, name, _ in surfaces:

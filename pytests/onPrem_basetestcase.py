@@ -697,7 +697,11 @@ class OnPremBaseTest(CouchbaseBaseTest):
                 log_dekRotationInterval=self.log_dekRotationInterval,
                 KMIP_for_audit_encryption=self.KMIP_for_audit_encryption,
                 audit_dekLifetime=self.audit_dekLifetime,
-                audit_dekRotationInterval=self.audit_dekRotationInterval
+                audit_dekRotationInterval=self.audit_dekRotationInterval,
+                enable_other_encryption_at_rest=(
+                    self.enable_other_encryption_at_rest),
+                other_dekLifetime=self.other_dekLifetime,
+                other_dekRotationInterval=self.other_dekRotationInterval
             )
 
             # Set the returned IDs back to self
