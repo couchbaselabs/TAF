@@ -159,6 +159,32 @@ class ConcurrentFailoverTests(AutoFailoverBaseTest):
             if bucket.replicaNumber < self.min_bucket_replica:
                 self.min_bucket_replica = bucket.replicaNumber
 
+    def __durability_supported(self):
+        """
+        Whether a MAJORITY durable write can succeed on every bucket now
+        (best effort). False if a bucket has 3 replicas or there are fewer
+        healthy KV nodes than floor((replicas+1)/2)+1, the rule used by
+        DurabilityHelper.durability_succeeds(). Nodes are counted live:
+        self.cluster.kv_nodes also holds nodes being added or failed over.
+        """
+        if self.num_replicas == Bucket.ReplicaNum.THREE:
+            return False
+        if any(bucket.replicaNumber == Bucket.ReplicaNum.THREE
+               for bucket in self.cluster.buckets):
+            return False
+        try:
+            num_kv_nodes = len([
+                node for node in self.cluster_util.get_nodes(
+                    self.cluster.master)
+                if CbServer.Services.KV in node.services
+                and node.status == "healthy"])
+        except Exception as e:
+            self.log.warning("Could not count healthy KV nodes (%s), "
+                             "using the cluster's KV node list" % e)
+            num_kv_nodes = len(self.cluster.kv_nodes)
+        return all((bucket.replicaNumber + 1) // 2 + 1 <= num_kv_nodes
+                   for bucket in self.cluster.buckets)
+
     def __get_collection_load_spec(self, doc_ttl=0):
         """
         Set doc_ttl for loading doc during failover operations
@@ -168,9 +194,8 @@ class ConcurrentFailoverTests(AutoFailoverBaseTest):
         if self.key_size is not None:
             doc_key_size = self.key_size
         d_level = SDKConstants.DurabilityLevel.NONE
-        if self.num_replicas != Bucket.ReplicaNum.THREE:
+        if self.__durability_supported():
             random.seed(round(time()*1000))
-            # Since durability is not supported with replicas=3
             d_level = choice([
                 SDKConstants.DurabilityLevel.NONE,
                 SDKConstants.DurabilityLevel.MAJORITY,
@@ -416,7 +441,7 @@ class ConcurrentFailoverTests(AutoFailoverBaseTest):
         load_spec = self.__get_collection_load_spec()
         if self.skip_collections_during_data_load is not None:
             load_spec['skip_dict'] = self.skip_collections_during_data_load
-        if durability and self.num_replicas != Bucket.ReplicaNum.THREE:
+        if durability and self.__durability_supported():
             load_spec[MetaCrudParams.DURABILITY_LEVEL] = durability
 
         self.log.info("Performing doc_ops with durability level=%s"
