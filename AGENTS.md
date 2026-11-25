@@ -305,6 +305,7 @@ If the subdirectory also has an AGENTS.md (e.g. `buckets/AGENTS.md`), read that 
   - Component background: [docs/agent-context/ns-server/AGENTS.md](docs/agent-context/ns-server/AGENTS.md), [couchbase_utils/AGENTS.md](couchbase_utils/AGENTS.md)
 - If asked about **Sirius Java SDK**, **DocLoader**, **SiriusCouchbaseLoader**, `java_loader_tasks.py`, or `load_docs_using=sirius_java_sdk`: refer to [lib/Jython_tasks/AGENTS.md](lib/Jython_tasks/AGENTS.md)
   - Utility layer: [couchbase_utils/AGENTS.md](couchbase_utils/AGENTS.md)
+- If asked about **general cbbackupmgr tests**, **repository isolation**, **MB-74864** (cloud prefix delete removing sibling repositories), `cbbackupmgr remove` / `--purge` / `--resume` / `remove --backups` on object stores: refer to [pytests/backup_restore/cbbackupmgr/AGENTS.md](pytests/backup_restore/cbbackupmgr/AGENTS.md)
 - If asked about **backup/restore security tests**, **MB-74352**, secrets or repository contents leaking from **cbbackupmgr** / **cbcontbk** (logs, collect-logs bundles, encrypted archives, interrupted restores): refer to [pytests/backup_restore/security/AGENTS.md](pytests/backup_restore/security/AGENTS.md)
 - If asked about the **aGoodDoctor volume tests** (`Hospital.Murphy`: **SteadyStateVolume**, **ClusterOpsVolume**, **SystemTestIndexer**), **workload templates** (`workload_template`, `pytests/aGoodDoctor/templates/`), or the volume mutation/query loads: refer to [pytests/aGoodDoctor/AGENTS.md](pytests/aGoodDoctor/AGENTS.md)
   - Loader layer: [lib/Jython_tasks/AGENTS.md](lib/Jython_tasks/AGENTS.md)
