@@ -767,7 +767,8 @@ class ContinuousBackupUtil(object):
 
 class BackupMgrUtil(CbBackupMgr):
     def __init__(self, cb_node, cloud_provider=None, obj_staging_dir=None,
-                 no_ssl_verify=None):
+                 no_ssl_verify=None, username=None, password=None,
+                 cert_only=False):
         """
         :param no_ssl_verify: pass True to force --no-ssl-verify on every
             cbbackupmgr invocation, or False to force it off. The default of
@@ -775,11 +776,25 @@ class BackupMgrUtil(CbBackupMgr):
             from CbServer.use_https -- so existing callers are unaffected.
             Needed by tests that must control the flag explicitly rather than
             inherit it from the cluster's TLS setting.
+        :param username, password: credentials for backup/restore. Default
+            to cb_node's REST credentials, as before.
+        :param cert_only: True omits -u/-p entirely, so the client
+            certificate passed to backup()/restore() is the only
+            authentication offered. Raises ValueError if a username or
+            password is given as well.
         """
+        if cert_only:
+            if username is not None or password is not None:
+                raise ValueError(
+                    "cert_only=True sends no credentials, so it cannot be "
+                    "combined with an explicit username or password")
+        else:
+            username = username or cb_node.rest_username
+            password = password or cb_node.rest_password
         self.cb_node = cb_node
         shell_conn = RemoteMachineShellConnection(cb_node)
-        super().__init__(shell_conn, username=cb_node.rest_username,
-                         password=cb_node.rest_password,
+        super().__init__(shell_conn, username=username,
+                         password=password,
                          no_ssl_verify=no_ssl_verify, log=None,
                          cloud_provider=cloud_provider,
                          obj_staging_dir=obj_staging_dir)
@@ -1164,7 +1179,7 @@ class BackupServiceUtil(object):
                 self.log.info("Deleting archive repo '%s'" % repo["id"])
                 status, content = self.rest.delete_repository(
                     repo["id"], remove_repository=remove_repository)
-                if status:
+                if not status:
                     self.log.critical("Failed to delete repo '%s': %s"
                                       % (repo["id"], content))
         return status

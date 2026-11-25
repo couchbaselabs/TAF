@@ -28,6 +28,20 @@ class CbBackupMgr(CbCmdBase):
             cmd += " %s" % self.kms_provider.get_km_flags(self.shellConn)
         return cmd
 
+    def _credential_flags(self):
+        """
+        ' -u <user> -p <password>', or '' when this instance was built with
+        username=None.
+
+        The empty form is for certificate-only authentication: the client
+        certificate passed via --client-cert/--client-key is then the only
+        thing identifying the caller, which is what tests of the internal
+        identity password check under mTLS need to exercise.
+        """
+        if self.username is None:
+            return ""
+        return " -u %s -p %s" % (self.username, self.password)
+
     @staticmethod
     def _append_client_cert_flags(cmd, client_cert=None, client_key=None):
         """
@@ -97,9 +111,9 @@ class CbBackupMgr(CbCmdBase):
             else:
                 cluster_host = f"http://{self.shellConn.server.ip}:{self.port}"
 
-        cmd = "%s backup --archive %s --repo %s --cluster %s -u %s -p %s" % (
+        cmd = "%s backup --archive %s --repo %s --cluster %s%s" % (
             self.cbstatCmd, archive_dir, repo_name, cluster_host,
-            self.username, self.password)
+            self._credential_flags())
 
         if resume:
             cmd += " --resume"
@@ -151,9 +165,16 @@ class CbBackupMgr(CbCmdBase):
 
     def create_repo(self, archive_dir, repo_name, exclude=None, include=None,
                     worm_period=None, default_retention=None,
-                    obj_staging_dir=None, encrypted=False):
+                    obj_staging_dir=None, encrypted=False,
+                    disable_external_catalogs=False,
+                    disable_cluster_query=False):
         """
         Execute cbbackupmgr config command to create a repository
+
+        disable_external_catalogs and disable_cluster_query together make a
+        repo that a bucket-scoped data_backup user can back up: without
+        them cbbackupmgr asks for cluster-level endpoints that role cannot
+        read.
         """
         cmd = "%s config --archive %s --repo %s" % (
             self.cbstatCmd, archive_dir, repo_name)
@@ -171,6 +192,11 @@ class CbBackupMgr(CbCmdBase):
 
         if encrypted:
             cmd += " --encrypted"
+
+        if disable_external_catalogs:
+            cmd += " --disable-external-catalogs"
+        if disable_cluster_query:
+            cmd += " --disable-cluster-query"
 
         cmd = self._append_obj_store_flags(cmd, obj_staging_dir)
 
@@ -206,14 +232,18 @@ class CbBackupMgr(CbCmdBase):
 
         return output, error
 
-    def info(self, archive_dir, repo_name=None, obj_staging_dir=None):
+    def info(self, archive_dir, repo_name=None, obj_staging_dir=None,
+             json_output=False):
         """
-        Execute cbbackupmgr info command.
+        Execute cbbackupmgr info command. json_output adds --json.
         """
         cmd = "%s info --archive %s" % (self.cbstatCmd, archive_dir)
 
         if repo_name:
             cmd += " --repo %s" % repo_name
+
+        if json_output:
+            cmd += " --json"
 
         cmd = self._append_obj_store_flags(cmd, obj_staging_dir)
 
@@ -287,9 +317,9 @@ class CbBackupMgr(CbCmdBase):
             else:
                 cluster_host = f"http://{self.shellConn.server.ip}:{self.port}"
 
-        cmd = "%s restore --archive %s --repo %s --cluster %s -u %s -p %s" % (
+        cmd = "%s restore --archive %s --repo %s --cluster %s%s" % (
             self.cbstatCmd, archive_dir, repo_name, cluster_host,
-            self.username, self.password)
+            self._credential_flags())
 
         if backup_id:
             cmd += " --backup %s" % backup_id
@@ -412,9 +442,9 @@ class CbBackupMgr(CbCmdBase):
             else:
                 cluster_host = f"http://{self.shellConn.server.ip}:{self.port}"
 
-        cmd = "%s generate -b %s -n %d -c %s -u %s -p %s -s %d" % (
+        cmd = "%s generate -b %s -n %d -c %s%s -s %d" % (
             self.cbstatCmd, bucket_name, num_docs, cluster_host,
-            self.username, self.password, size)
+            self._credential_flags(), size)
 
         cmd += self.cli_flags
 

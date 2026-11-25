@@ -20,6 +20,7 @@ model: inherit
 | `audit_ready_functions.py` | Audit utilities for audit logging |
 | `security_utils.py` | General security utilities |
 | `credential_store_utils.py` | CredentialStoreUtils for Credential Store REST API (`/settings/credentials/*`) |
+| `ipc_utils.py` | IPCUtils: plain-HTTP REST helpers for the internal identity password check tests |
 
 ## x509main
 

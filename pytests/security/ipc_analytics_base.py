@@ -254,18 +254,6 @@ class IPCAnalyticsBase(IPCBase):
         except Exception as exc:
             self.log.warning(f"Remote trusted CA cleanup error: {exc}")
 
-    def internode_tls_level(self):
-        """clusterEncryptionLevel if every node has node-to-node
-        encryption on, else 'off'."""
-        resp = requests.get(
-            f"http://{self.cluster.master.ip}:8091/pools/default",
-            auth=self._auth_of(self.cluster.master), timeout=30)
-        resp.raise_for_status()
-        body = resp.json()
-        if all(node.get("nodeEncryption") for node in body["nodes"]):
-            return body.get("clusterEncryptionLevel")
-        return "off"
-
     def disable_internode_tls(self):
         """Node-to-node encryption off -- the framework turns it on in
         setUp unless enforce_tls=False -- and wait for cbas to serve."""
@@ -302,21 +290,6 @@ class IPCAnalyticsBase(IPCBase):
              for entry in current.get("disabled", [])])
         IPCAnalyticsUtils.set_audit(self.cluster.master, True,
                                     []).raise_for_status()
-
-    def load_docs(self, bucket, items, prefix="ipcan", master=None):
-        """Insert `items` JSON docs into `bucket` with cbworkloadgen on
-        `master` (default this cluster's)."""
-        master = master or self.cluster.master
-        shell = RemoteMachineShellConnection(master)
-        try:
-            out, err = shell.execute_command(
-                f"/opt/couchbase/bin/cbworkloadgen -n 127.0.0.1:8091 "
-                f"-u {master.rest_username} -p {master.rest_password} "
-                f"-b {bucket} -i {items} -r 1 -j -t 4 --prefix={prefix}")
-        finally:
-            shell.disconnect()
-        self.log.info(f"Loaded {items} docs into {bucket} ({prefix}): "
-                      f"{(out or [''])[-1:]} {err[-1:] if err else ''}")
 
     def analytics_admin_exec(self, statement):
         """Run a fixture statement as Administrator over plain 8095; any
@@ -391,26 +364,6 @@ class IPCAnalyticsBase(IPCBase):
             shell.disconnect()
         text = (out[0] if out else "0").strip()
         return int(text) if text.isdigit() else 0
-
-    LOG_DIR = "/opt/couchbase/var/lib/couchbase/logs"
-
-    def log_baselines(self, node, files):
-        """{file: line count} for `files` (globs under the logs directory)
-        on `node`, so a later scan only sees lines written after this."""
-        shell = RemoteMachineShellConnection(node)
-        try:
-            out, _ = shell.execute_command(
-                f"cd {self.LOG_DIR} && for f in {' '.join(files)}; do "
-                f"[ -f \"$f\" ] && echo \"$f $(wc -l < \"$f\")\"; done; "
-                f"true")
-        finally:
-            shell.disconnect()
-        baselines = {}
-        for line in out or []:
-            name, _, count = line.strip().rpartition(" ")
-            if name and count.isdigit():
-                baselines[name] = int(count)
-        return baselines
 
     def grep_node_logs(self, node, needle, baselines):
         """Lines (max 5 per file) containing the fixed string `needle`
@@ -516,34 +469,6 @@ class IPCAnalyticsBase(IPCBase):
             time.sleep(2)
         self.fail(f"{node.ip}:{port} did not switch to '{want}' for a silent "
                   f"forged connection within {timeout}s; last {result}")
-
-    def audit_line_count(self, node):
-        shell = RemoteMachineShellConnection(node)
-        try:
-            out, _ = shell.execute_command(
-                f"wc -l < {self.AUDIT_LOG_PATH} 2>/dev/null || echo 0")
-        finally:
-            shell.disconnect()
-        text = (out[0] if out else "0").strip()
-        return int(text) if text.isdigit() else 0
-
-    def audit_events_since(self, node, baseline, event_id):
-        """Audit events with `event_id` written on `node` after line
-        `baseline` of the current audit log."""
-        shell = RemoteMachineShellConnection(node)
-        try:
-            out, _ = shell.execute_command(
-                f"tail -n +{baseline + 1} {self.AUDIT_LOG_PATH} | "
-                f"grep -F '\"id\":{event_id},' || true")
-        finally:
-            shell.disconnect()
-        events = []
-        for line in out or []:
-            try:
-                events.append(json.loads(line))
-            except ValueError:
-                continue
-        return events
 
     def wait_for_audit_users(self, baselines, event_id, user, timeout=60):
         """Poll every Analytics node's audit log, written asynchronously,

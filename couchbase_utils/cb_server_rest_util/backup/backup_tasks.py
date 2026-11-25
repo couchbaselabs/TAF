@@ -1,3 +1,5 @@
+import json
+
 from cb_server_rest_util.connection import CBRestConnection
 
 
@@ -62,7 +64,9 @@ class BackupTaskAPIs(CBRestConnection):
         """
         api = self.backup_url \
             + "/api/v1/cluster/self/repository/active/%s/backup" % repo_id
-        params = {"full_backup": full_backup}
+        # The service reads a JSON body; a dict would be sent form-encoded
+        params = json.dumps(
+            {"full_backup": str(full_backup).lower() == "true"})
         status, content, _ = self.request(api, self.POST, params=params)
         return status, content
 
@@ -77,14 +81,14 @@ class BackupTaskAPIs(CBRestConnection):
                                           params=merge_period_spec)
         return status, content
 
-    def restore_data(self, repo_id, restoration_spec):
+    def restore_data(self, repo_id, restoration_spec, repo_type="active"):
         """
         POST /cluster/self/repository/< "active" | "imported" | "archived" >/<repository-id>/restore
         docs.couchbase.com/server/current/rest-api/backup-restore-data.html
         """
         api = self.backup_url \
-            + "/api/v1/api/v1/cluster/self/repository/active/%s/restore" \
-            % repo_id
+            + "/api/v1/cluster/self/repository/%s/%s/restore" \
+            % (repo_type, repo_id)
         status, content, _ = self.request(api, self.POST,
                                           params=restoration_spec)
         return status, content

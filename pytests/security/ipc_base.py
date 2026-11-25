@@ -10,6 +10,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
 from membase.api.rest_client import RestConnection
+from platform_constants.os_constants import Linux
 from shell_util.remote_connection import RemoteMachineShellConnection
 
 from cb_server_rest_util.cluster_nodes.cluster_nodes_api import ClusterRestAPI
@@ -18,7 +19,7 @@ from couchbase_utils.rbac_utils.Rbac_ready_functions import RbacUtils
 from couchbase_utils.security_utils.crl_utils import CRLUtils, \
     get_audit_event
 from couchbase_utils.security_utils.ipc_utils import IPCUtils
-from pytests.onPrem_basetestcase import ClusterSetup
+from basetestcase import ClusterSetup
 from TestInput import TestInputSingleton
 
 
@@ -148,36 +149,36 @@ class IPCBase(ClusterSetup):
         default is version-derived, not written to config, so GET is the only
         honest source of truth for what the cluster is actually enforcing.
 
-        With `server`, asks that node directly over plain HTTP -- each node
-        serves the value from its own copy of the config. `auth` as for
+        Asks `server` (default the master) over plain HTTP -- each node
+        serves the value from its own copy of the config, and plain HTTP
+        keeps working while clientCertAuth is 'mandatory', which refuses the
+        framework's certificate-less HTTPS REST. `auth` as for
         IPCUtils.get_internal_settings.
         """
-        if server is None and auth is None:
-            status, content = self.cluster_rest.set_internal_settings()
-        else:
-            resp = IPCUtils.get_internal_settings(
-                server or self.cluster.master, auth=auth)
-            status = resp.status_code == 200
-            content = resp.json() if status else resp.text
-        if not status:
-            self.fail(f"GET /internalSettings failed: {content}")
+        resp = IPCUtils.get_internal_settings(
+            server or self.cluster.master, auth=auth)
+        if resp.status_code != 200:
+            self.fail(f"GET /internalSettings failed: {resp.status_code} "
+                      f"{resp.text[:300]}")
+        content = resp.json()
         if self.IPC_SETTING not in content:
             self.fail(
                 f"/internalSettings has no '{self.IPC_SETTING}' key -- this "
-                f"build predates MB-73874. Keys present: {sorted(content)}"
+                f"build has no internal identity password check. Keys "
+                f"present: {sorted(content)}"
             )
         return content[self.IPC_SETTING]
 
     def set_ipc_setting(self, enabled):
-        """Enable/disable the check and confirm the cluster agrees it took."""
+        """Enable/disable the check and confirm the cluster agrees it took.
+        Plain HTTP, for the same reason as get_ipc_setting."""
         value = "true" if enabled else "false"
-        status, content = self.cluster_rest.set_internal_settings(
-            self.IPC_SETTING, value
-        )
-        if not status:
+        resp = IPCUtils.post_internal_settings(
+            self.cluster.master, {self.IPC_SETTING: value})
+        if resp.status_code != 200:
             self.fail(
                 f"POST /internalSettings {self.IPC_SETTING}={value} failed: "
-                f"{content}"
+                f"{resp.status_code} {resp.text[:300]}"
             )
         actual = self.get_ipc_setting()
         if actual != enabled:
@@ -188,13 +189,12 @@ class IPCBase(ClusterSetup):
         self.log.info(f"{self.IPC_SETTING} set to {enabled}")
 
     def _diag_eval(self, code, server=None):
-        rest = RestConnection(server) if server else self.rest
-        status, content = rest.diag_eval(code)
-        if not status:
-            self.fail(f"diag/eval {code!r} failed: {content}")
-        if isinstance(content, bytes):
-            content = content.decode()
-        return content.strip()
+        """diag/eval over plain HTTP, so it works under 'mandatory' too."""
+        resp = IPCUtils.diag_eval(server or self.cluster.master, code)
+        if resp.status_code != 200:
+            self.fail(f"diag/eval {code!r} failed: {resp.status_code} "
+                      f"{resp.text[:300]}")
+        return resp.text.strip()
 
     def _ipc_key_in_config(self, server=None):
         """True if the key is explicitly stored in ns_config, False if the
@@ -284,6 +284,86 @@ class IPCBase(ClusterSetup):
                 self.fail(f"No new audit event {event_id} ({what}) within "
                           f"{timeout}s. Last seen: {event}")
             time.sleep(2)
+
+    LOG_DIR = "/opt/couchbase/var/lib/couchbase/logs"
+
+    def log_baselines(self, node, files):
+        """{file: line count} for `files` (globs under the logs directory)
+        on `node`, so a later scan only sees lines written after this."""
+        shell = RemoteMachineShellConnection(node)
+        try:
+            out, _ = shell.execute_command(
+                f"cd {self.LOG_DIR} && for f in {' '.join(files)}; do "
+                f"[ -f \"$f\" ] && echo \"$f $(wc -l < \"$f\")\"; done; "
+                f"true")
+        finally:
+            shell.disconnect()
+        baselines = {}
+        for line in out or []:
+            name, _, count = line.strip().rpartition(" ")
+            if name and count.isdigit():
+                baselines[name] = int(count)
+        return baselines
+
+    def internode_tls_level(self):
+        """clusterEncryptionLevel if every node has node-to-node
+        encryption on, else 'off'."""
+        resp = requests.get(
+            f"http://{self.cluster.master.ip}:8091/pools/default",
+            auth=self._auth_of(self.cluster.master), timeout=30)
+        resp.raise_for_status()
+        body = resp.json()
+        if all(node.get("nodeEncryption") for node in body["nodes"]):
+            return body.get("clusterEncryptionLevel")
+        return "off"
+
+    def load_docs(self, bucket, items, prefix="ipcan", master=None,
+                  doc_size=None):
+        """Insert `items` JSON docs into `bucket` with cbworkloadgen on
+        `master` (default this cluster's), over the plain KV port so it
+        works while clientCertAuth is 'mandatory'. `doc_size` sets the
+        minimum document size in bytes."""
+        master = master or self.cluster.master
+        cmd = (f"{Linux.COUCHBASE_BIN_PATH}cbworkloadgen -n 127.0.0.1:8091 "
+               f"-u {master.rest_username} -p {master.rest_password} "
+               f"-b {bucket} -i {items} -r 1 -j -t 4 --prefix={prefix}")
+        if doc_size:
+            cmd += f" -s {int(doc_size)}"
+        shell = RemoteMachineShellConnection(master)
+        try:
+            out, err = shell.execute_command(cmd)
+        finally:
+            shell.disconnect()
+        self.log.info(f"Loaded {items} docs into {bucket} ({prefix}): "
+                      f"{(out or [''])[-1:]} {err[-1:] if err else ''}")
+
+    def audit_line_count(self, node):
+        shell = RemoteMachineShellConnection(node)
+        try:
+            out, _ = shell.execute_command(
+                f"wc -l < {self.AUDIT_LOG_PATH} 2>/dev/null || echo 0")
+        finally:
+            shell.disconnect()
+        text = (out[0] if out else "0").strip()
+        return int(text) if text.isdigit() else 0
+
+    def audit_events_since(self, node, baseline, event_id):
+        """Audit events with `event_id` written on `node` after line
+        `baseline` of the current audit log."""
+        shell = RemoteMachineShellConnection(node)
+        try:
+            out, _ = shell.execute_command(
+                f"tail -n +{baseline + 1} {self.AUDIT_LOG_PATH} | "
+                f"grep -F '\"id\":{event_id},' || true")
+        finally:
+            shell.disconnect()
+        events = []
+        for line in out or []:
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                continue
+        return events
 
     def wait_for_internal_settings_audit(self, baseline, expected,
                                          timeout=60):
@@ -461,15 +541,12 @@ class IPCBase(ClusterSetup):
         '@' identity. Passwords are per node and rotate, so read it from the
         node being probed, right before use.
         """
-        rest = RestConnection(server) if server else self.rest
-        status, content = rest.diag_eval(
-            "ns_config_auth:get_password(special).", print_log=False
-        )
-        if not status:
-            self.fail(f"diag/eval get_password(special) failed: {content}")
-        if isinstance(content, bytes):
-            content = content.decode()
-        return content.strip().strip('"')
+        resp = IPCUtils.diag_eval(server or self.cluster.master,
+                                  "ns_config_auth:get_password(special).")
+        if resp.status_code != 200:
+            self.fail(f"diag/eval get_password(special) failed: "
+                      f"{resp.status_code}")
+        return resp.text.strip().strip('"')
 
     def whoami_via_mtls(self, cert_path, key_path, server=None, auth=None,
                         timeout=30):

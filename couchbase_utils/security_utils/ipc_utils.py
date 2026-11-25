@@ -21,6 +21,17 @@ class IPCUtils:
         return server.rest_username, server.rest_password
 
     @classmethod
+    def diag_eval(cls, server, code, auth=None, timeout=60):
+        """POST /diag/eval with `code`. Returns the requests.Response. The
+        code is not logged, so it is safe for expressions that return a
+        secret."""
+        return requests.post(
+            cls._url(server, "/diag/eval"),
+            auth=cls._admin_auth(server) if auth is None else auth,
+            data=code, timeout=timeout,
+        )
+
+    @classmethod
     def set_user_locked(cls, server, username, locked, timeout=30):
         """
         PATCH /settings/rbac/users/local/<username> with locked=true|false.
