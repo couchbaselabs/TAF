@@ -201,7 +201,8 @@ class CbContBk(CbCmdBase):
     def restore(self, archive_path, repo_name,
                 location, temp_dir, cluster_host=None, threads=8, timestamp=None,
                 include_data=None, map_data=None, obj_staging_dir=None,
-                skip_activity_validation=False, resume=False, purge=False):
+                skip_activity_validation=False, resume=False, purge=False,
+                enable_bucket_config=False, auto_create_buckets=False):
         """
         Restores a continuous backup to a specified point in time.
         :param archive_path: Path to the traditional backup location
@@ -235,6 +236,11 @@ class CbContBk(CbCmdBase):
                        failed (--resume)
         :param purge: Drop the last failed restore's progress in temp_dir
                       and restart it from zero (--purge)
+        :param enable_bucket_config: Pass --enable-bucket-config, applying
+                                     the bucket settings saved in the
+                                     traditional backup
+        :param auto_create_buckets: Pass --auto-create-buckets, creating the
+                                    target bucket if it does not exist
         """
         if cluster_host is None:
             if CbServer.use_https:
@@ -261,6 +267,10 @@ class CbContBk(CbCmdBase):
             cmd += " --resume"
         if purge:
             cmd += " --purge"
+        if enable_bucket_config:
+            cmd += " --enable-bucket-config"
+        if auto_create_buckets:
+            cmd += " --auto-create-buckets"
 
         cmd += self.cli_flags
 

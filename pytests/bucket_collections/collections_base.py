@@ -1442,6 +1442,35 @@ class CollectionBase(ClusterSetup, FusionBase):
         test_obj.cluster_util.print_cluster_stats(test_obj.cluster)
         test_obj.bucket_util.print_bucket_stats(test_obj.cluster)
 
+    def _load_data_and_get_count(self, mutation_num=0):
+        """Load data from spec and return the resulting item count.
+
+        Skips per-collection doc-count validation: these tests only care
+        about the actual item count after loading (used as the PITR
+        restore-target count), not whether it matches the spec's planned
+        distribution -- a disruptive op (failover/quorum-loss) between loads
+        can legitimately leave collections uneven.
+
+        Returns a raw get_buckets_item_count() snapshot rather than blocking
+        on _verify_doc_count(get_expected_total_num_items(...)) -- the latter
+        was tried and reverted: it hard-fails if the live count never reaches
+        the SDK-tracked "expected" total within its timeout, but an *unsafe*
+        failover (quorum loss) legitimately sacrifices some unreplicated
+        writes to restore availability, so actual can permanently fall short
+        of expected there -- not a timing issue no amount of polling fixes.
+        Observed in CI: expected=400000, actual=365600 after the full 300s
+        timeout, on a load that runs right after an unsafe failover. Every
+        caller also either discards this return value or captures its own
+        T1/T2/T3 count separately, so nothing depends on the stricter
+        behavior anyway.
+        """
+        CollectionBase.load_data_from_spec_file(
+            self, self.data_spec_name, validate_docs=False)
+        self.bucket_util._wait_for_stats_all_buckets(
+            self.cluster, self.cluster.buckets)
+        return self.bucket_util.get_buckets_item_count(
+            self.cluster, self.bucket.name)
+
     @staticmethod
     def over_ride_bucket_template_params(test_obj, bucket_storage,
                                          bucket_spec):

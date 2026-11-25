@@ -17,6 +17,7 @@ from memcached.helper.data_helper import MemcachedClientHelper
 from sdk_client3 import SDKClient
 from sdk_exceptions import SDKException
 from StatsLib.StatsOperations import StatsHelper
+from throttling_helper import ThrottlingHelper
 
 
 class KVRateLimitingTests(ClusterSetup):
@@ -24,6 +25,8 @@ class KVRateLimitingTests(ClusterSetup):
         super(KVRateLimitingTests, self).setUp()
         self.cluster_rest = ClusterRestAPI(self.cluster.master)
         self.bucket_rest = BucketRestApi(self.cluster.master)
+        self.throttling_helper = ThrottlingHelper(self.cluster.master,
+                                                  self.log)
         self.shell = RemoteMachineShellConnection(self.cluster.master)
         self.cb_cli = CbCli(self.shell)
         self.log.info("Starting KVRateLimitingTests synchronized with latest framework")
@@ -219,13 +222,6 @@ class KVRateLimitingTests(ClusterSetup):
             self.assertIn(exp_err.lower(), output.lower(),
                           f"{op}: expected '{exp_err}'. Got: {output}")
 
-    def _get_bucket_throttle_limits(self, bucket_name):
-        status, content = self.bucket_rest.get_bucket_info(bucket_name)
-        self.assertTrue(status, f"Failed to get bucket {bucket_name}: "
-                                f"{content}")
-        return {Bucket.throttleReserved: content.get(Bucket.throttleReserved),
-                Bucket.throttleHardLimit: content.get(Bucket.throttleHardLimit)}
-
     def test_rate_limiting_unavailable_in_ce(self):
         """
         Validate Rate Limiting feature is unavailable in Community Edition (CE).
@@ -264,7 +260,8 @@ class KVRateLimitingTests(ClusterSetup):
             self.assertFalse(status, f"{op}: bucket created despite EE error")
 
         self.log.info("Step 2: REST bucket-edit with throttle params")
-        limits_before = self._get_bucket_throttle_limits(bucket_name)
+        limits_before = self.throttling_helper.get_bucket_throttle_limits(
+            bucket_name)
         self.log.info(f"Throttle limits on CE bucket: {limits_before}")
         for case in self.CE_BUCKET_THROTTLE_CASES:
             op = f"REST bucket-edit {case}"
@@ -272,8 +269,9 @@ class KVRateLimitingTests(ClusterSetup):
             self.assertFalse(status, f"{op} succeeded on CE")
             self._assert_ce_bucket_throttle_errors(
                 content.get("errors", {}), case, op)
-            self.assertEqual(self._get_bucket_throttle_limits(bucket_name),
-                             limits_before, f"{op}: bucket limits changed")
+            self.assertEqual(
+                self.throttling_helper.get_bucket_throttle_limits(bucket_name),
+                limits_before, f"{op}: bucket limits changed")
 
         self.log.info("Step 3: memcached throttle settings (global, node)")
         endpoints = {
@@ -331,8 +329,9 @@ class KVRateLimitingTests(ClusterSetup):
             except Exception as e:
                 output = str(e)
             self._assert_ce_cli_throttle_errors(output, case, bucket_err, op)
-            self.assertEqual(self._get_bucket_throttle_limits(bucket_name),
-                             limits_before, f"{op}: bucket limits changed")
+            self.assertEqual(
+                self.throttling_helper.get_bucket_throttle_limits(bucket_name),
+                limits_before, f"{op}: bucket limits changed")
 
         for case in ({"throttle_enabled": 1}, {"throttle_enabled": 0},
                      {"node_capacity": 500}, {"read_unit_size": 4096},

@@ -29,6 +29,8 @@ model: inherit
 ## CbBackupMgr
 
 - Covers `backup`, `create_repo`, `worm`, `info`, `restore`, `remove`, `generate_docs`, `merge`, `examine`, `collect_logs`.
+- `info(..., json_output=True)` adds `--json`.
+- `restore(..., enable_bucket_config=True)` passes `--enable-bucket-config`, applying the bucket settings saved in the backup (throttle limits included) to the target bucket.
 - `__init__` takes optional `cloud_provider` (any `couchbase_utils.cloud_provider_utils` provider, e.g. `AWSProvider`).
 - If set, every method above except `generate_docs` appends `cloud_provider.get_cbbackupmgr_flags(self.shellConn)` — the provider gets the shell connection so providers needing a remote-staged file (e.g. `GCPProvider`) can stage it on the node the command actually runs on.
 - `--obj-staging-dir <dir>` comes from `obj_staging_dir` passed to `__init__`; each of those methods also takes `obj_staging_dir=None` to override it for one call. Both flag sets go through `_append_obj_store_flags()`.
@@ -48,6 +50,7 @@ backup_mgr.restore(archive_dir, repo_name, cluster_host)
 
 - Continuous backup (PITR) restore + log collection via cbcontbk CLI. Covers `restore`, `info`, `collect_logs`, `get_cluster_timestamp`.
 - `restore(timestamp=None)` means `-T end` (`everything` is rejected on 8.5.0-1525+). `skip_activity_validation=True` appends `--skip-activity-validation`; use it only to test that flag.
+- `restore(..., enable_bucket_config=True, auto_create_buckets=True)` passes `--enable-bucket-config` / `--auto-create-buckets` (both off by default).
 - `info()` `range.end` is the end of the last closed activity interval (1525+): it advances every interval + 2 min even when idle. Wait on it with `ContinuousBackupUtil.wait_for_activity_end`, not on it settling.
 - Same `cloud_provider` injection pattern as `CbBackupMgr`: `restore()`/`collect_logs()` append `cloud_provider.get_cbconbk_flags(self.shellConn)` plus optional per-call `obj_staging_dir` (added only when both provider + `obj_staging_dir` given).
 

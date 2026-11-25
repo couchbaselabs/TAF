@@ -251,9 +251,12 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
         if bucket_obj:
             self.bucket_util.delete_bucket(self.cluster, bucket_obj)
 
-    def _pitr_restore_to_new_bucket(self, restore_bucket_name, timestamp=None):
+    def _pitr_restore_to_new_bucket(self, restore_bucket_name, timestamp=None,
+                                    **restore_options):
         """Restore the primary bucket to a new bucket at the given timestamp.
         timestamp=None restores to "end", the latest data cbcontbk has.
+        restore_options are passed on to CbContBk.restore(), for example
+        enable_bucket_config=True, auto_create_buckets=True.
 
         cbcontbk.restore() only logs failures and returns (output, error), so
         an unchecked call lets a failed/partial restore surface much later as
@@ -264,59 +267,9 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
             temp_dir=self.restore_temp_dir,
             timestamp=timestamp,
             map_data=f"{self.bucket.name}={restore_bucket_name}",
-            obj_staging_dir=self.obj_staging_dir_cont_bkp)
+            obj_staging_dir=self.obj_staging_dir_cont_bkp,
+            **restore_options)
         self._assert_restore_succeeded(output, error, timestamp)
-
-    def _load_data_and_get_count(self, mutation_num=0):
-        """Load data from spec and return the resulting item count.
-
-        Skips per-collection doc-count validation: these tests only care
-        about the actual item count after loading (used as the PITR
-        restore-target count), not whether it matches the spec's planned
-        distribution -- a disruptive op (failover/quorum-loss) between loads
-        can legitimately leave collections uneven.
-
-        Returns a raw get_buckets_item_count() snapshot rather than blocking
-        on _verify_doc_count(get_expected_total_num_items(...)) -- the latter
-        was tried and reverted: it hard-fails if the live count never reaches
-        the SDK-tracked "expected" total within its timeout, but an *unsafe*
-        failover (quorum loss) legitimately sacrifices some unreplicated
-        writes to restore availability, so actual can permanently fall short
-        of expected there -- not a timing issue no amount of polling fixes.
-        Observed in CI: expected=400000, actual=365600 after the full 300s
-        timeout, on a load that runs right after an unsafe failover. Every
-        caller in this file also either discards this return value or
-        captures its own T1/T2/T3 count separately, so nothing depends on
-        the stricter behavior anyway.
-        """
-        CollectionBase.load_data_from_spec_file(
-            self, self.data_spec_name, validate_docs=False)
-        self.bucket_util._wait_for_stats_all_buckets(
-            self.cluster, self.cluster.buckets)
-        return self.bucket_util.get_buckets_item_count(
-            self.cluster, self.bucket.name)
-
-    def _verify_doc_count(self, expected_count, bucket_name=None, timeout=300):
-        """Poll until actual item count matches expected; fail on timeout."""
-        if bucket_name is None:
-            bucket_name = self.bucket.name
-        self.log.info(
-            f"Verifying doc count for '{bucket_name}'. Expected: {expected_count}")
-        deadline = time.time() + timeout
-        actual = None
-        while time.time() < deadline:
-            actual = self.bucket_util.get_buckets_item_count(
-                self.cluster, bucket_name)
-            if actual == expected_count:
-                self.log.info(
-                    f"Doc count verified for '{bucket_name}': {actual}")
-                return
-            self.log.info(
-                f"Count mismatch — actual={actual}, expected={expected_count}. Retrying in 10s...")
-            self.sleep(10)
-        self.fail(
-            f"Doc count mismatch for '{bucket_name}' after {timeout}s: "
-            f"expected={expected_count}, actual={actual}")
 
     # ==================================================================
     # P0 Tests — PITR timestamp integrity across cluster operations

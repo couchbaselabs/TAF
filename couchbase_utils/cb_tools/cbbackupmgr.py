@@ -290,13 +290,16 @@ class CbBackupMgr(CbCmdBase):
                 allow_non_worm=False, force_updates=False,
                 include_data=None, obj_staging_dir=None,
                 client_cert=None, client_key=None, start=None, end=None,
-                resume=False, purge=False):
+                resume=False, purge=False, enable_bucket_config=False):
         """
         Execute cbbackupmgr restore command
         :param resume bool: Continue the last restore from where it failed
                             (--resume)
         :param purge bool: Drop the last failed restore's progress and
                            restart it from zero (--purge)
+        :param enable_bucket_config bool: If True, pass --enable-bucket-config
+                                          so the bucket settings saved in the
+                                          backup are applied to the target
         :param start str: First backup to restore (--start): name, 1-based
                           index or date. Default: oldest.
         :param end str: Last backup to restore, inclusive (--end).
@@ -337,6 +340,9 @@ class CbBackupMgr(CbCmdBase):
 
         if auto_create_buckets:
             cmd += " --auto-create-buckets"
+
+        if enable_bucket_config:
+            cmd += " --enable-bucket-config"
 
         if map_data:
             cmd += " --map-data %s" % map_data

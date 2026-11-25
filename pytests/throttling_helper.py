@@ -4,6 +4,8 @@ Provides reusable methods for monitoring and verifying rate limiting behavior.
 """
 import time
 
+from BucketLib.bucket import Bucket
+from cb_server_rest_util.buckets.buckets_api import BucketRestApi
 from cb_server_rest_util.cluster_nodes.cluster_nodes_api import ClusterRestAPI
 from cb_tools.cbstats import Cbstats
 
@@ -66,6 +68,63 @@ class ThrottlingHelper:
         finally:
             cb_stat.disconnect()
         return throttle_stats
+
+    def get_bucket_throttle_limits(self, bucket_name):
+        """
+        The bucket's throttle limits as ns_server reports them.
+
+        Returns:
+            dict: {Bucket.throttleReserved: int,
+                   Bucket.throttleHardLimit: int}
+        """
+        status, content = BucketRestApi(self.master).get_bucket_info(
+            bucket_name)
+        if not status:
+            raise Exception(f"Failed to get bucket {bucket_name}: {content}")
+        return {Bucket.throttleReserved: content.get(Bucket.throttleReserved),
+                Bucket.throttleHardLimit: content.get(Bucket.throttleHardLimit)}
+
+    # Per-bucket memcached counters that describe throttling activity
+    COUNTERS = ("throttle_count_total", "reject_count_total",
+                "ru_total", "wu_total")
+
+    def get_throttle_counters(self, nodes, bucket_name):
+        """
+        Throttle counters of a bucket on each of the given nodes.
+
+        Kept per node so two readings can be compared on the same nodes: a
+        node that left the cluster between them would otherwise drop out of
+        the later sum and make the difference negative.
+
+        Returns:
+            dict: {node ip: {counter: int}}; nodes without stats for the
+            bucket are left out
+        """
+        per_node = dict()
+        for node in nodes:
+            stats = ThrottlingHelper(node, self.log).get_throttle_stats(
+                bucket_name)
+            if not stats:
+                continue
+            per_node[node.ip] = {key: int(stats.get(key, 0))
+                                 for key in self.COUNTERS}
+        self.log.info(f"Throttle counters of {bucket_name}: {per_node}")
+        return per_node
+
+    @classmethod
+    def counters_delta(cls, before, after):
+        """
+        after - before for each counter, summed over the nodes present in
+        both readings from get_throttle_counters().
+
+        Returns:
+            dict: {counter: int, "nodes": [node ips compared]}
+        """
+        nodes = sorted(set(before) & set(after))
+        delta = {key: sum(after[ip][key] - before[ip][key] for ip in nodes)
+                 for key in cls.COUNTERS}
+        delta["nodes"] = nodes
+        return delta
 
     def verify_no_client_throttling_during_operation(self, bucket_name, initial_stats,
                                                        final_stats, tolerance=10):
