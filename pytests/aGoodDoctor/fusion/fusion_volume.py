@@ -253,7 +253,7 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
                 pass  # Thread may already be stopped
 
         # Stop loader tasks
-        loader_tasks = getattr(self, "loader_tasks", [])
+        loader_tasks = getattr(self, "loader_tasks", None) or []
         for task in loader_tasks:
             try:
                 self.task_manager.stop_task(task)
@@ -1114,7 +1114,7 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
         self.rebl_services = self.input.param("rebl_services", self.services).split("-")
         if h_scaling or vh_scaling:
             self.loop = 0
-            self.rebl_steps = [int(num) for num in self.input.param("rebl_steps", "3-5-7-8").split("-")]
+            self.rebl_steps = [int(num) for num in str(self.input.param("rebl_steps", "3-5-7-8")).split("-")]
             self.num_rebl_steps = self.input.param("num_rebl_steps", 4)
             self.max_rebl_nodes = self.input.param("max_rebl_nodes", 27)
             self.cycles = self.input.param("cycles", 1)
@@ -1371,6 +1371,9 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
                                                                 suppress_error_table=self.suppress_error_table,
                                                                 track_failures=self.track_failures)
             if not self.loader_tasks:
+                # perform_load returns False here; keep loader_tasks a list so
+                # _stop_workload and tearDown can still iterate it.
+                self.loader_tasks = []
                 self.log.critical(f"Failed to create doc load task for cluster {cluster.id}")
                 raise Exception(f"Failed to create doc load task for cluster {cluster.id}")
             if wait_for_completion:
@@ -1394,6 +1397,9 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
                                                                 suppress_error_table=False,
                                                                 track_failures=True)
             if not self.loader_tasks:
+                # perform_load returns False here; keep loader_tasks a list so
+                # _stop_workload and tearDown can still iterate it.
+                self.loader_tasks = []
                 self.log.critical(f"Failed to create doc load task for cluster {cluster.id}")
                 raise Exception(f"Failed to create doc load task for cluster {cluster.id}")
             for task in list(self.loader_tasks):

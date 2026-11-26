@@ -59,7 +59,8 @@ for _p in ("py_constants", "couchbase_utils", "pytests", "lib", "."):
 
 from aGoodDoctor.fusion.fusion_aws_util import (  # noqa: E402
     FusionAWSUtil, resolve_fusion_aws_credentials)
-from aGoodDoctor.fusion.fusion_log_collector import FusionLogCollector  # noqa: E402
+from aGoodDoctor.fusion.fusion_log_collector import (  # noqa: E402
+    DEFAULT_NODE_LOG_UNITS, FusionLogCollector)
 
 
 class _CliInput:
@@ -145,8 +146,8 @@ def parse_args(argv=None):
                       help="Skip collecting from running accelerators")
     what.add_argument("--days", type=int, default=1,
                       help="dp-agent journalctl --since window in days (default 1)")
-    what.add_argument("--units", default="dp-agent",
-                      help="':'-separated systemd units on the nodes (default dp-agent)")
+    what.add_argument("--units", default=":".join(DEFAULT_NODE_LOG_UNITS),
+                      help="':'-separated systemd units on the nodes (default %(default)s)")
     what.add_argument("--staging-bucket", default="default",
                       help="Bucket used to move logs off the instances (default "
                            "cbc-storage-<cluster>; 'none' = inline SSM only, slower "

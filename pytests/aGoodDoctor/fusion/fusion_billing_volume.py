@@ -915,7 +915,7 @@ class FusionBillingVolumeTest(VolumeTest):
             return
 
         self.rebl_steps = [
-            int(n) for n in self.input.param("rebl_steps", "3-5-7-8").split("-")
+            int(n) for n in str(self.input.param("rebl_steps", "3-5-7-8")).split("-")
         ]
         self.services = self.input.param("services", "data")
         self.rebl_services = self.input.param("rebl_services", self.services).split("-")

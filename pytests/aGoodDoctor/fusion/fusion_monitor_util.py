@@ -91,9 +91,15 @@ class FusionMonitorUtil():
             else:
                 self.log.error(f"Failed to get Fusion status for cluster {cluster.id}: {content}")
 
-    def wait_for_fusion_pending_byte_zero(self, cluster, timeout=3600):
+    def wait_for_fusion_pending_byte_zero(self, cluster, timeout=3600,
+                                          max_pending_bytes=0):
         """
-        Wait for fusion pending bytes to reach zero.
+        Wait for fusion pending bytes to reach zero, or at most
+        *max_pending_bytes* in total across nodes and buckets. A cluster
+        with no client writes can still keep a few hundred MB pending for a
+        long time (compaction after a restore keeps producing new data to
+        upload), so callers that only need the upload caught up can pass a
+        threshold.
 
         Raises AssertionError on timeout. Returning normally used to let
         callers go on to rebalance a cluster that was still uploading
@@ -127,13 +133,13 @@ class FusionMonitorUtil():
                         ])
                 self.log.info(f"Fusion Pending Bytes for cluster {cluster.id} "
                               f"(state={content.get('state')}):\n{table}")
-                if total_pending_bytes == 0:
+                if total_pending_bytes <= max_pending_bytes:
                     return
             else:
                 self.log.error(f"Failed to get Fusion status for cluster {cluster.id}: {content}")
             time.sleep(30)
         raise AssertionError(
-            f"Fusion pending bytes did not drain to 0 on cluster {cluster.id} "
+            f"Fusion pending bytes did not drain to {max_pending_bytes} on cluster {cluster.id} "
             f"within {timeout}s (last total pending bytes: {total_pending_bytes})")
 
     def wait_for_fusion_status(self, cluster, state="enabled", timeout=None):
@@ -448,6 +454,14 @@ class FusionMonitorUtil():
         while True:
             reading = self._get_fusion_status_via_ssm(cluster)
             if reading is None:
+                # Check the deadline here too: a cluster whose status can
+                # never be read (no instance, SSM failing) must not hang the
+                # caller forever.
+                if time.time() > deadline:
+                    raise AssertionError(
+                        f"Fusion status on cluster {cluster.id} could not be read "
+                        f"within {timeout}s"
+                    )
                 time.sleep(poll_interval)
                 continue
             _, state, _, _ = reading

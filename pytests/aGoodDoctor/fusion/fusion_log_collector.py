@@ -34,7 +34,7 @@ Test params (all optional):
     failure_logs_accelerator_live  collect from running accelerators over SSM
                                  (default True)
     dp_agent_log_days            journalctl --since window in days (default 1)
-    dp_agent_log_units           ':'-separated systemd units (default dp-agent)
+    dp_agent_log_units           ':'-separated systemd units (default dp-agent:dp-observer:dp-exec)
     failure_logs_s3_bucket       staging bucket for the node->TAF transfer;
                                  default cbc-storage-<cluster_id>, 'none' for
                                  the inline-SSM-only path
@@ -58,6 +58,11 @@ from datetime import datetime, timedelta, timezone
 from prettytable import PrettyTable
 
 from TestInput import TestInputSingleton
+
+# Node agents whose journals are pulled over SSM. dp-observer and dp-exec
+# matter for deploy/restore failures (e.g. AV-153480, where dp-observer
+# served the wrong TLS cert); cbcollect does not include their journals.
+DEFAULT_NODE_LOG_UNITS = ("dp-agent", "dp-observer", "dp-exec")
 
 
 class FusionLogCollector:
@@ -249,7 +254,7 @@ class FusionLogCollector:
     def collect_cluster_logs(self, target, dest_root, cbcollect=True,
                              dp_agent=True, accelerator_s3=True,
                              cbcollect_timeout=1800, cbcollect_ticket="",
-                             dp_agent_days=1, dp_agent_units=("dp-agent",),
+                             dp_agent_days=1, dp_agent_units=DEFAULT_NODE_LOG_UNITS,
                              s3_bucket="default", since=None,
                              accelerator_plan_baseline=None,
                              accelerator_live=True, accelerator_plan_uuids=None,
@@ -538,7 +543,7 @@ class FusionFailureLogsMixin:
         s3_bucket = params.param("failure_logs_s3_bucket", "default")
         if str(s3_bucket).lower() in ("none", "false", ""):
             s3_bucket = None
-        units = [u for u in str(params.param("dp_agent_log_units", "dp-agent")).split(":") if u]
+        units = [u for u in str(params.param("dp_agent_log_units", ":".join(DEFAULT_NODE_LOG_UNITS))).split(":") if u]
         dest_root = os.path.join(params.param("logs_folder", "/tmp"), "fusion_failure_logs")
         started = getattr(self, "_fusion_test_started_at", None)
         since = started - timedelta(minutes=5) if started else None

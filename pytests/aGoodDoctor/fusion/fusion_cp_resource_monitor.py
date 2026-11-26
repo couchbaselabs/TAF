@@ -2015,7 +2015,8 @@ class FusionCPResourceMonitor:
                                     "skippedDueToCircuitBreaker")
 
     def wait_for_deployment_job(self, pod, tenant, cluster, since_time,
-                                 poll_interval=30, timeout=3600):
+                                 poll_interval=30, timeout=3600,
+                                 max_job_attempts=50):
         """
         Poll the cluster's internal-support deployment-jobs list
         (CapellaUtils.get_deployment_jobs) and track the specific job
@@ -2050,16 +2051,20 @@ class FusionCPResourceMonitor:
         :param poll_interval: seconds between polls
         :param timeout: safety-net ceiling in seconds, in case the job never
             reaches "complete" or either give-up threshold below
+        :param max_job_attempts: give up once the CP reports this many
+            attempts; None disables the check. The CP itself allows a
+            non-new-cluster deploy 24 h of attempts (setMaxAttempts in
+            internal/clusters/jobs/deploy.go), so 50 (~1 h at one attempt a
+            minute) is far below its own budget. A restore's deploy job
+            retries for ~1 h while dp-observer/dp-exec serve the source
+            cluster's cert (AV-153480), so restore waits pass None.
         :return: True if the matched job completed successfully, False if
             its attempts count or consecutive poll errors hit their
             threshold, or polling timed out without ever observing "complete"
         """
-        # CP's own attempts counter is the authoritative signal for "this job
-        # is never coming back" -- unlike a single "failed" status sighting
-        # (see the build-827 case below), an attempts count this high means
-        # CP itself has been retrying and failing for a long time, so there
-        # is no reason to keep waiting out the rest of an hour-long timeout.
-        max_job_attempts = 50
+        # An attempts count this high means CP has been retrying and failing
+        # for a long time (see max_job_attempts above for when that is not
+        # true).
         # Separately, if the poll itself keeps throwing (fetch failures,
         # malformed responses), we can't observe the job at all -- give up
         # after this many consecutive iterations rather than silently
@@ -2129,7 +2134,7 @@ class FusionCPResourceMonitor:
                         f"{status} attempts={attempts}/{max_job_attempts}"
                     )
 
-                    if attempts >= max_job_attempts:
+                    if max_job_attempts is not None and attempts >= max_job_attempts:
                         self.log.error(
                             f"[{cluster.id}] Deployment job {job['id']} has "
                             f"reached {attempts} attempts (>= {max_job_attempts}) "

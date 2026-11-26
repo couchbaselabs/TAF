@@ -1,6 +1,7 @@
 import time
 import json
 import uuid
+import re
 
 from constants.cloud_constants.capella_constants import AWS, Cluster
 from global_vars import logger
@@ -453,6 +454,15 @@ class CapellaUtils(object):
                 result = json.loads(resp.content)
                 CapellaUtils.log.critical(result)
                 if result["errorType"] in ["ClusterModifySpecsInvalidState", "EntityNotWritable", "EntityStateInvalid"]:
+                    # A terminal status ("restoringFailed", "deploymentFailed",
+                    # ...) never turns healthy, so waiting and retrying would
+                    # loop forever while the cluster keeps billing.
+                    failed = re.search(r"status is '([A-Za-z]*[Ff]ailed)'",
+                                       result.get("message", ""))
+                    if failed:
+                        raise Exception(
+                            "Cannot scale cluster {}: it is in terminal status "
+                            "'{}': {}".format(cluster.id, failed.group(1), result))
                     CapellaUtils.wait_until_done(
                         pod, tenant, cluster.id,
                         "Wait for healthy cluster state", timeout=timeout)

@@ -112,7 +112,7 @@ Params: `collect_logs_on_failure` (default True), `force_collect_logs`
 (collect even on pass, for verification), `get-cbcollect-info=False` (skip
 the cbcollect part only), `failure_logs_dp_agent`, `failure_logs_accelerator_s3`,
 `failure_logs_accelerator_live`,
-`dp_agent_log_days` (1), `dp_agent_log_units` (`:`-separated, default `dp-agent`),
+`dp_agent_log_days` (1), `dp_agent_log_units` (`:`-separated, default `dp-agent:dp-observer:dp-exec`),
 `failure_logs_s3_bucket` (default `cbc-storage-<cluster>`, `none` = inline SSM only),
 `cbcollect_timeout` (1800), `cbcollect_ticket`.
 

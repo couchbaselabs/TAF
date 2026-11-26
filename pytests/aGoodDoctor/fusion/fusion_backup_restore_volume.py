@@ -216,6 +216,29 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
         first use). Can be skipped entirely via `skip_secondary_teardown`,
         e.g. to leave a failed run's secondary cluster up for debugging.
         """
+        # Stop the mutation loop first; otherwise it keeps starting new loads
+        # against primary after the test ends.
+        try:
+            self._stop_workload()
+        except Exception as e:
+            self.log.error(f"Failed to stop the mutation workload: {e}")
+
+        # Backups whose restore failed are never deleted by the test flow.
+        # A clone kept up for debugging may still have a restore job that
+        # needs its backup, so leave backups too when skipping teardown.
+        leftover_backups = list(getattr(self, "_live_backups", ()))
+        if getattr(self, "skip_secondary_teardown", False) and leftover_backups:
+            self.log.info(
+                f"skip_secondary_teardown=True -- leaving backups "
+                f"{leftover_backups} for the kept clone"
+            )
+            leftover_backups = []
+        for backup_id in leftover_backups:
+            try:
+                self._delete_backup(backup_id)
+            except Exception as e:
+                self.log.error(f"Failed to delete leftover backup {backup_id}: {e}")
+
         secondary = getattr(self, "secondary_cluster", None)
         if secondary is not None and getattr(secondary, "_taf_owned", False):
             if self.skip_secondary_teardown:
@@ -279,13 +302,12 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
                 self.log.warning(
                     "[primary] Mutation thread still running 120s after stop; "
                     "in-flight writes may still be landing")
-        for task in list(getattr(self, "loader_tasks", [])):
+        for task in list(getattr(self, "loader_tasks", None) or []):
             try:
                 self.task_manager.stop_task(task)
             except Exception:
                 pass
-        if hasattr(self, "loader_tasks"):
-            self.loader_tasks.clear()
+        self.loader_tasks = []
 
     def _resume_workload(self):
         """Restart the background mutation workload on primary."""
@@ -293,7 +315,8 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
             return
         self.mutations = True
         self.mutation_th = threading.Thread(
-            target=self.normal_mutations, kwargs={"cluster": self.primary_cluster}
+            target=self.normal_mutations, kwargs={"cluster": self.primary_cluster},
+            daemon=True,
         )
         self.mutation_th.start()
         self.log.info("[primary] Mutation workload resumed")
@@ -320,6 +343,7 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
             self.pod, tenant, project_id, primary.id, backup_id
         )
         if ok:
+            getattr(self, "_live_backups", set()).discard(backup_id)
             self.log.info(f"Deleted EBS snapshot backup {backup_id} on primary {primary.id}")
         else:
             self.log.warning(
@@ -348,6 +372,9 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
             f"No 'id' in create_cloud_snapshot_backup response: {result}",
         )
         self.log.info(f"{self._cluster_label(cluster)} Snapshot backup triggered: {backup_id}")
+        if not hasattr(self, "_live_backups"):
+            self._live_backups = set()
+        self._live_backups.add(backup_id)
 
         ok = CapellaAPI.wait_for_cloud_snapshot_backup_to_complete(
             self.pod, tenant, project_id, cluster.id, backup_id, timeout=self.backup_timeout
@@ -478,9 +505,9 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
                 timeout=self.fusion_monitor.DEFAULT_RESTORE_TIMEOUT_SECONDS,
             )
             healthy_future = executor.submit(
-                CapellaAPI.wait_until_done, self.pod, tenant, target_cluster.id,
-                msg=f"{tgt_label} Wait for healthy state after snapshot restore on {target_cluster.id}",
-                timeout=self.fusion_monitor.DEFAULT_RESTORE_TIMEOUT_SECONDS,
+                self._wait_until_healthy, tenant, target_cluster.id,
+                f"{tgt_label} Wait for healthy state after snapshot restore on {target_cluster.id}",
+                self.fusion_monitor.DEFAULT_RESTORE_TIMEOUT_SECONDS,
             )
             fusion_future = None
             if target_is_fusion:
@@ -499,6 +526,10 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
                 self.cp_monitor.wait_for_deployment_job,
                 self.pod, tenant, target_cluster, restore_trigger_time,
                 timeout=self.fusion_monitor.DEFAULT_RESTORE_TIMEOUT_SECONDS,
+                # No attempts cap: the job retries ~1/min for ~1 h until the
+                # agents reload their cert (AV-153480); run #26 would have
+                # hit 50 attempts just before it passed.
+                max_job_attempts=None,
             )
 
             # Whichever of the restore and its deployment job fails first
@@ -623,6 +654,14 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
                     )
 
             healthy_future.result()
+            # healthy_future starts with the restore and can see "healthy"
+            # before the CP has picked the restore up; check again now that
+            # the restore and its deployment job are done.
+            self._wait_until_healthy(
+                tenant, target_cluster.id,
+                f"{tgt_label} Healthy check after restore job on {target_cluster.id}",
+                self.fusion_monitor.DEFAULT_RESTORE_TIMEOUT_SECONDS,
+            )
             self.log.info(f"{tgt_label} Target cluster {target_cluster.id} healthy after restore")
 
             # Re-apply memcached settings only once healthy -- earlier can
@@ -892,6 +931,7 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
         self._ensure_v4_bearer_token()
 
         cluster_name = f"fusion_secondary_{primary.id[:8]}_{uuid.uuid4().hex[:6]}"
+        clone_trigger_time = datetime.datetime.now(datetime.timezone.utc)
         resp = CapellaAPI.clone_cloud_snapshot_backup(
             self.pod, tenant, project_id, backup_id,
             name=cluster_name, region=self.region,
@@ -966,16 +1006,31 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
             # Not a "with" block, for the same reason as in
             # _restore_snapshot_backup(): a failed restore must not wait out
             # the healthy wait.
-            executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=3)
             try:
                 restore_future = executor.submit(
                     CapellaAPI.wait_for_cloud_snapshot_restore_to_complete,
                     self.pod, tenant, project_id, new_cluster_id, restore_id,
                     timeout=self.fusion_monitor.DEFAULT_RESTORE_TIMEOUT_SECONDS,
                 )
+                # The CP restore job on a clone can run ~1 h past the restore
+                # record turning "complete"; the backup must not be deleted
+                # before it ends, so wait for healthy and fail on timeout.
                 healthy_future = executor.submit(
-                    CapellaAPI.wait_until_done, self.pod, tenant, new_cluster_id,
-                    msg=f"[secondary] Wait for cluster {new_cluster_id} healthy after clone",
+                    self._wait_until_healthy, tenant, new_cluster_id,
+                    f"[secondary] Wait for cluster {new_cluster_id} healthy after clone",
+                    int(self.input.param("clone_healthy_timeout", 7200)),
+                )
+                # Healthy alone is not enough: in #23 the clone reported
+                # healthy while the CP job was still retrying, and went
+                # restoringFailed 90 s later once the backup was deleted.
+                # Wait for the job itself, uncapped as for a restore
+                # (AV-153480).
+                deployment_job_future = executor.submit(
+                    self.cp_monitor.wait_for_deployment_job,
+                    self.pod, tenant, clone_target, clone_trigger_time,
+                    timeout=self.fusion_monitor.DEFAULT_RESTORE_TIMEOUT_SECONDS,
+                    max_job_attempts=None,
                 )
                 ok = restore_future.result()
                 fusion_status_stop_event.set()
@@ -985,6 +1040,11 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
                     f"(new cluster {new_cluster_id})",
                 )
                 healthy_future.result()
+                self.assertTrue(
+                    deployment_job_future.result(),
+                    f"[secondary] CP deployment job for clone {new_cluster_id} "
+                    f"did not complete",
+                )
             finally:
                 executor.shutdown(wait=False, cancel_futures=True)
         finally:
@@ -1201,9 +1261,24 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
             "sync_wait_timeout", self.fusion_monitor.DEFAULT_RESTORE_TIMEOUT_SECONDS)
         self.log.info(f"Waiting for fusion state 'enabled' on secondary {secondary.id} before {label}")
         self.fusion_monitor.wait_for_fusion_status(secondary, state="enabled", timeout=sync_timeout)
-        self.log.info("Waiting for pending bytes to drain to 0 on secondary")
-        self.fusion_monitor.wait_for_fusion_pending_byte_zero(secondary, timeout=sync_timeout)
+        # "enabled" is what lets the CP accelerate the rebalance. Exact 0
+        # pending bytes may never come on a just-restored cluster (run #23:
+        # 0.3-0.55 GB stayed pending with no client writes), so only wait
+        # for the upload to be caught up to within secondary_max_pending_mb.
+        max_pending = int(self.input.param("secondary_max_pending_mb", 2048)) * 1024 * 1024
+        self.log.info(f"Waiting for pending bytes to drain to <= {max_pending} on secondary")
+        self.fusion_monitor.wait_for_fusion_pending_byte_zero(
+            secondary, timeout=sync_timeout, max_pending_bytes=max_pending)
 
+        # The CP can fail a restore after the cluster first reported healthy
+        # (run #23: clone went "unhealthy"/restoringFailed 90 s after it was
+        # ready, restore record still "complete"). Check right before
+        # scaling so that shows up as a clear failure, not a scale retry loop.
+        cp_state = CapellaAPI.get_cluster_state(self.pod, tenant, secondary.id)
+        self.assertEqual(
+            cp_state, "healthy",
+            f"{label}: secondary {secondary.id} is '{cp_state}' in the control "
+            f"plane, not healthy; cannot scale it")
         self.PrintStep(f"{label}: delta={delta:+d} on secondary {secondary.id}")
         # rebalance_config() mutates self.num_nodes["data"] in place as a
         # side effect -- swap in secondary's own counter dict for this call
@@ -1251,6 +1326,61 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
         self.scan_memcahced_logs(secondary)
         self._populate_cluster_nodes(secondary)
 
+    def _wait_until_healthy(self, tenant, cluster_id, msg, timeout):
+        """
+        CapellaAPI.wait_until_done(), but fail instead of returning quietly
+        when *timeout* runs out or the cluster is not healthy afterwards.
+
+        wait_until_done returns silently on timeout. On a snapshot clone the
+        CP restore job keeps running (and retrying) well after the restore
+        record says "complete" -- in runs #22/#23 for ~60 min while
+        dp-observer still served the source cluster's certificate -- so the
+        test went on, deleted the backup the job still needed, and the job
+        failed fatally ("could not find the backed up record") leaving the
+        clone restoringFailed.
+
+        wait_until_done can also return "Ready" right after a restore is
+        triggered, before the CP has moved the cluster out of "healthy"
+        (run #25: returned 2 s after the trigger, the next state read was
+        "rebalancing"). So a non-healthy state only fails once it is terminal
+        or *timeout* is used up; otherwise keep waiting.
+        """
+        deadline = time.time() + timeout
+        while True:
+            remaining = max(int(deadline - time.time()), 1)
+            CapellaAPI.wait_until_done(self.pod, tenant, cluster_id, msg=msg,
+                                       timeout=remaining)
+            state = CapellaAPI.get_cluster_state(self.pod, tenant, cluster_id)
+            if state == "healthy":
+                return
+            if "failed" in str(state).lower():
+                raise AssertionError(
+                    f"{msg}: cluster {cluster_id} is in terminal state '{state}'")
+            if time.time() >= deadline:
+                raise AssertionError(
+                    f"{msg}: cluster {cluster_id} is '{state}' after {timeout}s, "
+                    f"not healthy")
+            self.log.info(f"{msg}: cluster {cluster_id} is '{state}', still waiting")
+            self.sleep(30, f"{msg}: wait for cluster {cluster_id} to become healthy")
+
+    def _secondary_fusion_state(self, secondary, attempts=5):
+        """
+        Fusion state of *secondary* from its REST API, retried because the
+        call times out while a freshly restored cluster is busy. Returns
+        None if every attempt fails.
+        """
+        for attempt in range(attempts):
+            status, fusion_state = FusionRestAPI(secondary.master).get_fusion_status()
+            if status and fusion_state.get("state"):
+                self.log.info(
+                    f"Fusion state on secondary {secondary.id}: {fusion_state.get('state')}")
+                return fusion_state.get("state")
+            self.log.warning(
+                f"Fusion status read on secondary {secondary.id} failed "
+                f"(attempt {attempt + 1}/{attempts}): {fusion_state}")
+            self.sleep(30, "retry fusion status read")
+        return None
+
     def _configure_secondary_fusion(self):
         """
         Enable or disable fusion on secondary and, when enabling, trigger an
@@ -1261,13 +1391,28 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
 
         if self.secondary_fusion_enabled:
             self.fusion_monitor.set_admin_credentials(secondary)
-            status, fusion_state = FusionRestAPI(secondary.master).get_fusion_status()
-            if not status or fusion_state.get("state") != "enabled":
+            # A clone of a fusion cluster re-enables fusion on its own after
+            # the restore (disabling -> enabling -> enabled), and "enabling"
+            # can last hours while the restored data syncs to the log store.
+            # Calling enable then is rejected with 422, so only enable a
+            # secondary that is actually disabled.
+            state = self._secondary_fusion_state(secondary)
+            if state not in ("enabled", "enabling"):
                 resp = CapellaAPI.enable_fusion(self.pod, tenant, secondary.id)
-                self.assertTrue(
-                    resp.status_code == 200,
-                    f"Failed to enable Fusion on secondary {secondary.id}: {resp.status_code}",
-                )
+                if resp.status_code != 200:
+                    # The REST read can time out on a busy cluster, so a 422
+                    # may just mean fusion was already enabling. Re-check
+                    # before failing.
+                    state = self._secondary_fusion_state(secondary)
+                    self.assertIn(
+                        state, ("enabled", "enabling"),
+                        f"Failed to enable Fusion on secondary {secondary.id}: "
+                        f"{resp.status_code} {resp.content[:300]}, "
+                        f"fusion state {state}",
+                    )
+                    self.log.info(
+                        f"Enable Fusion on secondary {secondary.id} returned "
+                        f"{resp.status_code}; fusion is already {state}")
             # Secondary was just cloned from primary, so it already carries
             # primary's data -- ns_server releases the cluster from
             # "restoring" to "healthy" well before fusion finishes syncing
@@ -1391,7 +1536,14 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
         self.skip_read_on_error = True
         self.suppress_error_table = True
         if self.loader_fleet:
-            self.loader_fleet.load_initial_data([primary])
+            try:
+                self.loader_fleet.load_initial_data([primary])
+            finally:
+                # Nothing after the initial load uses the fleet, so release
+                # its instances now instead of leaving them idle until
+                # tearDown, which can be a day later on a volume run.
+                self.loader_fleet.teardown()
+                self.loader_fleet = None
         elif not self.skip_init:
             JavaDocLoaderUtils.load_data(
                 cluster=primary,
@@ -1404,7 +1556,8 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
         # Background mutation thread on primary
         self.mutations = self.input.param("mutations", True)
         self.mutation_th = threading.Thread(
-            target=self.normal_mutations, kwargs={"cluster": primary}
+            target=self.normal_mutations, kwargs={"cluster": primary},
+            daemon=True,
         )
         self.mutation_th.start()
 
@@ -1615,6 +1768,11 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
             expected = backup_counts.get(bucket.name)
             actual = 0
             deadline = time.time() + self.restore_timeout
+            # A count that stops moving short of expected is a real mismatch;
+            # fail after item_count_stable_secs instead of the full restore
+            # timeout (8 h per bucket).
+            stable_secs = self.input.param("item_count_stable_secs", 1800)
+            last_actual, last_change = None, time.time()
             while time.time() < deadline:
                 info = rest.get_bucket_details(bucket_name=bucket.name)
                 actual = info.get("basicStats", {}).get("itemCount", 0) if info else 0
@@ -1624,6 +1782,13 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
                         f"{actual} (at backup time on primary: {expected})"
                     )
                     break
+                if actual != last_actual:
+                    last_actual, last_change = actual, time.time()
+                elif actual > 0 and time.time() - last_change > stable_secs:
+                    self.fail(
+                        f"{tgt_label} Item count on {target.id}/{bucket.name} after restoring "
+                        f"backup {backup_id} stayed at {actual} for {stable_secs}s, expected "
+                        f"{expected} (primary's count when the backup was taken)")
                 self.sleep(30, f"{tgt_label} Polling item count on {target.id}/{bucket.name} "
                                f"after restore: {actual}, want {expected}")
             else:
@@ -1756,7 +1921,10 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
         primary = self.primary_cluster
         tenant = self.primary_tenant
 
-        self.compute["data"] = self.input.param("fusion_compute", "m5.4xlarge")
+        # Scale on the deploy compute unless fusion_compute says otherwise.
+        # The old m5.4xlarge default moved every scaling step to an x86
+        # 4xlarge, whatever the cluster was deployed on.
+        self.compute["data"] = self.input.param("fusion_compute", self.compute["data"])
         self.fusion_rebalances = {}  # cluster.id -> list of rebalance IDs; see VolumeTest.setUp
 
         h_scaling = self.input.param("h_scaling", True)
@@ -1765,7 +1933,7 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
         self.services = self.input.param("services", "data")
         self.rebl_services = self.input.param("rebl_services", self.services).split("-")
         self.rebl_steps = [
-            int(n) for n in self.input.param("rebl_steps", "3-5-7-8").split("-")
+            int(n) for n in str(self.input.param("rebl_steps", "3-5-7-8")).split("-")
         ]
         self.cycles = self.input.param("cycles", 1)
 
@@ -1900,8 +2068,11 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
                 self._restore_and_verify(backup_id)
 
         # ------------------------------------------------------------------ EBS cleanup
-        self.stop_run_event.set()
+        # Check before setting stop_run_event: monitor_ebs_cleanup loops
+        # only while that event is clear, so setting it first made this
+        # check return False on every complete run.
         result = self.check_ebs_cleanup_for_cluster(primary)
+        self.stop_run_event.set()
         self.assertTrue(
             result,
             f"EBS guest-volume cleanup failed on primary cluster {primary.id}",
