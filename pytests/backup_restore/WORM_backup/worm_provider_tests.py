@@ -118,22 +118,50 @@ class WormProviderTest(WormBackupBase):
             live_versions,
             "Locked object versions were removed despite active WORM retention")
 
+    # 8.5.0-1510 errors for a WORM repo on a bucket/container without object
+    # locking or versioning; the quoted bucket/container name follows
+    NO_OBJECT_LOCK_ERROR = \
+        "object locking is not enabled for csp bucket/container"
+    NO_VERSIONING_ERROR = \
+        "object versioning is not enabled for object store bucket/container"
+
     def test_s3_object_lock_disabled_backup_fails(self):
-        self._require_storage_provider("AWS", "S3 object lock disabled validation")
+        """WORM repo creation fails on S3 buckets without Object Lock and
+        writes nothing.
+
+        1. The test's own archive in test-backup-taf (versioning never
+           enabled): versioning error.
+        2. s3_object_lock_disabled_archive_dir (versioning on, Object Lock
+           off; may be in another region): object locking error.
+        """
+        helper = self._require_storage_provider(
+            "AWS", "S3 object lock disabled validation")
+        self._assert_s3_worm_config_rejected(
+            helper,
+            posixpath.join(self.backup_location.path, "worm_unversioned"),
+            versioning=False, expected_error=self.NO_VERSIONING_ERROR)
         archive_dir = self._require_param(
             "s3_object_lock_disabled_archive_dir",
             "S3 object lock disabled validation")
-        output, error = self.backup_mgr.create_repo(
-            archive_dir, self.backup_repo_name, worm_period=self.worm_period_days,
-            obj_staging_dir=self.obj_staging_dir_cbbackup, encrypted=self.ear_bk)
-        self._assert_command_failure(
-            output, error,
-            expected_texts=["object lock", "retention", "worm", "lock", "configuration"])
+        self._assert_s3_worm_config_rejected(
+            helper, posixpath.join(archive_dir, f"test-{uuid.uuid4()}"),
+            versioning=True, expected_error=self.NO_OBJECT_LOCK_ERROR)
 
-    # 8.5.0-1510 error for a container without version-level immutability;
-    # the quoted container name follows
-    AZURE_NO_IMMUTABILITY_ERROR = \
-        "object locking is not enabled for csp bucket/container"
+    def _assert_s3_worm_config_rejected(self, helper, archive_dir, versioning,
+                                        expected_error):
+        bucket = helper._parse_location(archive_dir)["bucket"]
+        state = helper.bucket_worm_state(bucket)
+        self.log.info(f"S3 bucket {bucket}: {state}; archive {archive_dir}")
+        if state["object_lock"] or \
+                (state["versioning"] == "Enabled") != versioning:
+            self.fail(f"Precondition: bucket {bucket} needs Object Lock off and "
+                      f"versioning {'on' if versioning else 'off'}, got {state}")
+        # A bucket outside cbbackupmgr's --obj-region answers 301
+        # PermanentRedirect
+        with helper.cbbackupmgr_region(state["region"]):
+            self._assert_worm_config_rejected(
+                lambda prefix: helper.list_bucket_keys(bucket, prefix),
+                bucket, archive_dir, expected_error)
 
     def test_azure_missing_immutability_policy_fails_validation(self):
         """WORM repo creation fails on an Azure container without
@@ -170,29 +198,41 @@ class WormProviderTest(WormBackupBase):
         if has_immutability:
             self.fail(f"Precondition: container {container} has version-level "
                       f"immutability on, so a WORM repo is allowed there")
-        prefix = helper._parse_location(archive_dir)["prefix"]
+        self._assert_worm_config_rejected(
+            lambda prefix: helper.list_container_blobs(container, prefix),
+            container, archive_dir, self.NO_OBJECT_LOCK_ERROR)
+
+    def _assert_worm_config_rejected(self, list_keys, bucket, archive_dir,
+                                     expected_error):
+        """Run `config --worm` on `archive_dir`; it must fail with
+        `expected_error` naming `bucket` and add no object under the archive.
+
+        list_keys(prefix) returns the bucket's object keys under prefix.
+        """
+        prefix = self.backup_cloud_provider._parse_location(
+            archive_dir)["prefix"]
         prefix = f"{prefix}/" if prefix else ""
-        blobs_before = helper.list_container_blobs(container, prefix)
+        keys_before = list_keys(prefix)
 
         # Own staging dir: the shared one may belong to another archive
         staging_dir = posixpath.join(self.obj_staging_dir_cbbackup,
-                                     f"noimm_{uuid.uuid4().hex[:8]}")
+                                     f"noworm_{uuid.uuid4().hex[:8]}")
         self._register_staging_dir_for_cleanup(staging_dir)
         output, error = self.backup_mgr.create_repo(
             archive_dir, self.backup_repo_name, worm_period=self.worm_period_days,
             obj_staging_dir=staging_dir, encrypted=self.ear_bk)
         command_text = self._assert_command_failure(
-            output, error, expected_texts=[self.AZURE_NO_IMMUTABILITY_ERROR])
-        self.assertIn(f'"{container}"', command_text,
-                      f"cbbackupmgr's error does not name container "
-                      f"{container}: {command_text}")
+            output, error, expected_texts=[expected_error])
+        self.assertIn(f'"{bucket}"', command_text,
+                      f"cbbackupmgr's error does not name {bucket}: "
+                      f"{command_text}")
 
-        blobs_after = helper.list_container_blobs(container, prefix)
-        self.log.info(f"Blobs under {archive_dir} after the rejected config: "
-                      f"{blobs_after}")
-        new_blobs = sorted(set(blobs_after) - set(blobs_before))
-        self.assertFalse(new_blobs, f"Rejected WORM config still wrote to "
-                                    f"{archive_dir}: {new_blobs}")
+        keys_after = list_keys(prefix)
+        self.log.info(f"Objects under {archive_dir} after the rejected "
+                      f"config: {keys_after}")
+        new_keys = sorted(set(keys_after) - set(keys_before))
+        self.assertFalse(new_keys, f"Rejected WORM config still wrote to "
+                                   f"{archive_dir}: {new_keys}")
 
     def test_non_worm_restore_and_obj_versions_cleanup_behaviour(self):
         helper = self._require_storage_provider(

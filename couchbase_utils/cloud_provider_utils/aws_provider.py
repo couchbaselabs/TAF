@@ -1,6 +1,7 @@
 import logging
 import os
 import uuid
+from contextlib import contextmanager
 from urllib.parse import urlparse
 
 import boto3
@@ -97,6 +98,45 @@ class AWSProvider(CloudProviderInterface):
                 aws_secret_access_key=self.aws_secret_access_key,
                 region_name=self.aws_region)
         return self._s3_client
+
+    def bucket_worm_state(self, name):
+        """Return {"region", "versioning", "object_lock"} of bucket `name`.
+
+        versioning: "Enabled", "Suspended" or None (never enabled).
+        cbbackupmgr needs versioning and Object Lock for --worm.
+        """
+        client = self._client()
+        region = client.get_bucket_location(Bucket=name) \
+            .get("LocationConstraint") or "us-east-1"
+        versioning = client.get_bucket_versioning(Bucket=name).get("Status")
+        try:
+            lock = client.get_object_lock_configuration(Bucket=name)[
+                "ObjectLockConfiguration"].get("ObjectLockEnabled") == "Enabled"
+        except ClientError as error:
+            if error.response["Error"]["Code"] != \
+                    "ObjectLockConfigurationNotFoundError":
+                raise
+            lock = False
+        return {"region": region, "versioning": versioning,
+                "object_lock": lock}
+
+    def list_bucket_keys(self, name, prefix=""):
+        """Return sorted object keys in bucket `name` under `prefix`."""
+        paginator = self._client().get_paginator("list_objects_v2")
+        return sorted(item["Key"]
+                      for page in paginator.paginate(Bucket=name, Prefix=prefix)
+                      for item in page.get("Contents", []))
+
+    @contextmanager
+    def cbbackupmgr_region(self, region):
+        """Pass `region` as cbbackupmgr's --obj-region inside the block, for
+        a bucket outside AWS_REGION. The boto3 client keeps AWS_REGION."""
+        self._client()
+        previous, self.aws_region = self.aws_region, region
+        try:
+            yield
+        finally:
+            self.aws_region = previous
 
     def list_objects(self, archive_uri, repo_name, relative_prefix=""):
         location = self._parse_location(archive_uri)

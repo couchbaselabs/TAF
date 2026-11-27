@@ -105,6 +105,7 @@ Every method takes `archive_uri` (e.g. `s3://bucket/prefix`) **per call** rather
 - **WORM ops** use a lazily-cached low-level `boto3.client("s3", ...)` (`self._s3_client` via `_client()`) — **distinct** from the `boto3.resource("s3")` created fresh inside `cleanup_for_bkrs()` each call.
   - `list_objects`/`list_object_versions` paginate via `ContinuationToken` / `KeyMarker`+`VersionIdMarker`.
   - `get_retention_until` tries `get_object_retention()` first, falls back to `head_object()`'s `ObjectLockRetainUntilDate`.
+- **Bucket helpers** (AWS only): `bucket_worm_state(name)` → `{"region", "versioning", "object_lock"}`, `list_bucket_keys(name, prefix)`, and the `cbbackupmgr_region(region)` context manager, which passes another `--obj-region` for a bucket outside `AWS_REGION` (cbbackupmgr otherwise gets a 301 PermanentRedirect). Used by `test_s3_object_lock_disabled_backup_fails`.
 
 ## AzureProvider
 
