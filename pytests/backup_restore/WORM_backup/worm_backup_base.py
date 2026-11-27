@@ -3,11 +3,13 @@ import re
 import shlex
 import time
 import uuid
+from datetime import timedelta
 
 from backup_restore.continuous_backup.continuous_backup_base import ContinuousBackupBase
 from cb_constants import CbServer
+from couchbase.options import QueryOptions
 from couchbase_utils.backup_utils.backup_utils import CLOUD_PROVIDER_CLASSES
-from pytests.bucket_collections.collections_base import CollectionBase
+from gsiLib.GsiHelper_Rest import GsiHelper
 from sdk_client3 import SDKClient
 
 
@@ -520,12 +522,72 @@ class WormBackupBase(ContinuousBackupBase):
             % (expected_count, actual_count))
         return actual_count
 
-    def _create_gsi_indexes_for_all_collections(self):
+    def _create_gsi_indexes(self, count, num_replica, timeout=300):
+        """Create a deferred GSI index on `count` collections of self.bucket,
+        spread over its scopes; return how many were created.
+
+        Each index costs the indexer ~0.5 MB beyond its quota (8.5.0-1510):
+        ~2,400 per node took a 778 MB-quota indexer to 1.6 GB RSS, and the
+        3.8 GB node OOM-killed it (run 294081). Logs progress and indexer
+        memory every 50 indexes, and the memory again if a create fails.
+        """
+        self.cluster_util.update_cluster_nodes_service_list(self.cluster)
+        collections = sorted(
+            (scope.name, collection.name)
+            for scope in self.bucket_util.get_active_scopes(self.bucket)
+            if scope.name != CbServer.system_scope
+            for collection in self.bucket_util.get_active_collections(
+                self.bucket, scope.name))
+        chosen = collections[::max(1, len(collections) // max(count, 1))][:count]
+        self.log.info(f"Creating {len(chosen)} deferred GSI indexes "
+                      f"(num_replica={num_replica}) on {len(collections)} "
+                      f"collections of {self.bucket.name}; indexer memory: "
+                      f"{self._indexer_memory()}")
+        options = QueryOptions(timeout=timedelta(seconds=timeout))
         sdk_client = SDKClient(self.cluster, None)
+        start = time.time()
         try:
-            CollectionBase.create_indexes_for_all_collections(self, sdk_client)
+            for done, (scope, collection) in enumerate(chosen, 1):
+                statement = (
+                    f"CREATE INDEX `{self.bucket.name}_{scope}_{collection}"
+                    f"_index` ON `{self.bucket.name}`.`{scope}`.`{collection}`"
+                    f"(`name` INCLUDE MISSING) WITH {{\"defer_build\": true, "
+                    f"\"num_replica\": {num_replica}}}")
+                try:
+                    list(sdk_client.cluster.query(statement, options).rows())
+                except Exception:
+                    self.log.error(f"CREATE INDEX {done}/{len(chosen)} on "
+                                   f"{scope}.{collection} failed after "
+                                   f"{time.time() - start:.0f}s; indexer "
+                                   f"memory: {self._indexer_memory()}")
+                    raise
+                if done % 50 == 0 or done == len(chosen):
+                    self.log.info(f"Created {done}/{len(chosen)} GSI indexes "
+                                  f"in {time.time() - start:.0f}s; indexer "
+                                  f"memory: {self._indexer_memory()}")
         finally:
             sdk_client.close()
+        return len(chosen)
+
+    def _indexer_memory(self):
+        """Return {index node: indexer memory (MB) and index count}, for
+        logs; never raises."""
+        memory = {}
+        for node in self.cluster.index_nodes:
+            try:
+                gsi = GsiHelper(node, self.log)
+                status, content, _ = gsi._http_request(gsi.indexUrl + "stats",
+                                                       timeout=30)
+                stats = json.loads(content) if status else {}
+                memory[node.ip] = {
+                    key: round(stats[key] / 2 ** 20)
+                    for key in ("memory_quota", "memory_used", "memory_rss",
+                                "memory_used_storage") if key in stats}
+                memory[node.ip]["indexes"] = sum(
+                    1 for key in stats if key.endswith(":index_state"))
+            except Exception as error:
+                memory[node.ip] = f"error: {error}"
+        return memory
 
     def _index_count_for_bucket(self, bucket_name):
         sdk_client = SDKClient(self.cluster, None)

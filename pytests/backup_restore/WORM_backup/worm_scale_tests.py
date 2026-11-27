@@ -29,10 +29,16 @@ class WormScaleTest(WormBackupBase):
     def test_scale_gsi_restore_metadata_and_high_concurrency_backup(self):
         expected_collections = int(self.input.param("expected_collection_count", 10000))
         threads = int(self.input.param("backup_threads", 32))
+        # Not one index per collection: 10,000 + replicas (doubled by the
+        # restore) can't fit 3.8 GB index nodes; ~2,400 per node got the
+        # indexer OOM-killed. 250 + replicas, plus restored copies, keep each
+        # indexer near 500.
+        gsi_index_count = int(self.input.param("gsi_index_count", 250))
+        gsi_num_replica = int(self.input.param("gsi_num_replica", 1))
         self._assert_collection_count_at_least(expected_collections)
-        self._create_gsi_indexes_for_all_collections()
+        created = self._create_gsi_indexes(gsi_index_count, gsi_num_replica)
         expected_index_count = self._index_count_for_bucket(self.bucket.name)
-        self.assertGreaterEqual(expected_index_count, expected_collections)
+        self.assertGreaterEqual(expected_index_count, created)
 
         self._create_worm_repo()
         expected_count = self._load_data_and_return_count()
