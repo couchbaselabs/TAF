@@ -1,3 +1,6 @@
+import datetime
+import re
+
 from backup_restore.WORM_backup.worm_backup_base import WormBackupBase
 
 
@@ -6,10 +9,55 @@ class WormResumeTest(WormBackupBase):
         self._require_cloud_helper("interrupted WORM resume validation")
         self._create_worm_repo()
         self._load_data_and_return_count()
-        self._interrupt_background_backup_after_objects()
+        return self._interrupt_background_backup_after_objects(
+            mid_transfer=True)
+
+    def _log_worm_lock_dates(self, backup_name):
+        """Log each backup object's lock-until date next to the final lock
+        (backup start + WORM period).
+
+        A resume extends the locks to resume time + 3 days; completing then
+        fails if the final lock is earlier, since S3 never shortens a
+        COMPLIANCE lock ("authenticated user does not have the permission").
+        """
+        helper = self.backup_cloud_provider
+        match = re.match(r"(\d{4}-\d{2}-\d{2})T(\d{2})_(\d{2})_(\d{2})"
+                         r"(?:\.(\d+))?([+-]\d{2})_(\d{2})$", backup_name)
+        final_lock = None
+        if match:
+            day, hour, minute, second, fraction, tz_hour, tz_minute = \
+                match.groups()
+            started = datetime.datetime.fromisoformat(
+                f"{day}T{hour}:{minute}:{second}.{(fraction or '0')[:6]}"
+                f"{tz_hour}:{tz_minute}")
+            final_lock = started + datetime.timedelta(
+                days=self.worm_period_days)
+        paths = [f"{backup_name}/{name}"
+                 for name in (".info", ".version", ".worm")]
+        try:
+            paths += [path for path in helper.find_relative_paths(
+                self.backup_archive_dir, self.backup_repo_name,
+                contains="/data/") if path.startswith(backup_name)][:1]
+        except Exception as error:
+            self.log.warning(f"Could not list data objects: {error}")
+        locks = {}
+        for path in paths:
+            try:
+                until = helper.get_retention_until(
+                    self.backup_archive_dir, self.backup_repo_name, path)
+                locks[path] = datetime.datetime.fromtimestamp(
+                    until, datetime.timezone.utc).isoformat() \
+                    if until else None
+            except Exception as error:
+                locks[path] = f"error: {error}"
+        self.log.info(
+            f"WORM locks of '{backup_name}': final lock (start + "
+            f"{self.worm_period_days} days) = "
+            f"{final_lock.astimezone(datetime.timezone.utc).isoformat() if final_lock else 'unknown'}; "
+            f"current lock-until: {locks}")
 
     def test_interrupted_backup_resume_window_statusflag_and_metadata(self):
-        self._prepare_interrupted_worm_backup()
+        backup_name = self._prepare_interrupted_worm_backup()
         info_output = self._repo_info().lower()
         self.assertTrue(any(token in info_output for token in
                             ["resume", "resumable", "expiry", "expire", "worm"]),
@@ -17,7 +65,11 @@ class WormResumeTest(WormBackupBase):
         self._assert_no_statusflag_for_latest_backup()
         self._assert_incomplete_backup_is_not_restorable()
 
-        self._run_backup(resume=True)
+        try:
+            self._run_backup(resume=True)
+        except AssertionError:
+            self._log_worm_lock_dates(backup_name)
+            raise
         info_output = self._assert_repo_reports_worm()
         self.assertTrue(any(token in info_output for token in
                             ["valid", "until", "expiry", "expire", "worm"]),

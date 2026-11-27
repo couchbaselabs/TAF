@@ -677,7 +677,7 @@ class WormBackupBase(ContinuousBackupBase):
         self.log.info("Background cbbackupmgr pid %s finished" % pid)
         return command_text
 
-    def _interrupt_background_backup_after_objects(self):
+    def _interrupt_background_backup_after_objects(self, mid_transfer=False):
         """Kill a backup that is provably mid-flight, and prove it afterwards.
 
         Launched on the node via nohup so we own cbbackupmgr's own pid. The
@@ -686,12 +686,20 @@ class WormBackupBase(ContinuousBackupBase):
         -- which repo creation has already written -- so the pkill hit nothing
         and the "interrupted" backup was never started. Every caller then
         tested a fully complete backup while believing otherwise.
+
+        Default: kill once data objects appear in the object store. On S3
+        that is during "Completing multipart uploads", which 8.5.0-1510 can't
+        resume ("must be purged"). mid_transfer=True kills during the
+        key-value transfer instead, as resume tests need.
         """
         helper = self._require_cloud_helper("interrupted backup archive inspection")
         pid, log_path = self._start_remote_backup_process()
         try:
-            backup_name = self._wait_for_backup_in_progress(
-                helper, pid, self.interrupt_timeout)
+            if mid_transfer:
+                backup_name = self._wait_for_mid_transfer(pid)
+            else:
+                backup_name = self._wait_for_backup_in_progress(
+                    helper, pid, self.interrupt_timeout)
             if backup_name is None:
                 remote_log = self._read_remote_file(log_path)
                 self.fail(
@@ -702,6 +710,15 @@ class WormBackupBase(ContinuousBackupBase):
             self.sleep(5, "Waiting for killed cbbackupmgr to exit")
             if self._remote_pid_alive(pid):
                 self.fail("cbbackupmgr pid %s survived kill -9" % pid)
+            if mid_transfer:
+                state = self._running_backup_transfer_state(pid)
+                self.log.info(f"Backup '{backup_name}' state after the kill: "
+                              f"{state}")
+                if state["transferred"] or state["completing"]:
+                    self.fail(f"Backup '{backup_name}' finished its key-value "
+                              f"transfer before the kill ({state}), so it was "
+                              f"not interrupted mid-transfer. Give it more "
+                              f"data.")
         finally:
             self.shell.execute_command(
                 "kill -9 %s 2>/dev/null; rm -f %s" % (pid, log_path))
@@ -774,6 +791,69 @@ class WormBackupBase(ContinuousBackupBase):
             return None
         return {step: (plan.get(step) or {}).get("complete")
                 for step in self.PLAN_FINAL_STEPS}
+
+    # Log lines of the running backup's key-value transfer, in order
+    TRANSFER_MARKERS = {
+        "started": "Transferring new key value data",
+        "transferred": "Successfully transferred key value data",
+        "completing": "Completing multipart uploads",
+    }
+
+    def _running_backup_transfer_state(self, pid):
+        """Return the transfer state of backup `pid` from its repo log in
+        the node's staging dir (lines after "PID is <pid>").
+
+        Keys: the TRANSFER_MARKERS keys (seen or not), "upload_manifests"
+        (multipart uploads in flight), "backups" (backup dirs in staging),
+        "last_plan_line".
+        """
+        prefix = self.backup_cloud_provider._parse_location(
+            self.backup_archive_dir)["prefix"]
+        repo_dir = "/".join(part for part in (
+            self.obj_staging_dir_cbbackup.rstrip("/"), prefix,
+            self.backup_repo_name) if part)
+        own_lines = (f"awk 'f; /PID is {pid}$/ {{f=1}}' "
+                     f"{repo_dir}/logs/backup-0.log 2>/dev/null")
+        markers = "|".join(self.TRANSFER_MARKERS.values())
+        output, _ = self.shell.execute_command(
+            f"{own_lines} | grep -oE '{markers}' | sort -u | sed 's/^/MARK /'; "
+            f"{own_lines} | grep '(Plan)' | tail -1 | sed 's/^/LAST /'; "
+            f"echo MANIFESTS $(find {repo_dir} -path '*/data/upload_manifest_*'"
+            f" 2>/dev/null | wc -l); ls {repo_dir} 2>/dev/null")
+        marks = {line[5:] for line in output if line.startswith("MARK ")}
+        state = {key: text in marks
+                 for key, text in self.TRANSFER_MARKERS.items()}
+        state["upload_manifests"] = next(
+            (int(line.split()[1]) for line in output
+             if line.startswith("MANIFESTS ")), 0)
+        state["backups"] = sorted(name.strip() for name in output
+                                  if self.BACKUP_DIR_PATTERN.match(name.strip()))
+        state["last_plan_line"] = next(
+            (line[5:] for line in output if line.startswith("LAST ")), None)
+        return state
+
+    def _wait_for_mid_transfer(self, pid):
+        """Wait until backup `pid` is transferring key-value data with
+        multipart uploads in flight, and has not started completing them.
+
+        Return the backup name, or None if the process died or timed out.
+        Fails if the transfer finished first.
+        """
+        end_time = time.time() + self.interrupt_timeout
+        while time.time() < end_time:
+            if not self._remote_pid_alive(pid):
+                return None
+            state = self._running_backup_transfer_state(pid)
+            if state["transferred"] or state["completing"]:
+                self.fail(f"Backup finished its key-value transfer before it "
+                          f"could be interrupted ({state}). Give it more data.")
+            if state["started"] and state["upload_manifests"] and \
+                    state["backups"]:
+                self.log.info(f"Backup '{state['backups'][-1]}' is "
+                              f"mid-transfer: {state}")
+                return state["backups"][-1]
+            time.sleep(0.5)
+        return None
 
     def _wait_for_backup_in_progress(self, helper, pid, timeout):
         """Wait until the running backup has written real data.
