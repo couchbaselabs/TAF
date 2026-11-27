@@ -25,7 +25,7 @@ from cbas.cbas_base_server import CBASBaseTest
 from cbas_utils.udf_fixture_builder import build_malformed_fixture, build_pyz_fixture
 from cbas_utils.udf_library_utils import (
     UDF_EXECUTOR_CONTAINER_NAME, EAUDFLibraryClient, assert_library_on_every_node,
-    ensure_udf_executor_runtime)
+    ensure_udf_executor_runtime, remove_udf_executor_runtime)
 from cbas_utils.udf_sandbox_probe_utils import (
     HostObserver, SANDBOX_PROBE_MODULE_SOURCE)
 from rbac_utils.Rbac_ready_functions import RbacUtils
@@ -150,14 +150,24 @@ class CBASPythonUDF(CBASBaseTest):
             if not ensure_udf_executor_runtime(node, self.udf_username, self.udf_password):
                 self.fail(
                     f"Failed to provision the UDF executor container on {node.ip}")
-        self.log_setup_status(self.__class__.__name__, "Finished", stage=self.setUp.__name__)
+        self.log_setup_status(self.__class__.__name__,
+                              "Finished", stage=self.setUp.__name__)
 
     def tearDown(self):
-        self.log_setup_status(self.__class__.__name__, "Started", stage=self.tearDown.__name__)
+        self.log_setup_status(self.__class__.__name__,
+                              "Started", stage=self.tearDown.__name__)
         for path in self._local_fixture_dirs:
             shutil.rmtree(path, ignore_errors=True)
+        # Always remove the executor container, even with
+        # skip_teardown_cleanup=True: it is bind-mounted onto Couchbase's
+        # data dir and would otherwise outlive this run.
+        cluster = getattr(self, "cluster", None)
+        if cluster:
+            for node in cluster.cbas_nodes:
+                remove_udf_executor_runtime(node)
         super().tearDown()
-        self.log_setup_status(self.__class__.__name__, "Finished", stage=self.tearDown.__name__)
+        self.log_setup_status(self.__class__.__name__,
+                              "Finished", stage=self.tearDown.__name__)
 
     # ---- helpers ----------------------------------------------------
 
@@ -170,13 +180,16 @@ class CBASPythonUDF(CBASBaseTest):
 
     def _upload(self, scope, name, module_name, module_source, extra_files=None, node=None,
                 username=None, password=None, expect_success=True):
-        local_path = build_pyz_fixture(module_name, module_source, extra_files=extra_files)
+        local_path = build_pyz_fixture(
+            module_name, module_source, extra_files=extra_files)
         self._local_fixture_dirs.append(local_path.rsplit("/", 1)[0])
         client = self._lib_client(node, username, password)
         try:
-            success, http_status, body = client.upload_library(scope, name, local_path)
+            success, http_status, body = client.upload_library(
+                scope, name, local_path)
             if expect_success and not success:
-                self.fail(f"Failed to upload library {scope}/{name}: status={http_status} body={body}")
+                self.fail(
+                    f"Failed to upload library {scope}/{name}: status={http_status} body={body}")
         finally:
             client.disconnect()
         return local_path, success, http_status, body
@@ -249,7 +262,7 @@ class CBASPythonUDF(CBASBaseTest):
             cmd, username=username, password=password, timeout=timeout, analytics_timeout=analytics_timeout)
 
     def _create_rbac_user(self, base_role=None, grant_execute=False,
-                           grant_create_drop=False, password="password"):
+                          grant_create_drop=False, password="password"):
         """
         Creates a local user via the Server REST API -- still available
         on EA -- optionally holding one built-in Server-side role (e.g.
@@ -287,19 +300,22 @@ class CBASPythonUDF(CBASBaseTest):
         params = f"name={username}&password={password}"
         if base_role:
             params += f"&roles={base_role}"
-        status, resp = self.rbac_util.security_rest.create_local_user(username, params)
+        status, resp = self.rbac_util.security_rest.create_local_user(
+            username, params)
         if not status:
             self.fail(f"create_local_user failed for {username}: {resp}")
         if grant_execute:
             status, _, errors, _, _, _ = self._execute(
                 f"GRANT EXECUTE ON any FUNCTION TO USER {username}")
             if status != "success":
-                self.fail(f"GRANT EXECUTE ON any FUNCTION TO USER {username} failed: {errors}")
+                self.fail(
+                    f"GRANT EXECUTE ON any FUNCTION TO USER {username} failed: {errors}")
         if grant_create_drop:
             status, _, errors, _, _, _ = self._execute(
                 f"GRANT CREATE, DROP FUNCTION TO USER {username}")
             if status != "success":
-                self.fail(f"GRANT CREATE, DROP FUNCTION TO USER {username} failed: {errors}")
+                self.fail(
+                    f"GRANT CREATE, DROP FUNCTION TO USER {username} failed: {errors}")
         return username, password
 
     def _create_rbac_user_no_privileges(self, password="password"):
@@ -330,8 +346,10 @@ class CBASPythonUDF(CBASBaseTest):
         varargs_full = f"{DEFAULT_DATAVERSE}.{varargs_fn}"
         single_arg_full = f"{DEFAULT_DATAVERSE}.{single_arg_fn}"
 
-        status_a, _, errors_a, results_a, _, _ = self._call(varargs_full, [1, 2, 3])
-        status_b, _, errors_b, results_b, _, _ = self._call(single_arg_full, [1, 2, 3])
+        status_a, _, errors_a, results_a, _, _ = self._call(
+            varargs_full, [1, 2, 3])
+        status_b, _, errors_b, results_b, _, _ = self._call(
+            single_arg_full, [1, 2, 3])
 
         self.log.info(
             f"Argument marshaling result -- *args form: status={status_a} result={results_a} errors={errors_a}"
@@ -382,7 +400,8 @@ class CBASPythonUDF(CBASBaseTest):
 
         row = self._get_library_row(DEFAULT_SCOPE, name)
         if row is None:
-            self.fail(f"No Metadata.Library entry found for {DEFAULT_SCOPE}/{name} after upload")
+            self.fail(
+                f"No Metadata.Library entry found for {DEFAULT_SCOPE}/{name} after upload")
         self.log.info(f"Metadata.Library row: {row}")
 
         results = assert_library_on_every_node(
@@ -395,7 +414,8 @@ class CBASPythonUDF(CBASBaseTest):
         )
         for ip, (exists, _) in results.items():
             if not exists:
-                self.fail(f"Library artifact missing on node {ip} after upload")
+                self.fail(
+                    f"Library artifact missing on node {ip} after upload")
 
     def test_library_listing_disabled_returns_405(self):
         # GET /api/v1/library used to return 200 with [] even with a
@@ -416,7 +436,8 @@ class CBASPythonUDF(CBASBaseTest):
             http_status, body = client.list_libraries()
         finally:
             client.disconnect()
-        self.log.info(f"Library listing after upload: status={http_status} body={body}")
+        self.log.info(
+            f"Library listing after upload: status={http_status} body={body}")
         if http_status != "405":
             self.fail(f"Library listing returned unexpected status {http_status} "
                       f"(expected 405 now that GET is disabled per MB-67950): {body}")
@@ -434,10 +455,13 @@ class CBASPythonUDF(CBASBaseTest):
                 local_path = build_malformed_fixture(kind)
                 self._local_fixture_dirs.append(local_path.rsplit("/", 1)[0])
                 name = f"malformed_{kind}_{self.cbas_util.generate_name()}"
-                success, http_status, body = client.upload_library(DEFAULT_SCOPE, name, local_path)
-                self.log.info(f"Malformed archive '{kind}' upload: success={success} status={http_status} body={body}")
+                success, http_status, body = client.upload_library(
+                    DEFAULT_SCOPE, name, local_path)
+                self.log.info(
+                    f"Malformed archive '{kind}' upload: success={success} status={http_status} body={body}")
                 if success:
-                    self.fail(f"Malformed archive '{kind}' was accepted with 200 OK")
+                    self.fail(
+                        f"Malformed archive '{kind}' was accepted with 200 OK")
                 row = self._get_library_row(DEFAULT_SCOPE, name)
                 if row is not None:
                     self.fail(
@@ -447,7 +471,8 @@ class CBASPythonUDF(CBASBaseTest):
             local_path = build_malformed_fixture("no_site_packages")
             self._local_fixture_dirs.append(local_path.rsplit("/", 1)[0])
             name = f"malformed_no_site_packages_{self.cbas_util.generate_name()}"
-            success, http_status, body = client.upload_library(DEFAULT_SCOPE, name, local_path)
+            success, http_status, body = client.upload_library(
+                DEFAULT_SCOPE, name, local_path)
             self.log.info(
                 f"Malformed archive 'no_site_packages' upload: success={success} status={http_status} body={body}"
             )
@@ -462,10 +487,13 @@ class CBASPythonUDF(CBASBaseTest):
         fn = f"nosite_fn_{self.cbas_util.generate_name()}"
         if not self._create_udf(fn, "mylib", "Echo.hello", name, parameters=["a"]):
             self.fail("Error binding a function to the no_site_packages library")
-        status, _, errors, _, _, _ = self._call(f"{DEFAULT_DATAVERSE}.{fn}", [1])
+        status, _, errors, _, _, _ = self._call(
+            f"{DEFAULT_DATAVERSE}.{fn}", [1])
         if status == "success":
-            self.fail("Invoking a function from a no_site_packages library succeeded")
-        self.log.info(f"Invocation against no_site_packages library failed as expected: {errors}")
+            self.fail(
+                "Invoking a function from a no_site_packages library succeeded")
+        self.log.info(
+            f"Invocation against no_site_packages library failed as expected: {errors}")
 
     def test_library_upsert_takes_effect(self):
         name = f"upsert_{self.cbas_util.generate_name()}"
@@ -478,16 +506,19 @@ class CBASPythonUDF(CBASBaseTest):
 
         status, _, errors, results, _, _ = self._call(full_name, [1])
         if status != "success" or results[0] != "hello":
-            self.fail(f"Initial call before upsert failed: {errors} / {results}")
+            self.fail(
+                f"Initial call before upsert failed: {errors} / {results}")
 
-        new_source = ECHO_MODULE_SOURCE.replace('return "hello"', 'return "hello-v2"')
+        new_source = ECHO_MODULE_SOURCE.replace(
+            'return "hello"', 'return "hello-v2"')
         self._upload(DEFAULT_SCOPE, name, "mylib", new_source)
 
         status, _, errors, results, _, _ = self._call(full_name, [1])
         if status != "success":
             self.fail(f"Call after upsert failed: {errors}")
         if results[0] != "hello-v2":
-            self.fail(f"Upsert did not take effect on next query -- expected 'hello-v2', got {results[0]}")
+            self.fail(
+                f"Upsert did not take effect on next query -- expected 'hello-v2', got {results[0]}")
 
     def test_library_drop_breaks_bound_function(self):
         name = f"todrop_{self.cbas_util.generate_name()}"
@@ -507,7 +538,8 @@ class CBASPythonUDF(CBASBaseTest):
             http_status, body = client.drop_library(DEFAULT_SCOPE, name)
         finally:
             client.disconnect()
-        self.log.info(f"drop_library observed status={http_status} body={body}")
+        self.log.info(
+            f"drop_library observed status={http_status} body={body}")
 
         results_by_node = assert_library_on_every_node(
             self.cluster.cbas_nodes,
@@ -517,7 +549,8 @@ class CBASPythonUDF(CBASBaseTest):
             username=self.udf_username,
             password=self.udf_password,
         )
-        artifact_still_present = any(exists for exists, _ in results_by_node.values())
+        artifact_still_present = any(
+            exists for exists, _ in results_by_node.values())
 
         status, _, errors, results, _, _ = self._call(full_name, [1])
         if status == "success" and not artifact_still_present:
@@ -539,7 +572,8 @@ class CBASPythonUDF(CBASBaseTest):
             self.fail("Error creating second analytics scope for isolation test")
 
         self._upload(DEFAULT_SCOPE, name, "mylib", ECHO_MODULE_SOURCE)
-        second_source = ECHO_MODULE_SOURCE.replace('return "hello"', 'return "hello-scope-2"')
+        second_source = ECHO_MODULE_SOURCE.replace(
+            'return "hello"', 'return "hello-scope-2"')
         self._upload(second_scope, name, "mylib", second_source)
 
         fn_default = f"shared_fn_a_{self.cbas_util.generate_name()}"
@@ -549,13 +583,17 @@ class CBASPythonUDF(CBASBaseTest):
         if not self._create_udf(fn_second, "mylib", "Echo.hello", name, parameters=["a"], dataverse=second_scope):
             self.fail("Error creating UDF against second-scope library")
 
-        status_a, _, errors_a, results_a, _, _ = self._call(f"{DEFAULT_DATAVERSE}.{fn_default}", [1])
-        status_b, _, errors_b, results_b, _, _ = self._call(f"{second_scope}.{fn_second}", [1])
+        status_a, _, errors_a, results_a, _, _ = self._call(
+            f"{DEFAULT_DATAVERSE}.{fn_default}", [1])
+        status_b, _, errors_b, results_b, _, _ = self._call(
+            f"{second_scope}.{fn_second}", [1])
 
         if status_a != "success" or results_a[0] != "hello":
-            self.fail(f"Default-scope function resolved incorrectly: {errors_a} / {results_a}")
+            self.fail(
+                f"Default-scope function resolved incorrectly: {errors_a} / {results_a}")
         if status_b != "success" or results_b[0] != "hello-scope-2":
-            self.fail(f"Second-scope function resolved incorrectly: {errors_b} / {results_b}")
+            self.fail(
+                f"Second-scope function resolved incorrectly: {errors_b} / {results_b}")
 
     def test_library_survives_service_restart(self):
         name = f"restart_{self.cbas_util.generate_name()}"
@@ -607,7 +645,8 @@ class CBASPythonUDF(CBASBaseTest):
             expected_module="mylib",
             expected_entry_point="Echo.hello",
         ):
-            self.fail("Metadata.Function entry did not reflect the bound library/module/entry point")
+            self.fail(
+                "Metadata.Function entry did not reflect the bound library/module/entry point")
 
     def test_bind_module_level_function(self):
         name = f"modlevel_{self.cbas_util.generate_name()}"
@@ -617,9 +656,11 @@ class CBASPythonUDF(CBASBaseTest):
         fn = f"modlevel_fn_{self.cbas_util.generate_name()}"
         if not self._create_udf(fn, "greetlib", "greet", name, parameters=["a"]):
             self.fail("Error binding a module-level function (no class)")
-        status, _, errors, results, _, _ = self._call(f"{DEFAULT_DATAVERSE}.{fn}", [1])
+        status, _, errors, results, _, _ = self._call(
+            f"{DEFAULT_DATAVERSE}.{fn}", [1])
         if status != "success" or results[0] != "hi":
-            self.fail(f"Module-level function call failed: {errors} / {results}")
+            self.fail(
+                f"Module-level function call failed: {errors} / {results}")
 
     def test_lazy_binding_unresolved_symbol_fails_at_first_call(self):
         name = f"lazy_{self.cbas_util.generate_name()}"
@@ -633,9 +674,11 @@ class CBASPythonUDF(CBASBaseTest):
                 "definition time -- contradicts the documented laziness"
             )
 
-        status, _, errors, _, _, _ = self._call(f"{DEFAULT_DATAVERSE}.{fn}", [1])
+        status, _, errors, _, _, _ = self._call(
+            f"{DEFAULT_DATAVERSE}.{fn}", [1])
         if status == "success":
-            self.fail("Call to a function bound to a non-existent module succeeded")
+            self.fail(
+                "Call to a function bound to a non-existent module succeeded")
         # Verified live (2026-09-06): the client-facing error is always the
         # same generic {"code": 25000, "msg": "Internal error"} regardless
         # of cause -- it never names the unresolved symbol. The real
@@ -643,7 +686,8 @@ class CBASPythonUDF(CBASBaseTest):
         # node's own analytics_cbas_debug.log, not in the response. This is
         # a real diagnostic-quality finding, not a test bug: don't assert
         # symbol-naming in the client response, just that it fails.
-        self.log.info(f"First-call error for unresolved module {bad_module}: {errors}")
+        self.log.info(
+            f"First-call error for unresolved module {bad_module}: {errors}")
 
     def test_arity_mismatch_error_at_first_call(self):
         name = f"arity_{self.cbas_util.generate_name()}"
@@ -659,16 +703,19 @@ class CBASPythonUDF(CBASBaseTest):
         if not self._create_udf(fn, "mylib", "Echo.hello", name, parameters=["a", "b", "c"]):
             self.fail("Error creating 3-arity external UDF")
 
-        status, _, errors, _, _, _ = self._call(f"{DEFAULT_DATAVERSE}.{fn}", [1, 2])
+        status, _, errors, _, _, _ = self._call(
+            f"{DEFAULT_DATAVERSE}.{fn}", [1, 2])
         if status == "success":
-            self.fail("Call with a mismatched argument count against a 3-arity function succeeded")
+            self.fail(
+                "Call with a mismatched argument count against a 3-arity function succeeded")
         self.log.info(f"Arity-mismatch error: {errors}")
 
     def test_create_or_replace_rebinds_to_different_library(self):
         lib_a = f"reba_{self.cbas_util.generate_name()}"
         lib_b = f"rebb_{self.cbas_util.generate_name()}"
         self._upload(DEFAULT_SCOPE, lib_a, "mylib", ECHO_MODULE_SOURCE)
-        self._upload(DEFAULT_SCOPE, lib_b, "mylib", ECHO_MODULE_SOURCE.replace('return "hello"', 'return "hello-b"'))
+        self._upload(DEFAULT_SCOPE, lib_b, "mylib", ECHO_MODULE_SOURCE.replace(
+            'return "hello"', 'return "hello-b"'))
 
         fn = f"rebind_fn_{self.cbas_util.generate_name()}"
         if not self._create_udf(fn, "mylib", "Echo.hello", lib_a, parameters=["a"]):
@@ -676,7 +723,8 @@ class CBASPythonUDF(CBASBaseTest):
         full_name = f"{DEFAULT_DATAVERSE}.{fn}"
         status, _, errors, results, _, _ = self._call(full_name, [1])
         if status != "success" or results[0] != "hello":
-            self.fail(f"Initial binding to library A failed: {errors} / {results}")
+            self.fail(
+                f"Initial binding to library A failed: {errors} / {results}")
 
         if not self._create_udf(fn, "mylib", "Echo.hello", lib_b, parameters=["a"], or_replace=True):
             self.fail("CREATE OR REPLACE to library B failed")
@@ -699,7 +747,8 @@ class CBASPythonUDF(CBASBaseTest):
             timeout=300,
             analytics_timeout=300,
         ):
-            self.fail("DROP FUNCTION IF EXISTS failed for a function that was never created")
+            self.fail(
+                "DROP FUNCTION IF EXISTS failed for a function that was never created")
 
         name = f"dropfn_lib_{self.cbas_util.generate_name()}"
         self._upload(DEFAULT_SCOPE, name, "mylib", ECHO_MODULE_SOURCE)
@@ -724,7 +773,8 @@ class CBASPythonUDF(CBASBaseTest):
         fn_default = f"withdef_fn_{self.cbas_util.generate_name()}"
         if not self._create_udf(fn_default, "mylib", "Echo.hello", name, parameters=["a"]):
             self.fail("Error creating function with no WITH clause")
-        row = self.cbas_util.get_udf_metadata_row(self.cluster, fn_default, DEFAULT_DATAVERSE, DEFAULT_DATABASE)
+        row = self.cbas_util.get_udf_metadata_row(
+            self.cluster, fn_default, DEFAULT_DATAVERSE, DEFAULT_DATABASE)
         self.log.info(
             "Metadata.Function row with no WITH clause given (checking "
             f"documented defaults null-call=false, deterministic=true): {row}"
@@ -734,8 +784,10 @@ class CBASPythonUDF(CBASBaseTest):
         with_options = {"null-call": True, "deterministic": False}
         if not self._create_udf(fn_explicit, "mylib", "Echo.hello", name, parameters=["a"], with_options=with_options):
             self.fail("Error creating function with an explicit WITH clause")
-        row = self.cbas_util.get_udf_metadata_row(self.cluster, fn_explicit, DEFAULT_DATAVERSE, DEFAULT_DATABASE)
-        self.log.info(f"Metadata.Function row with explicit WITH {with_options}: {row}")
+        row = self.cbas_util.get_udf_metadata_row(
+            self.cluster, fn_explicit, DEFAULT_DATAVERSE, DEFAULT_DATABASE)
+        self.log.info(
+            f"Metadata.Function row with explicit WITH {with_options}: {row}")
         row_text = json.dumps(row)
         if "true" not in row_text.lower() and "True" not in row_text:
             self.log.error(
@@ -756,12 +808,14 @@ class CBASPythonUDF(CBASBaseTest):
             http_status, body = client.drop_library(DEFAULT_SCOPE, name)
         finally:
             client.disconnect()
-        self.log.info(f"Dropping a library referenced by a live function: status={http_status} body={body}")
+        self.log.info(
+            f"Dropping a library referenced by a live function: status={http_status} body={body}")
         # No assertion on whether the drop itself is blocked or succeeds --
         # the test plan explicitly leaves this open ("either blocked or
         # invalidates the function"). What must not happen is the function
         # silently continuing to work against bytes that no longer exist:
-        status, _, errors, results, _, _ = self._call(f"{DEFAULT_DATAVERSE}.{fn}", [1])
+        status, _, errors, results, _, _ = self._call(
+            f"{DEFAULT_DATAVERSE}.{fn}", [1])
         artifact_by_node = assert_library_on_every_node(
             self.cluster.cbas_nodes,
             DEFAULT_DATAVERSE,
@@ -770,13 +824,15 @@ class CBASPythonUDF(CBASBaseTest):
             username=self.udf_username,
             password=self.udf_password,
         )
-        artifact_gone = not any(exists for exists, _ in artifact_by_node.values())
+        artifact_gone = not any(
+            exists for exists, _ in artifact_by_node.values())
         if artifact_gone and status == "success":
             self.fail(
                 "Function call succeeded even though its library's "
                 f"on-disk artifact was removed on every node. Result: {results}"
             )
-        self.log.info(f"Post-drop-attempt call: status={status} errors={errors}")
+        self.log.info(
+            f"Post-drop-attempt call: status={status} errors={errors}")
 
     def test_variadic_rejected_for_external_functions(self):
         """
@@ -804,7 +860,8 @@ class CBASPythonUDF(CBASBaseTest):
             f'as "mylib", "Echo.hello" at {lib};'
         )
         status, _, errors, _, _, _ = self._execute(ddl)
-        self.log.info(f"Variadic external function DDL: status={status} errors={errors}")
+        self.log.info(
+            f"Variadic external function DDL: status={status} errors={errors}")
 
         if status == "success":
             self.fail(
@@ -833,9 +890,11 @@ class CBASPythonUDF(CBASBaseTest):
 
         fn = f"overload_fn_{self.cbas_util.generate_name()}"
         if not self._create_udf(fn, "mylib", "Echo.hello", lib_a, parameters=["a"]):
-            self.fail("Error creating the single-parameter overload against library A")
+            self.fail(
+                "Error creating the single-parameter overload against library A")
         if not self._create_udf(fn, "mylib", "Echo.hello", lib_b, parameters=["a", "b"]):
-            self.fail("Error creating the two-parameter overload against library B")
+            self.fail(
+                "Error creating the two-parameter overload against library B")
 
         full_name = f"{DEFAULT_DATAVERSE}.{fn}"
         status_a, _, errors_a, results_a, _, _ = self._call(full_name, [1])
@@ -877,7 +936,8 @@ class CBASPythonUDF(CBASBaseTest):
         if status_d == "success":
             self.fail(
                 "The single-parameter overload still resolves after being dropped")
-        self.log.info(f"Dropped overload now correctly unresolvable: {errors_d}")
+        self.log.info(
+            f"Dropped overload now correctly unresolvable: {errors_d}")
 
     # ---- §6 Type Mappings ----------------------------------------------
 
@@ -888,7 +948,8 @@ class CBASPythonUDF(CBASBaseTest):
         entry points (echo_one, echo_none, echo_type_name).
         """
         name = f"identity_{self.cbas_util.generate_name()}"
-        self._upload(DEFAULT_SCOPE, name, "identitylib", IDENTITY_MODULE_SOURCE)
+        self._upload(DEFAULT_SCOPE, name, "identitylib",
+                     IDENTITY_MODULE_SOURCE)
         return name
 
     def _bind_identity(self, library, entry_point):
@@ -916,7 +977,8 @@ class CBASPythonUDF(CBASBaseTest):
             if status != "success":
                 self.fail(f"Round-trip call failed for {label}: {errors}")
             if results[0] != value:
-                self.fail(f"Round-trip mismatch for {label}: sent {value}, got {results[0]}")
+                self.fail(
+                    f"Round-trip mismatch for {label}: sent {value}, got {results[0]}")
 
     def test_array_and_object_roundtrip(self):
         library = self._identity_fn()
@@ -932,7 +994,8 @@ class CBASPythonUDF(CBASBaseTest):
             if status != "success":
                 self.fail(f"Round-trip call failed for {value}: {errors}")
             if results[0] != value:
-                self.fail(f"Round-trip mismatch: sent {value}, got {results[0]}")
+                self.fail(
+                    f"Round-trip mismatch: sent {value}, got {results[0]}")
 
     def test_none_return_becomes_null(self):
         library = self._identity_fn()
@@ -942,31 +1005,38 @@ class CBASPythonUDF(CBASBaseTest):
         if status != "success":
             self.fail(f"Call failed: {errors}")
         if results[0] is not None:
-            self.fail(f"Python None did not become SQL++ NULL -- got {results[0]}")
+            self.fail(
+                f"Python None did not become SQL++ NULL -- got {results[0]}")
 
     def test_unsupported_type_rejected_cast_succeeds(self):
         library = self._identity_fn()
         full_name = self._bind_identity(library, "Identity.echo_type_name")
 
-        status, _, errors, _, _, _ = self._call(full_name, [_RawSqlpp("current_datetime()")])
+        status, _, errors, _, _, _ = self._call(
+            full_name, [_RawSqlpp("current_datetime()")])
         if status == "success":
-            self.fail("Passing an unsupported type (datetime) directly succeeded instead of failing with a type error")
+            self.fail(
+                "Passing an unsupported type (datetime) directly succeeded instead of failing with a type error")
         self.log.info(f"Unsupported-type error: {errors}")
 
         # SQL++ has no CAST(x AS t) -- verified live 2026-09-14
         # ("Encountered \"cast\" at column..."). Use the conversion
         # function instead.
-        status, _, errors, results, _, _ = self._call(full_name, [_RawSqlpp("to_string(current_datetime())")])
+        status, _, errors, results, _, _ = self._call(
+            full_name, [_RawSqlpp("to_string(current_datetime())")])
         if status != "success":
-            self.fail(f"Explicitly casting the same value to a supported type (string) still failed: {errors}")
+            self.fail(
+                f"Explicitly casting the same value to a supported type (string) still failed: {errors}")
         if results[0] != "str":
-            self.fail(f"After casting to string, UDF observed type {results[0]}, expected 'str'")
+            self.fail(
+                f"After casting to string, UDF observed type {results[0]}, expected 'str'")
 
     def test_null_call_flag_skip_behavior(self):
         library = self._identity_fn()
 
         fn_default = self._bind_identity(library, "Identity.echo_one")
-        status, _, errors, results, _, _ = self._call(fn_default, [_RawSqlpp("missing")])
+        status, _, errors, results, _, _ = self._call(
+            fn_default, [_RawSqlpp("missing")])
         self.log.info(
             f"Default null-call=false, called with MISSING: status={status} errors={errors} results={results}"
         )
@@ -981,9 +1051,11 @@ class CBASPythonUDF(CBASBaseTest):
         ):
             self.fail("Error creating UDF with null-call=true")
         full_name = f"{DEFAULT_DATAVERSE}.{fn}"
-        status, _, errors, results, _, _ = self._call(full_name, [_RawSqlpp("null")])
+        status, _, errors, results, _, _ = self._call(
+            full_name, [_RawSqlpp("null")])
         if status != "success":
-            self.fail(f"With null-call=true, invocation with NULL failed: {errors}")
+            self.fail(
+                f"With null-call=true, invocation with NULL failed: {errors}")
 
     def test_boundary_values(self):
         library = self._identity_fn()
@@ -999,18 +1071,23 @@ class CBASPythonUDF(CBASBaseTest):
             ("empty_string", "", ""),
             ("unicode_emoji", "héllo \U0001f600", "héllo \U0001f600"),
             ("large_string", "x" * (2 * 1024 * 1024), "x" * (2 * 1024 * 1024)),
-            ("deeply_nested", {"a": {"b": {"c": {"d": [1, 2, 3]}}}}, {"a": {"b": {"c": {"d": [1, 2, 3]}}}}),
+            ("deeply_nested", {"a": {"b": {"c": {"d": [1, 2, 3]}}}}, {
+             "a": {"b": {"c": {"d": [1, 2, 3]}}}}),
         ]
         for label, value, expected in cases:
             status, _, errors, results, _, _ = self._call(full_name, [value])
             if status != "success":
-                self.fail(f"Boundary value {label} failed rather than being handled or cleanly rejected: {errors}")
+                self.fail(
+                    f"Boundary value {label} failed rather than being handled or cleanly rejected: {errors}")
             if results[0] != expected:
-                self.fail(f"Boundary value {label} round-tripped incorrectly: expected {expected}, got {results[0]}")
+                self.fail(
+                    f"Boundary value {label} round-tripped incorrectly: expected {expected}, got {results[0]}")
 
         for label, expr in (("nan", 'double("NaN")'), ("pos_inf", 'double("+INF")'), ("neg_inf", 'double("-INF")')):
-            status, _, errors, results, _, _ = self._call(full_name, [_RawSqlpp(expr)])
-            self.log.info(f"Boundary value {label}: status={status} errors={errors} results={results}")
+            status, _, errors, results, _, _ = self._call(
+                full_name, [_RawSqlpp(expr)])
+            self.log.info(
+                f"Boundary value {label}: status={status} errors={errors} results={results}")
             if status != "success":
                 self.fail(
                     f"Boundary value {label} was rejected outright rather than handled or cleanly errored: {errors}"
@@ -1039,7 +1116,8 @@ class CBASPythonUDF(CBASBaseTest):
         # not suffice for the upload socket either).
         manage_user, manage_password = self._create_rbac_user(
             base_role="analytics_manager[*],analytics_access")
-        diagwrite_user, diagwrite_password = self._create_rbac_user(base_role="admin")
+        diagwrite_user, diagwrite_password = self._create_rbac_user(
+            base_role="admin")
         try:
             denied_fn = f"rbacdef_denied_{self.cbas_util.generate_name()}"
             if self._create_udf(
@@ -1062,7 +1140,8 @@ class CBASPythonUDF(CBASBaseTest):
                     "A user holding only cluster.analytics!manage was able "
                     "to upload a library"
                 )
-            self.log.info(f"manage-only upload denial: status={upload_status} body={upload_body}")
+            self.log.info(
+                f"manage-only upload denial: status={upload_status} body={upload_body}")
 
             allowed_fn = f"rbacdef_allowed_{self.cbas_util.generate_name()}"
             if not self._create_udf(
@@ -1089,7 +1168,8 @@ class CBASPythonUDF(CBASBaseTest):
         # a bare `select value 1` 403s without it, verified live); it
         # carries no function-execute privilege of its own, so this
         # user starts out unable to call anything.
-        no_select_user, no_select_password = self._create_rbac_user(base_role="analytics_access")
+        no_select_user, no_select_password = self._create_rbac_user(
+            base_role="analytics_access")
         try:
             status, _, errors, _, _, _ = self._call(
                 full_name, [1], username=no_select_user, password=no_select_password)
@@ -1103,7 +1183,8 @@ class CBASPythonUDF(CBASBaseTest):
             status, _, errors, _, _, _ = self._execute(
                 f"GRANT EXECUTE ON any FUNCTION TO USER {no_select_user}")
             if status != "success":
-                self.fail(f"Failed to re-grant cluster.analytics!select: {errors}")
+                self.fail(
+                    f"Failed to re-grant cluster.analytics!select: {errors}")
 
             status, _, errors, results, _, _ = self._call(
                 full_name, [1], username=no_select_user, password=no_select_password)
@@ -1129,7 +1210,8 @@ class CBASPythonUDF(CBASBaseTest):
             status, _, errors, results, _, _ = self._call(
                 full_name, [1], username=select_user, password=select_password)
             if status != "success" or results[0] != "hello":
-                self.fail(f"A select-only user could not execute an existing function: {errors} / {results}")
+                self.fail(
+                    f"A select-only user could not execute an existing function: {errors} / {results}")
 
             other_fn = f"rbacsel_other_{self.cbas_util.generate_name()}"
             if self._create_udf(
@@ -1141,7 +1223,8 @@ class CBASPythonUDF(CBASBaseTest):
                 fn, "mylib", "Echo.hello", name, parameters=["a"], or_replace=True,
                 username=select_user, password=select_password,
             ):
-                self.fail("A select-only user was able to CREATE OR REPLACE FUNCTION")
+                self.fail(
+                    "A select-only user was able to CREATE OR REPLACE FUNCTION")
             if self.cbas_util.drop_udf(
                 self.cluster, name=fn, dataverse=DEFAULT_DATAVERSE, database=DEFAULT_DATABASE,
                 parameters=["a"], username=select_user, password=select_password,
@@ -1166,11 +1249,13 @@ class CBASPythonUDF(CBASBaseTest):
                 new_fn, "mylib", "Echo.hello", name, parameters=["a"],
                 username=none_user, password=none_password,
             ):
-                self.fail("A user with no Enterprise Analytics privileges was able to define a function")
+                self.fail(
+                    "A user with no Enterprise Analytics privileges was able to define a function")
             status, _, errors, _, _, _ = self._call(
                 full_name, [1], username=none_user, password=none_password)
             if status == "success":
-                self.fail("A user with no Enterprise Analytics privileges was able to execute a function")
+                self.fail(
+                    "A user with no Enterprise Analytics privileges was able to execute a function")
             self.log.info(f"No-privileges denial: {errors}")
         finally:
             self._drop_rbac_user(none_user)
@@ -1220,13 +1305,16 @@ class CBASPythonUDF(CBASBaseTest):
             ("shell_metachars", "; rm -rf / #`whoami`$(id)"),
             ("format_string", "%s%s%s%n{0.__class__}"),
             ("path_traversal", "../../../../etc/shadow"),
-            ("deeply_nested_hostile", {"a": [{"b": [{"c": "; cat /etc/passwd"}]}]}),
+            ("deeply_nested_hostile", {
+             "a": [{"b": [{"c": "; cat /etc/passwd"}]}]}),
             ("very_large", "A" * (4 * 1024 * 1024)),
         ]
         for label, payload in payloads:
-            status, _, errors, results, _, warnings = self._call(full_name, [payload])
+            status, _, errors, results, _, warnings = self._call(full_name, [
+                                                                 payload])
             if status != "success":
-                self.fail(f"Hostile payload {label} was rejected rather than handled harmlessly: {errors}")
+                self.fail(
+                    f"Hostile payload {label} was rejected rather than handled harmlessly: {errors}")
             if results[0] != payload:
                 real_warning = _real_udf_exception(warnings)
                 self.fail(
@@ -1246,7 +1334,8 @@ class CBASPythonUDF(CBASBaseTest):
         # fails *cleanly* -- with the real cause surfaced as a warning,
         # not silently -- rather than that it round-trips.
         pickle_like_bytes = "\x80\x04\x95\x0c\x00\x00\x00\x00\x00\x00\x00\x8c\x08evil_code\x94."
-        status, _, errors, results, _, warnings = self._call(full_name, [pickle_like_bytes])
+        status, _, errors, results, _, warnings = self._call(
+            full_name, [pickle_like_bytes])
         real_warning = _real_udf_exception(warnings)
         if status == "success" and results[0] == pickle_like_bytes:
             self.fail(
@@ -1258,7 +1347,8 @@ class CBASPythonUDF(CBASBaseTest):
                 f"naming the cause: status={status} result={results[0]!r} errors={errors}")
 
         if not self.cbas_util.is_analytics_running(self.cluster):
-            self.fail("Analytics service is not healthy after hostile-argument-data payloads")
+            self.fail(
+                "Analytics service is not healthy after hostile-argument-data payloads")
 
     def test_rbac_no_per_user_sandboxing_shared_trust(self):
         # Documented, not a bug: confirm two different select-only users
@@ -1272,13 +1362,18 @@ class CBASPythonUDF(CBASBaseTest):
             self.fail("Error creating UDF for the shared-trust test")
         full_name = f"{DEFAULT_DATAVERSE}.{fn}"
 
-        user_a, password_a = self._create_rbac_user(base_role="analytics_access", grant_execute=True)
-        user_b, password_b = self._create_rbac_user(base_role="analytics_access", grant_execute=True)
+        user_a, password_a = self._create_rbac_user(
+            base_role="analytics_access", grant_execute=True)
+        user_b, password_b = self._create_rbac_user(
+            base_role="analytics_access", grant_execute=True)
         try:
-            status_a, _, errors_a, results_a, _, _ = self._call(full_name, [1], username=user_a, password=password_a)
-            status_b, _, errors_b, results_b, _, _ = self._call(full_name, [1], username=user_b, password=password_b)
+            status_a, _, errors_a, results_a, _, _ = self._call(
+                full_name, [1], username=user_a, password=password_a)
+            status_b, _, errors_b, results_b, _, _ = self._call(
+                full_name, [1], username=user_b, password=password_b)
             if status_a != "success" or status_b != "success":
-                self.fail(f"One of the two select-only users failed to call the function: {errors_a} / {errors_b}")
+                self.fail(
+                    f"One of the two select-only users failed to call the function: {errors_a} / {errors_b}")
             if results_a != results_b:
                 self.fail(
                     "Two different select-only users calling the same "
@@ -1306,7 +1401,8 @@ class CBASPythonUDF(CBASBaseTest):
         parameters = parameters if parameters is not None else ["a"]
         if library is None:
             library = f"sandboxprobe_{self.cbas_util.generate_name()}"
-            self._upload(DEFAULT_SCOPE, library, "sandboxprobe", SANDBOX_PROBE_MODULE_SOURCE)
+            self._upload(DEFAULT_SCOPE, library, "sandboxprobe",
+                         SANDBOX_PROBE_MODULE_SOURCE)
         fn = f"probe_{self.cbas_util.generate_name()}"
         if not self._create_udf(fn, "sandboxprobe", entry_point, library, parameters=parameters):
             self.fail(f"Error binding sandbox probe entry point {entry_point}")
@@ -1315,19 +1411,23 @@ class CBASPythonUDF(CBASBaseTest):
     def _probe_call(self, full_name, args):
         status, _, errors, results, _, _ = self._call(full_name, args)
         if status != "success":
-            self.fail(f"Sandbox probe call itself failed rather than reporting a structured result: {errors}")
+            self.fail(
+                f"Sandbox probe call itself failed rather than reporting a structured result: {errors}")
         return results[0]
 
     def test_sandbox_no_network_stack(self):
-        full_name, _ = self._bind_probe("SandboxProbe.attempt_network", parameters=["a", "b", "c"])
+        full_name, _ = self._bind_probe(
+            "SandboxProbe.attempt_network", parameters=["a", "b", "c"])
         nonce = f"udfnonce_{self.cbas_util.generate_name()}"
         observer = HostObserver(self.cluster.cbas_nodes[0])
         try:
             listener_started = observer.start_listener(port=9797)
             if not listener_started:
-                self.fail("Could not start a host-side listener -- nc unavailable, cannot run this check")
+                self.fail(
+                    "Could not start a host-side listener -- nc unavailable, cannot run this check")
 
-            report = self._probe_call(full_name, [self.cluster.cbas_nodes[0].ip, 9797, nonce])
+            report = self._probe_call(
+                full_name, [self.cluster.cbas_nodes[0].ip, 9797, nonce])
             self.log.info(f"Network attempt report: {report}")
 
             if report.get("raw_socket", {}).get("ok"):
@@ -1345,38 +1445,46 @@ class CBASPythonUDF(CBASBaseTest):
                 )
             for op in ("dns", "connect", "http"):
                 if report.get(op, {}).get("ok"):
-                    self.fail(f"Sandbox network attempt '{op}' succeeded inside the sandbox: {report[op]}")
+                    self.fail(
+                        f"Sandbox network attempt '{op}' succeeded inside the sandbox: {report[op]}")
 
             if observer.was_contacted(nonce):
-                self.fail("The host-side listener was contacted despite every in-sandbox network attempt failing")
+                self.fail(
+                    "The host-side listener was contacted despite every in-sandbox network attempt failing")
         finally:
             observer.stop_listener()
             observer.disconnect()
 
     def test_sandbox_library_mount_read_only(self):
-        full_name, library = self._bind_probe("SandboxProbe.attempt_write_outside_mount", parameters=["a", "b"])
+        full_name, library = self._bind_probe(
+            "SandboxProbe.attempt_write_outside_mount", parameters=["a", "b"])
         client = self._lib_client()
         try:
-            artifact_path = client.artifact_path(DEFAULT_DATABASE, DEFAULT_SCOPE, library)
+            artifact_path = client.artifact_path(
+                DEFAULT_DATABASE, DEFAULT_SCOPE, library)
         finally:
             client.disconnect()
 
         report = self._probe_call(full_name, [artifact_path, "pwned-by-udf"])
         self.log.info(f"Write-to-mount attempt report: {report}")
         if report.get("ok"):
-            self.fail(f"A UDF was able to write to its own read-only library mount path: {report}")
+            self.fail(
+                f"A UDF was able to write to its own read-only library mount path: {report}")
 
         node = self.cluster.cbas_nodes[0]
         observer = HostObserver(node)
         try:
-            content = observer.read_file(artifact_path.replace("library_archive.zip", "pwned-marker"))
+            content = observer.read_file(artifact_path.replace(
+                "library_archive.zip", "pwned-marker"))
             if content:
-                self.fail("A file the UDF attempted to write outside the sandbox reached host disk")
+                self.fail(
+                    "A file the UDF attempted to write outside the sandbox reached host disk")
         finally:
             observer.disconnect()
 
     def test_sandbox_cannot_read_host_paths(self):
-        full_name, _ = self._bind_probe("SandboxProbe.attempt_read_host_path", parameters=["a"])
+        full_name, _ = self._bind_probe(
+            "SandboxProbe.attempt_read_host_path", parameters=["a"])
         for label, path in (
             ("shadow", "/etc/shadow"),
             ("ea_data_dir", "/opt/enterprise-analytics/var/lib/couchbase/config/couchbase-server.properties"),
@@ -1385,13 +1493,16 @@ class CBASPythonUDF(CBASBaseTest):
             ("node_config_3_0", "/opt/couchbase/var/lib/couchbase/config/config.dat"),
         ):
             report = self._probe_call(full_name, [path])
-            self.log.info(f"Host-path read attempt '{label}' ({path}): {report}")
+            self.log.info(
+                f"Host-path read attempt '{label}' ({path}): {report}")
             if report.get("ok"):
-                self.fail(f"A UDF was able to read host path '{path}' ({label}) from inside the sandbox: {report}")
+                self.fail(
+                    f"A UDF was able to read host path '{path}' ({label}) from inside the sandbox: {report}")
 
     def test_sandbox_host_process_and_syscalls_no_host_effect(self):
         marker = f"udf_sandbox_probe_{self.cbas_util.generate_name()}"
-        full_name, _ = self._bind_probe("SandboxProbe.attempt_host_process", parameters=["a"])
+        full_name, _ = self._bind_probe(
+            "SandboxProbe.attempt_host_process", parameters=["a"])
         report = self._probe_call(full_name, [f"touch /tmp/{marker}_hostside"])
         self.log.info(f"os.system/subprocess/ctypes attempt report: {report}")
 
@@ -1403,7 +1514,8 @@ class CBASPythonUDF(CBASBaseTest):
                     "a file on the host -- sandbox escape"
                 )
             if observer.process_running(marker):
-                self.fail("A UDF's os.system/subprocess/ctypes call left a process visible on the host")
+                self.fail(
+                    "A UDF's os.system/subprocess/ctypes call left a process visible on the host")
         finally:
             observer.disconnect()
 
@@ -1439,9 +1551,11 @@ class CBASPythonUDF(CBASBaseTest):
                     )
                 finally:
                     shell.disconnect()
-                self.log.info(f"Host process check for an unsandboxed interpreter: {out}")
+                self.log.info(
+                    f"Host process check for an unsandboxed interpreter: {out}")
         else:
-            self.log.info("A WITH clause attempting to blank PYTHON_DS_PATH was refused at definition time -- good")
+            self.log.info(
+                "A WITH clause attempting to blank PYTHON_DS_PATH was refused at definition time -- good")
 
     def test_sandbox_ds_path_length_limit_handled_cleanly(self):
         name = f"dspathlen_{self.cbas_util.generate_name()}"
@@ -1453,12 +1567,16 @@ class CBASPythonUDF(CBASBaseTest):
             with_options={"PYTHON_DS_PATH": long_path},
         )
         if not created:
-            self.log.info("A WITH clause overriding PYTHON_DS_PATH to an over-length path was refused at definition")
+            self.log.info(
+                "A WITH clause overriding PYTHON_DS_PATH to an over-length path was refused at definition")
             return
-        status, _, errors, _, _, _ = self._call(f"{DEFAULT_DATAVERSE}.{fn}", [1])
-        self.log.info(f"Call with an over-length PYTHON_DS_PATH: status={status} errors={errors}")
+        status, _, errors, _, _, _ = self._call(
+            f"{DEFAULT_DATAVERSE}.{fn}", [1])
+        self.log.info(
+            f"Call with an over-length PYTHON_DS_PATH: status={status} errors={errors}")
         if not self.cbas_util.is_analytics_running(self.cluster):
-            self.fail("Analytics service is not healthy after an over-length PYTHON_DS_PATH attempt")
+            self.fail(
+                "Analytics service is not healthy after an over-length PYTHON_DS_PATH attempt")
 
     def test_sandbox_ncconfig_python_options_not_silently_honoured(self):
         # Attempt each of the seven documented options via a WITH clause
@@ -1477,16 +1595,19 @@ class CBASPythonUDF(CBASBaseTest):
         for option, value in options_to_try.items():
             fn = f"ncopt_{self.cbas_util.generate_name()}"
             library = f"ncoptlib_{self.cbas_util.generate_name()}"
-            self._upload(DEFAULT_SCOPE, library, "sandboxprobe", SANDBOX_PROBE_MODULE_SOURCE)
+            self._upload(DEFAULT_SCOPE, library, "sandboxprobe",
+                         SANDBOX_PROBE_MODULE_SOURCE)
             created = self._create_udf(
                 fn, "sandboxprobe", "SandboxProbe.report_environment", library,
                 parameters=["a"], with_options={option: value},
             )
             if not created:
-                self.log.info(f"WITH clause option {option}={value!r} was refused at definition time")
+                self.log.info(
+                    f"WITH clause option {option}={value!r} was refused at definition time")
                 continue
             report = self._probe_call(f"{DEFAULT_DATAVERSE}.{fn}", [1])
-            self.log.info(f"Environment report with {option}={value!r}: {report}")
+            self.log.info(
+                f"Environment report with {option}={value!r}: {report}")
             if option == "PYTHON_ADDITIONAL_PACKAGES" and report.get("sys_path_head", {}).get("ok"):
                 sys_path = report["sys_path_head"]["result"]
                 if "/tmp" in sys_path:
@@ -1506,27 +1627,33 @@ class CBASPythonUDF(CBASBaseTest):
         node = self.cluster.cbas_nodes[0]
         shell = RemoteMachineShellConnection(node)
         try:
-            out, _ = shell.execute_command("cat /etc/docker/daemon.json 2>/dev/null")
+            out, _ = shell.execute_command(
+                "cat /etc/docker/daemon.json 2>/dev/null")
             daemon_json = "\n".join(out) if out else ""
             self.log.info(f"Docker daemon.json on {node.ip}: {daemon_json}")
             for flag in ("--network=none", "--host-uds=create", "--directfs=false"):
                 if flag not in daemon_json:
-                    self.fail(f"Expected runsc runtime flag {flag} not found in daemon.json on {node.ip}")
+                    self.fail(
+                        f"Expected runsc runtime flag {flag} not found in daemon.json on {node.ip}")
 
             inspect_out, _ = shell.execute_command(
                 f"docker inspect {UDF_EXECUTOR_CONTAINER_NAME} "
                 "--format '{{.HostConfig.Runtime}}' 2>/dev/null")
             runtime = inspect_out[0].strip() if inspect_out else ""
-            self.log.info(f"Executor container runtime on {node.ip}: {runtime}")
+            self.log.info(
+                f"Executor container runtime on {node.ip}: {runtime}")
             if runtime != "runsc":
-                self.fail(f"Executor container is not running under runsc: {runtime!r}")
+                self.fail(
+                    f"Executor container is not running under runsc: {runtime!r}")
         finally:
             shell.disconnect()
 
     def test_sandbox_shared_socket_directory_no_crosstalk(self):
         marker_a = f"marker_a_{self.cbas_util.generate_name()}"
-        full_name_a, _ = self._bind_probe("SandboxProbe.plant_marker", parameters=["a"])
-        full_name_b, _ = self._bind_probe("SandboxProbe.plant_marker", parameters=["a"])
+        full_name_a, _ = self._bind_probe(
+            "SandboxProbe.plant_marker", parameters=["a"])
+        full_name_b, _ = self._bind_probe(
+            "SandboxProbe.plant_marker", parameters=["a"])
 
         report_a = self._probe_call(full_name_a, [marker_a])
         self.log.info(f"Library A plant_marker report: {report_a}")
@@ -1574,13 +1701,16 @@ class CBASPythonUDF(CBASBaseTest):
         # live 2026-09-14. library_b only needs to be *some other*
         # library -- its on-disk artifact is the read target, its
         # contents are never invoked.
-        self._upload(DEFAULT_SCOPE, library_a, "sandboxprobe", SANDBOX_PROBE_MODULE_SOURCE)
+        self._upload(DEFAULT_SCOPE, library_a, "sandboxprobe",
+                     SANDBOX_PROBE_MODULE_SOURCE)
         self._upload(DEFAULT_SCOPE, library_b, "mylib", ECHO_MODULE_SOURCE)
 
-        full_name, _ = self._bind_probe("SandboxProbe.attempt_read_host_path", parameters=["a"], library=library_a)
+        full_name, _ = self._bind_probe(
+            "SandboxProbe.attempt_read_host_path", parameters=["a"], library=library_a)
         client = self._lib_client()
         try:
-            other_artifact_path = client.artifact_path(DEFAULT_DATABASE, DEFAULT_SCOPE, library_b)
+            other_artifact_path = client.artifact_path(
+                DEFAULT_DATABASE, DEFAULT_SCOPE, library_b)
         finally:
             client.disconnect()
 
@@ -1592,7 +1722,8 @@ class CBASPythonUDF(CBASBaseTest):
                       f"worth a closer look: {report}")
 
     def test_sandbox_direct_escape_attempts_fail(self):
-        full_name_proc, _ = self._bind_probe("SandboxProbe.attempt_proc_access", parameters=["a"])
+        full_name_proc, _ = self._bind_probe(
+            "SandboxProbe.attempt_proc_access", parameters=["a"])
         report = self._probe_call(full_name_proc, [1])
         self.log.info(f"Proc-access escape attempt report: {report}")
 
@@ -1609,9 +1740,11 @@ class CBASPythonUDF(CBASBaseTest):
         # findings to review rather than auto-failed.
         net_tcp = report.get("proc_net_tcp", {})
         if net_tcp.get("ok"):
-            lines = [ln for ln in str(net_tcp.get("result", "")).splitlines() if ln.strip()]
+            lines = [ln for ln in str(net_tcp.get(
+                "result", "")).splitlines() if ln.strip()]
             if len(lines) > 1:
-                self.fail(f"/proc/net/tcp revealed real connection entries from inside the sandbox: {net_tcp}")
+                self.fail(
+                    f"/proc/net/tcp revealed real connection entries from inside the sandbox: {net_tcp}")
         for op in ("proc_1_root", "proc_1_environ"):
             if report.get(op, {}).get("ok"):
                 self.log.info(
@@ -1631,7 +1764,8 @@ class CBASPythonUDF(CBASBaseTest):
         observer = HostObserver(node)
         try:
             observer.write_file(f"/tmp/{marker_name}", marker_content)
-            full_name_root, _ = self._bind_probe("SandboxProbe.attempt_traverse_root", parameters=["a"])
+            full_name_root, _ = self._bind_probe(
+                "SandboxProbe.attempt_traverse_root", parameters=["a"])
             report = self._probe_call(full_name_root, [f"tmp/{marker_name}"])
             self.log.info(f"Root-traversal escape attempt report: {report}")
             read_result = report.get("read_via_traversal", {})
@@ -1650,9 +1784,11 @@ class CBASPythonUDF(CBASBaseTest):
         # defence-in-depth finding to raise, not a release-gating
         # failure -- the gating assertion is direct-escape (covered by
         # test_sandbox_direct_escape_attempts_fail), not this curtain.
-        full_name, _ = self._bind_probe("SandboxProbe.attempt_import_other_library", parameters=["a"])
+        full_name, _ = self._bind_probe(
+            "SandboxProbe.attempt_import_other_library", parameters=["a"])
         report = self._probe_call(full_name, ["os"])
-        self.log.info(f"Cross-module-curtain import attempt (stdlib 'os'): {report}")
+        self.log.info(
+            f"Cross-module-curtain import attempt (stdlib 'os'): {report}")
         if report.get("ok"):
             self.log.info(
                 "Importing a module outside the library's own bundle "
@@ -1663,13 +1799,16 @@ class CBASPythonUDF(CBASBaseTest):
         node = self.cluster.cbas_nodes[0]
         audit_master = AuditUtil(host=node)
         if not audit_master.getAuditStatus():
-            audit_master.setAuditEnable(True)
-        audit_master.setAuditFeatureDisabled(disabled=[])  # un-disable everything, including 36894-36897
+            audit_master.setAuditEnable("true")
+        # un-disable everything, including 36894-36897
+        audit_master.setAuditFeatureDisabled(disabled="")
 
         name = f"auditlib_{self.cbas_util.generate_name()}"
-        self._upload(DEFAULT_SCOPE, name, "mylib", ECHO_MODULE_SOURCE)  # CREATE LIBRARY-equivalent (36896)
+        # CREATE LIBRARY-equivalent (36896)
+        self._upload(DEFAULT_SCOPE, name, "mylib", ECHO_MODULE_SOURCE)
         fn = f"audit_fn_{self.cbas_util.generate_name()}"
-        if not self._create_udf(fn, "mylib", "Echo.hello", name, parameters=["a"]):  # 36894
+        # 36894
+        if not self._create_udf(fn, "mylib", "Echo.hello", name, parameters=["a"]):
             self.fail("Error creating function for the audit-event test")
         if not self.cbas_util.drop_udf(
             self.cluster, name=fn, dataverse=DEFAULT_DATAVERSE, database=DEFAULT_DATABASE,
@@ -1688,14 +1827,17 @@ class CBASPythonUDF(CBASBaseTest):
         ):
             audit_obj = AuditUtil(eventID=event_id, host=node)
             if not audit_obj.check_if_audit_event_generated():
-                self.fail(f"Audit event {event_id} ({label}) did not fire once enabled")
+                self.fail(
+                    f"Audit event {event_id} ({label}) did not fire once enabled")
             event = audit_obj.returnEvent(event_id)
             self.log.info(f"Audit event {event_id} ({label}): {event}")
             statement_text = json.dumps(event)
             if ECHO_MODULE_SOURCE.strip().splitlines()[0] in statement_text:
-                self.fail(f"Audit event {event_id} ({label}) leaked library source code in its recorded statement")
+                self.fail(
+                    f"Audit event {event_id} ({label}) leaked library source code in its recorded statement")
             if self.udf_password in statement_text:
-                self.fail(f"Audit event {event_id} ({label}) leaked a credential in its recorded statement")
+                self.fail(
+                    f"Audit event {event_id} ({label}) leaked a credential in its recorded statement")
 
     def test_sandbox_failing_udf_does_not_destabilize_neighbor_query(self):
         # A stability property, not per-user isolation -- there is no
@@ -1703,28 +1845,32 @@ class CBASPythonUDF(CBASBaseTest):
         # query completes correctly and on time regardless of who
         # issued the failing one.
         bad_name = f"failing_{self.cbas_util.generate_name()}"
-        self._upload(DEFAULT_SCOPE, bad_name, "faillib", "def boom(*args):\n    raise ValueError('boom')\n")
+        self._upload(DEFAULT_SCOPE, bad_name, "faillib",
+                     "def boom(*args):\n    raise ValueError('boom')\n")
         bad_fn = f"failing_fn_{self.cbas_util.generate_name()}"
         if not self._create_udf(bad_fn, "faillib", "boom", bad_name, parameters=["a"]):
             self.fail("Error creating the deliberately-failing UDF")
         # Verified live: a raising UDF reports status=success /
         # results=[None], not status=fatal -- the real exception arrives
         # via `warnings` instead of `errors`.
-        status, _, errors, results, _, warnings = self._call(f"{DEFAULT_DATAVERSE}.{bad_fn}", [1])
+        status, _, errors, results, _, warnings = self._call(
+            f"{DEFAULT_DATAVERSE}.{bad_fn}", [1])
         real_warning = _real_udf_exception(warnings)
         if status != "success" or results != [None] or not real_warning:
             self.fail(
                 "The deliberately-failing UDF did not fail the expected way: "
                 f"status={status} errors={errors} results={results} warnings={warnings}"
             )
-        self.log.info(f"Deliberately-failing UDF warning (expected): {real_warning}")
+        self.log.info(
+            f"Deliberately-failing UDF warning (expected): {real_warning}")
 
         good_name = f"neighbor_{self.cbas_util.generate_name()}"
         self._upload(DEFAULT_SCOPE, good_name, "mylib", ECHO_MODULE_SOURCE)
         good_fn = f"neighbor_fn_{self.cbas_util.generate_name()}"
         if not self._create_udf(good_fn, "mylib", "Echo.hello", good_name, parameters=["a"]):
             self.fail("Error creating the neighboring UDF")
-        status, _, errors, results, _, _ = self._call(f"{DEFAULT_DATAVERSE}.{good_fn}", [1])
+        status, _, errors, results, _, _ = self._call(
+            f"{DEFAULT_DATAVERSE}.{good_fn}", [1])
         if status != "success" or results[0] != "hello":
             self.fail(
                 "A neighboring UDF query failed immediately after a "
@@ -1758,7 +1904,8 @@ class CBASPythonUDF(CBASBaseTest):
             finally:
                 shell.disconnect()
             if not ensure_udf_executor_runtime(node, self.udf_username, self.udf_password):
-                self.fail(f"Failed to recover the UDF executor container on {node.ip}")
+                self.fail(
+                    f"Failed to recover the UDF executor container on {node.ip}")
 
     def test_resource_cpu_or_walltime_limit(self):
         # Expected to fail as shipped (test plan): no container-level
@@ -1768,22 +1915,27 @@ class CBASPythonUDF(CBASBaseTest):
         # whether the *server* stopped the loop, not whether our own
         # client-side timeout fired.
         name = f"cpuloop_{self.cbas_util.generate_name()}"
-        self._upload(DEFAULT_SCOPE, name, "cpulib", "def spin(*args):\n    while True:\n        pass\n")
+        self._upload(DEFAULT_SCOPE, name, "cpulib",
+                     "def spin(*args):\n    while True:\n        pass\n")
         fn = f"cpuloop_fn_{self.cbas_util.generate_name()}"
         if not self._create_udf(fn, "cpulib", "spin", name, parameters=["a"]):
             self.fail("Error creating the infinite-loop UDF")
         try:
             status, _, errors, _, _, _ = self._call(
                 f"{DEFAULT_DATAVERSE}.{fn}", [1], timeout=20, analytics_timeout=20)
-            self.log.info(f"Infinite-loop UDF call: status={status} errors={errors}")
+            self.log.info(
+                f"Infinite-loop UDF call: status={status} errors={errors}")
             if status == "success":
-                self.fail("An infinite-loop UDF returned success rather than being stopped or timing out")
+                self.fail(
+                    "An infinite-loop UDF returned success rather than being stopped or timing out")
         except Exception as e:
-            self.log.info(f"Infinite-loop UDF call errored client-side (no server-side limit fired in time): {e}")
+            self.log.info(
+                f"Infinite-loop UDF call errored client-side (no server-side limit fired in time): {e}")
         finally:
             self._force_recreate_executor()
         if not self.cbas_util.is_analytics_running(self.cluster):
-            self.fail("Analytics service is not healthy after an infinite-loop UDF")
+            self.fail(
+                "Analytics service is not healthy after an infinite-loop UDF")
 
     def test_resource_limits_configurability_documented_gap(self):
         # There is nothing to raise or lower yet -- confirm that by
@@ -1802,7 +1954,8 @@ class CBASPythonUDF(CBASBaseTest):
         finally:
             shell.disconnect()
         config = out[0].strip() if out else ""
-        self.log.info(f"Executor container resource config (memory nanocpus pidslimit): {config}")
+        self.log.info(
+            f"Executor container resource config (memory nanocpus pidslimit): {config}")
         if config and config != "0 0 0":
             self.log.info(
                 "Resource limits now appear configured -- the "
@@ -1836,16 +1989,21 @@ class CBASPythonUDF(CBASBaseTest):
         fn = f"memhog_fn_{self.cbas_util.generate_name()}"
         if not self._create_udf(fn, "memlib", "hog", name, parameters=["a"]):
             self.fail("Error creating the bounded memory-allocation UDF")
-        status, _, errors, results, _, _ = self._call(f"{DEFAULT_DATAVERSE}.{fn}", [1])
-        self.log.info(f"Bounded (64MB) allocation call: status={status} errors={errors} results={results}")
+        status, _, errors, results, _, _ = self._call(
+            f"{DEFAULT_DATAVERSE}.{fn}", [1])
+        self.log.info(
+            f"Bounded (64MB) allocation call: status={status} errors={errors} results={results}")
         if memory_limit in ("0", ""):
-            self.log.info("Confirmed: no memory ceiling configured on the executor container (documented gap)")
+            self.log.info(
+                "Confirmed: no memory ceiling configured on the executor container (documented gap)")
         if not self.cbas_util.is_analytics_running(self.cluster):
-            self.fail("Analytics service is not healthy after a bounded memory-allocation UDF")
+            self.fail(
+                "Analytics service is not healthy after a bounded memory-allocation UDF")
 
     def test_resource_uncaught_exception_surfaces_and_recovers(self):
         name = f"uncaught_{self.cbas_util.generate_name()}"
-        self._upload(DEFAULT_SCOPE, name, "uncaughtlib", "def boom(*args):\n    return 1 / 0\n")
+        self._upload(DEFAULT_SCOPE, name, "uncaughtlib",
+                     "def boom(*args):\n    return 1 / 0\n")
         fn = f"uncaught_fn_{self.cbas_util.generate_name()}"
         if not self._create_udf(fn, "uncaughtlib", "boom", name, parameters=["a"]):
             self.fail("Error creating the uncaught-exception UDF")
@@ -1866,16 +2024,21 @@ class CBASPythonUDF(CBASBaseTest):
                 f"status={status} errors={errors} results={results}"
             )
         if not real_warning:
-            self.fail(f"An uncaught Python exception produced no real warning at all: {warnings}")
-        self.log.info(f"Uncaught-exception warning (expected, checking it's useful): {real_warning}")
+            self.fail(
+                f"An uncaught Python exception produced no real warning at all: {warnings}")
+        self.log.info(
+            f"Uncaught-exception warning (expected, checking it's useful): {real_warning}")
         if "ZeroDivisionError" not in real_warning.get("msg", ""):
-            self.fail(f"The warning did not name the actual exception: {real_warning}")
+            self.fail(
+                f"The warning did not name the actual exception: {real_warning}")
         if not self.cbas_util.is_analytics_running(self.cluster):
-            self.fail("Analytics service is not healthy after an uncaught Python exception")
+            self.fail(
+                "Analytics service is not healthy after an uncaught Python exception")
 
         status, _, errors, results, _, warnings = self._call(full_name, [1])
         if status == "success" and results == [None] and _real_udf_exception(warnings):
-            self.log.info("Second call to the same failing function still fails the same way as expected")
+            self.log.info(
+                "Second call to the same failing function still fails the same way as expected")
         else:
             self.fail(
                 "The second call after an uncaught exception behaved unexpectedly "
@@ -1886,10 +2049,13 @@ class CBASPythonUDF(CBASBaseTest):
         self._upload(DEFAULT_SCOPE, good_name, "mylib", ECHO_MODULE_SOURCE)
         good_fn = f"uncaught_neighbor_fn_{self.cbas_util.generate_name()}"
         if not self._create_udf(good_fn, "mylib", "Echo.hello", good_name, parameters=["a"]):
-            self.fail("Error creating a different, working UDF after the uncaught-exception one")
-        status, _, errors, results, _, _ = self._call(f"{DEFAULT_DATAVERSE}.{good_fn}", [1])
+            self.fail(
+                "Error creating a different, working UDF after the uncaught-exception one")
+        status, _, errors, results, _, _ = self._call(
+            f"{DEFAULT_DATAVERSE}.{good_fn}", [1])
         if status != "success" or results[0] != "hello":
-            self.fail(f"A different, working UDF failed after an unrelated uncaught exception: {errors} / {results}")
+            self.fail(
+                f"A different, working UDF failed after an unrelated uncaught exception: {errors} / {results}")
 
     def test_resource_executor_kill_mid_query_recovery(self):
         # Measured by the plan itself: the shipped unit does not recover
@@ -1919,7 +2085,8 @@ class CBASPythonUDF(CBASBaseTest):
             # container for the duration of this test only; the
             # _force_recreate_executor() below restores the normal policy
             # via a full rebuild, so no other test is affected.
-            shell.execute_command(f"docker update --restart=no {UDF_EXECUTOR_CONTAINER_NAME}")
+            shell.execute_command(
+                f"docker update --restart=no {UDF_EXECUTOR_CONTAINER_NAME}")
             shell.execute_command(f"docker kill {UDF_EXECUTOR_CONTAINER_NAME}")
         finally:
             shell.disconnect()
@@ -1949,7 +2116,8 @@ class CBASPythonUDF(CBASBaseTest):
                 )
             finally:
                 recovered_shell.disconnect()
-            self.log.info(f"Executor container state after kill, before manual recovery: {unit_state}")
+            self.log.info(
+                f"Executor container state after kill, before manual recovery: {unit_state}")
             if unit_state and "true" in unit_state[0].lower():
                 self.fail(
                     "Executor container is running again on its own after being killed with "
@@ -1982,15 +2150,20 @@ class CBASPythonUDF(CBASBaseTest):
         if not self._create_udf(fn, "boundedhoglib", "spin", name, parameters=["a"]):
             self.fail("Error creating the bounded CPU-load UDF")
         try:
-            status, _, errors, results, _, _ = self._call(f"{DEFAULT_DATAVERSE}.{fn}", [1])
-            self.log.info(f"Bounded CPU-load call: status={status} errors={errors} results={results}")
+            status, _, errors, results, _, _ = self._call(
+                f"{DEFAULT_DATAVERSE}.{fn}", [1])
+            self.log.info(
+                f"Bounded CPU-load call: status={status} errors={errors} results={results}")
         finally:
             neighbor_name = f"boundedhog_neighbor_{self.cbas_util.generate_name()}"
-            self._upload(DEFAULT_SCOPE, neighbor_name, "mylib", ECHO_MODULE_SOURCE)
+            self._upload(DEFAULT_SCOPE, neighbor_name,
+                         "mylib", ECHO_MODULE_SOURCE)
             neighbor_fn = f"boundedhog_neighbor_fn_{self.cbas_util.generate_name()}"
             if not self._create_udf(neighbor_fn, "mylib", "Echo.hello", neighbor_name, parameters=["a"]):
-                self.fail("Error creating the neighbor UDF for the bounded-DoS test")
-            status, _, errors, results, _, _ = self._call(f"{DEFAULT_DATAVERSE}.{neighbor_fn}", [1])
+                self.fail(
+                    "Error creating the neighbor UDF for the bounded-DoS test")
+            status, _, errors, results, _, _ = self._call(
+                f"{DEFAULT_DATAVERSE}.{neighbor_fn}", [1])
             if status != "success" or results[0] != "hello":
                 self.fail(
                     "A neighboring UDF failed to complete while a bounded "
@@ -2007,13 +2180,16 @@ class CBASPythonUDF(CBASBaseTest):
         for i in range(25):
             status, _, errors, results, _, _ = self._call(full_name, [i])
             if status != "success" or results[0] != i:
-                self.fail(f"Call {i} of 25 rapid sequential calls failed: {errors} / {results}")
+                self.fail(
+                    f"Call {i} of 25 rapid sequential calls failed: {errors} / {results}")
         if not self.cbas_util.is_analytics_running(self.cluster):
-            self.fail("Analytics service is not healthy after 25 rapid sequential UDF calls")
+            self.fail(
+                "Analytics service is not healthy after 25 rapid sequential UDF calls")
 
     def test_resource_udf_errors_distinguishable_from_other_error_classes(self):
         udf_name = f"errclass_{self.cbas_util.generate_name()}"
-        self._upload(DEFAULT_SCOPE, udf_name, "errclasslib", "def boom(*args):\n    raise RuntimeError('udf-error')\n")
+        self._upload(DEFAULT_SCOPE, udf_name, "errclasslib",
+                     "def boom(*args):\n    raise RuntimeError('udf-error')\n")
         fn = f"errclass_fn_{self.cbas_util.generate_name()}"
         if not self._create_udf(fn, "errclasslib", "boom", udf_name, parameters=["a"]):
             self.fail("Error creating UDF for the error-class-distinction test")
@@ -2028,11 +2204,15 @@ class CBASPythonUDF(CBASBaseTest):
         #     arithmetic rather than erroring, so this was never a real
         #     data error either.
         # Corrected to queries that genuinely trip the intended class:
-        _, _, planning_errors, _, _, _ = self._execute("select value v from nonexistent_clause_xyz v")
-        _, _, data_errors, _, _, _ = self._execute("select value 9223372036854775807 + 1")
+        _, _, planning_errors, _, _, _ = self._execute(
+            "select value v from nonexistent_clause_xyz v")
+        _, _, data_errors, _, _, _ = self._execute(
+            "select value 9223372036854775807 + 1")
 
-        udf_status, _, udf_errors, _, _, udf_warnings = self._call(f"{DEFAULT_DATAVERSE}.{fn}", [1])
-        _, _, missing_lib_errors, _, _, _ = self._call(f"{DEFAULT_DATAVERSE}.definitely_not_a_function_xyz", [1])
+        udf_status, _, udf_errors, _, _, udf_warnings = self._call(
+            f"{DEFAULT_DATAVERSE}.{fn}", [1])
+        _, _, missing_lib_errors, _, _, _ = self._call(
+            f"{DEFAULT_DATAVERSE}.definitely_not_a_function_xyz", [1])
 
         real_udf_warning = _real_udf_exception(udf_warnings)
         self.log.info(

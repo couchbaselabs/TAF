@@ -54,10 +54,12 @@ class EAUDFLibraryClient:
         """
         cmd = f"curl -s -u {self.username}:{self.password} http://localhost:8091/nodes/self"
         output, _ = self.shell.execute_command(
-            cmd + " | python3 -c \"import json,sys; print(json.load(sys.stdin)['nodeUUID'][:8])\""
+            cmd +
+            " | python3 -c \"import json,sys; print(json.load(sys.stdin)['nodeUUID'][:8])\""
         )
         if not output:
-            self.log.error(f"Could not resolve the current node UUID on {self.node.ip}")
+            self.log.error(
+                f"Could not resolve the current node UUID on {self.node.ip}")
             return None
         node_id = output[0].strip()
         # Both the install root and the socket suffix track the product
@@ -73,9 +75,10 @@ class EAUDFLibraryClient:
                           ("/opt/couchbase", "_oi_lib.sock"),
                           ("/opt/couchbase", "_ea_lib.sock"),
                           ("/opt/enterprise-analytics", "_ea_lib.sock"),
-                      )]
+        )]
         for sock in candidates:
-            exists, _ = self.shell.execute_command(f"test -S {sock} && echo present")
+            exists, _ = self.shell.execute_command(
+                f"test -S {sock} && echo present")
             if exists and "present" in exists[0]:
                 return sock
         self.log.error(
@@ -95,7 +98,8 @@ class EAUDFLibraryClient:
 
         remote_path = f"/tmp/{local_pyz_path.rsplit('/', 1)[-1]}"
         if not self.shell.copy_file_local_to_remote(local_pyz_path, remote_path):
-            self.log.error(f"Failed to copy {local_pyz_path} to {self.node.ip}:{remote_path}")
+            self.log.error(
+                f"Failed to copy {local_pyz_path} to {self.node.ip}:{remote_path}")
             return False, None, None
 
         user = username or self.username
@@ -118,7 +122,8 @@ class EAUDFLibraryClient:
         body = "\n".join(output[:-1])
         success = http_status == "200"
         if not success:
-            self.log.error(f"Library upload to {self.node.ip} returned {http_status}: {body}")
+            self.log.error(
+                f"Library upload to {self.node.ip} returned {http_status}: {body}")
         return success, http_status, body
 
     def list_libraries(self, scope=None):
@@ -205,12 +210,14 @@ class EAUDFLibraryClient:
         remote_path = self.artifact_path(database, scope, name)
         if remote_path is None:
             return False, None
-        output, _ = self.shell.execute_command(f"test -f {remote_path} && md5sum {remote_path}")
+        output, _ = self.shell.execute_command(
+            f"test -f {remote_path} && md5sum {remote_path}")
         if not output:
             return False, None
         md5 = output[0].split()[0].strip()
         if expected_md5 is not None and md5 != expected_md5:
-            self.log.error(f"Artifact md5 mismatch on {self.node.ip}: expected {expected_md5}, got {md5}")
+            self.log.error(
+                f"Artifact md5 mismatch on {self.node.ip}: expected {expected_md5}, got {md5}")
         return True, md5
 
 
@@ -230,7 +237,8 @@ def assert_library_on_every_node(
     for node in cbas_nodes:
         client = EAUDFLibraryClient(node, username, password)
         try:
-            results[node.ip] = client.artifact_present(database, scope, name, expected_md5)
+            results[node.ip] = client.artifact_present(
+                database, scope, name, expected_md5)
         finally:
             client.disconnect()
     return results
@@ -259,6 +267,33 @@ def _resolve_cbas_data_dir(shell, server, username, password, log):
             "{0}".format(server.ip))
         return None
     return output[0].strip()
+
+
+def remove_udf_executor_runtime(server):
+    """
+    Remove the executor container started by ensure_udf_executor_runtime.
+
+    The container is bind-mounted onto the node's analytics data dir and
+    restarts automatically, so leaving it behind makes Docker recreate that
+    directory as root:root when a later job reinstalls Couchbase, which
+    crashes the indexer ("mkdir .../data/@2i: permission denied").
+    Best effort: never raises.
+    """
+    log = logger.get("test")
+    shell = None
+    try:
+        shell = RemoteMachineShellConnection(server)
+        shell.execute_command(
+            "docker rm -f {0} 2>/dev/null; "
+            "rm -f /var/run/udf-sockets/pyudf.socket "
+            "/var/run/udf-sockets/pyudf.socket.lock".format(
+                UDF_EXECUTOR_CONTAINER_NAME))
+    except Exception as e:
+        log.warning("Could not remove the UDF executor container on "
+                    "{0}: {1}".format(server.ip, e))
+    finally:
+        if shell:
+            shell.disconnect()
 
 
 def ensure_udf_executor_runtime(server, username="Administrator", password="password"):
@@ -319,6 +354,23 @@ def ensure_udf_executor_runtime(server, username="Administrator", password="pass
 
     shell = RemoteMachineShellConnection(server)
     try:
+        # gVisor (runsc) needs pidfd_open(2), added in Linux 5.3. On older
+        # kernels (e.g. Debian 10's 4.19) the container is created but can
+        # never start ("cannot open pidfd ... function not implemented").
+        kernel_out, _ = shell.execute_command("uname -r")
+        kernel = kernel_out[0].strip() if kernel_out else ""
+        try:
+            kernel_ver = tuple(
+                int(x) for x in kernel.split("-")[0].split(".")[:2])
+        except ValueError:
+            kernel_ver = None
+        if kernel_ver is not None and kernel_ver < (5, 3):
+            log.error(
+                "Kernel {0} on {1} is older than 5.3, which gVisor "
+                "requires (pidfd_open); use a newer node (Debian 11+)"
+                .format(kernel, server.ip))
+            return False
+
         # Python UDF testing targets Operational Insights 3.0.0+ only (the
         # product rename from Enterprise Analytics), so this always installs
         # under /opt/couchbase and always needs the OI sidecar image.
@@ -402,7 +454,20 @@ def ensure_udf_executor_runtime(server, username="Administrator", password="pass
         docker_present, _ = shell.execute_command(
             "command -v docker >/dev/null 2>&1 && echo present")
         if not docker_present or "present" not in docker_present[0]:
-            shell.execute_command("apt-get update -qq")
+            # apt verifies repo signatures as the unprivileged _apt user,
+            # which needs a world-writable sticky /tmp. Some pool nodes
+            # have /tmp as 0755, which makes `apt-get update` fail with
+            # "Couldn't create temporary file /tmp/apt.conf.* for passing
+            # config to apt-key" and leaves docker.io uninstallable.
+            shell.execute_command("chmod 1777 /tmp")
+            update_out, update_err = shell.execute_command(
+                "apt-get update -qq 2>&1")
+            if update_err or any(
+                    line.startswith(("Err:", "E:", "W: GPG error"))
+                    or "GPG error" in line for line in (update_out or [])):
+                log.warning("apt-get update reported problems on {0}: "
+                            "{1}".format(server.ip,
+                                         " | ".join(update_out or update_err)))
 
             pick_version_script = (
                 "import re, subprocess, sys\n"
@@ -440,12 +505,17 @@ def ensure_udf_executor_runtime(server, username="Administrator", password="pass
                 pkg_versions[pkg] = ver_out[0].strip() if ver_out else ""
             shell.execute_command("rm -f /tmp/pick_apt_ver.py")
 
+            # Only install packages apt actually knows about: buster has
+            # no standalone `containerd` (docker.io bundles it), so naming
+            # it would abort the whole install with "Unable to locate
+            # package". docker.io is always requested, even unpinned.
             install_targets = " ".join(
                 "{0}={1}".format(pkg, ver) if ver else pkg
-                for pkg, ver in pkg_versions.items())
-            shell.execute_command(
+                for pkg, ver in pkg_versions.items()
+                if ver or pkg == "docker.io")
+            install_out, _ = shell.execute_command(
                 "DEBIAN_FRONTEND=noninteractive apt-get install -y "
-                "--fix-missing {0}".format(install_targets))
+                "--fix-missing {0} 2>&1 | tail -n 20".format(install_targets))
             shell.execute_command(
                 "systemctl enable --now docker")
             shell.execute_command(
@@ -455,7 +525,9 @@ def ensure_udf_executor_runtime(server, username="Administrator", password="pass
                 "command -v docker >/dev/null 2>&1 && echo present")
             if not docker_installed or "present" not in docker_installed[0]:
                 log.error(
-                    "Could not install Docker on {0}".format(server.ip))
+                    "Could not install Docker on {0}. apt-get install "
+                    "output: {1}".format(
+                        server.ip, " | ".join(install_out or [])))
                 return False
 
         # 1. The real gVisor binary (checksum-verified download).
@@ -520,7 +592,7 @@ def ensure_udf_executor_runtime(server, username="Administrator", password="pass
                 "chmod -R 0755 {runsc} {dir}/gvisor-bin && "
                 "rm -rf /tmp/gvisor.tar.bz2 /tmp/gvisor.tar.bz2.sha512 "
                 "/tmp/gvisor_extract".format(dir=runsc_dir,
-                                              runsc=runsc_path))
+                                             runsc=runsc_path))
 
             runsc_installed, _ = shell.execute_command(
                 "test -x {0} && echo present".format(runsc_path))
@@ -604,7 +676,8 @@ def ensure_udf_executor_runtime(server, username="Administrator", password="pass
             "mkdir -p {0} && chown {1}:{2} {0}".format(
                 socket_dir, couchbase_uid, couchbase_gid))
 
-        shell.execute_command("docker pull {0}".format(image))
+        pull_out, _ = shell.execute_command(
+            "docker pull {0} 2>&1 | tail -n 5".format(image))
         run_cmd = (
             "docker run -d --name {name} --restart unless-stopped "
             "--runtime=runsc --user {uid}:{gid} "
@@ -612,8 +685,8 @@ def ensure_udf_executor_runtime(server, username="Administrator", password="pass
             "-v {apps}:{apps}:ro "
             "{image}"
         ).format(name=container_name, uid=couchbase_uid, gid=couchbase_gid,
-                  apps=applications_dir, image=image)
-        shell.execute_command(run_cmd)
+                 apps=applications_dir, image=image)
+        run_out, _ = shell.execute_command(run_cmd + " 2>&1")
 
         # `docker run -d` returns once the container is *created*, not once
         # the executor inside it has bound its socket -- measured at ~0.5s
@@ -631,11 +704,22 @@ def ensure_udf_executor_runtime(server, username="Administrator", password="pass
             # of which the container's own output names outright.
             container_log, _ = shell.execute_command(
                 "docker logs --tail 20 {0} 2>&1".format(container_name))
+            # A container stuck in "Created" never started; the reason
+            # (e.g. runsc rejecting the sandbox) is in `docker run`'s own
+            # output and the recorded State.Error, not in the logs.
+            state, _ = shell.execute_command(
+                "docker inspect -f 'status={{{{.State.Status}}}} "
+                "error={{{{.State.Error}}}}' {0} 2>&1".format(
+                    container_name))
             log.error(
                 "UDF executor container started but its socket never "
                 "appeared with the right ownership on {0}; last container "
-                "output: {1}".format(
-                    server.ip, "\n".join(container_log or ["<none>"])))
+                "output: {1}; container state: {2}; docker run output: "
+                "{3}; docker pull output: {4}".format(
+                    server.ip, "\n".join(container_log or ["<none>"]),
+                    " ".join(state or ["<none>"]),
+                    " | ".join(run_out or ["<none>"]),
+                    " | ".join(pull_out or ["<none>"])))
             return False
         log.info(
             "Provisioned the UDF executor container on {0}".format(
