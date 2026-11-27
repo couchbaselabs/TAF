@@ -460,7 +460,7 @@ class CBASDatasetsAndCollections(CBASBaseTest):
             enabled_from_KV=False,
             name_length=self.input.param('name_length', 30),
             fixed_length=self.input.param('fixed_length', False),
-            exclude_bucket=[], exclude_scope=[],
+            exclude_bucket=[], exclude_scope=["_system"],
             exclude_collection=exclude_collections, no_of_objs=1)
         dataset = self.cbas_util.list_all_dataset_objs()[0]
         # Negative scenario
@@ -678,6 +678,7 @@ class CBASDatasetsAndCollections(CBASBaseTest):
         self.cbas_util.create_dataset_obj(
             self.cluster, self.bucket_util,
             bucket_cardinality=bucket_cardinality, enabled_from_KV=True,
+            exclude_scope=["_system"],
             exclude_collection=exclude_collections, no_of_objs=1)
         dataset = self.cbas_util.list_all_dataset_objs()[0]
         if self.input.param('create_dataverse', False) and \
@@ -797,6 +798,7 @@ class CBASDatasetsAndCollections(CBASBaseTest):
         self.cbas_util.create_dataset_obj(
             self.cluster, self.bucket_util,
             bucket_cardinality=bucket_cardinality, enabled_from_KV=True,
+            exclude_scope=["_system"],
             exclude_collection=exclude_collections, no_of_objs=1)
         dataset = self.cbas_util.list_all_dataset_objs()[0]
         if self.input.param('enable_analytics', True):
@@ -945,7 +947,7 @@ class CBASDatasetsAndCollections(CBASBaseTest):
         self.cbas_util.create_dataset_obj(
             self.cluster, self.bucket_util, dataset_cardinality=3,
             bucket_cardinality=3, enabled_from_KV=False, name_length=30,
-            fixed_length=False, exclude_bucket=[], exclude_scope=[],
+            fixed_length=False, exclude_bucket=[], exclude_scope=["_system"],
             exclude_collection=[], no_of_objs=1)
         ds_obj = self.cbas_util.list_all_dataset_objs()[0]
         if not self.cbas_util.create_dataset(
@@ -1080,7 +1082,7 @@ class CBASDatasetsAndCollections(CBASBaseTest):
         self.cbas_util.create_dataset_obj(
             self.cluster, self.bucket_util, dataset_cardinality=3,
             bucket_cardinality=3, enabled_from_KV=False, name_length=30,
-            fixed_length=False, exclude_bucket=[], exclude_scope=[],
+            fixed_length=False, exclude_bucket=[], exclude_scope=["_system"],
             exclude_collection=[], no_of_objs=2)
         dataset_objs = self.cbas_util.list_all_dataset_objs()
         for dataset in dataset_objs:
@@ -1144,7 +1146,7 @@ class CBASDatasetsAndCollections(CBASBaseTest):
         self.cbas_util.create_dataset_obj(
             self.cluster, self.bucket_util, dataset_cardinality=3,
             bucket_cardinality=3, enabled_from_KV=False, name_length=30,
-            fixed_length=False, exclude_bucket=[], exclude_scope=[],
+            fixed_length=False, exclude_bucket=[], exclude_scope=["_system"],
             exclude_collection=[], no_of_objs=1)
         ds_obj = self.cbas_util.list_all_dataset_objs()[0]
         if not self.cbas_util.create_dataset(
@@ -1672,7 +1674,9 @@ class CBASDatasetsAndCollections(CBASBaseTest):
         if not self.cbas_util.wait_for_ingestion_all_datasets(
             self.cluster, self.bucket_util, timeout=1200):
             self.fail("Failed to ingest data into datasets")
-        selected_dataset = random.choice(dataset_objs)
+        # Ignore _system scope, its collections cannot be dropped
+        selected_dataset = random.choice(
+            [ds for ds in dataset_objs if ds.kv_scope.name != "_system"])
         collections = self.bucket_util.get_active_collections(
             selected_dataset.kv_bucket, selected_dataset.kv_scope.name, True)
         collections.remove(selected_dataset.kv_collection.name)
