@@ -233,6 +233,29 @@ class AWSProvider(CloudProviderInterface):
             kwargs["KeyMarker"] = response.get("NextKeyMarker")
             kwargs["VersionIdMarker"] = response.get("NextVersionIdMarker")
 
+    def delete_noncurrent_versions(self, archive_uri, repo_name,
+                                   relative_path):
+        """Delete every noncurrent version of an object, as a
+        NoncurrentVersionExpiration lifecycle rule would.
+
+        Return (versions deleted, [errors]); a WORM-locked version fails.
+        """
+        location = self._parse_location(archive_uri)
+        key = self._object_path(location["prefix"], repo_name, relative_path)
+        deleted, errors = 0, []
+        for version in self.list_object_versions(archive_uri, repo_name,
+                                                 relative_path):
+            if version["is_latest"]:
+                continue
+            try:
+                self._client().delete_object(
+                    Bucket=location["bucket"], Key=key,
+                    VersionId=version["version_id"])
+                deleted += 1
+            except ClientError as error:
+                errors.append(f"{version['version_id']}: {error}")
+        return deleted, errors
+
     def _build_kms_client(self):
         return boto3.client(
             "kms",

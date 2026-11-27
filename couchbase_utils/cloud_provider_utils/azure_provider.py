@@ -366,3 +366,25 @@ class AzureProvider(CloudProviderInterface):
                     "delete_marker": False,
                 })
         return versions
+
+    def delete_noncurrent_versions(self, archive_uri, repo_name,
+                                   relative_path):
+        """Delete every noncurrent version of an object, as a
+        NoncurrentVersionExpiration lifecycle rule would.
+
+        Return (versions deleted, [errors]); a WORM-locked version fails.
+        """
+        location = self._parse_location(archive_uri)
+        key = self._object_path(location["prefix"], repo_name, relative_path)
+        blob_client = self._blob_client(location["bucket"], key)
+        deleted, errors = 0, []
+        for version in self.list_object_versions(archive_uri, repo_name,
+                                                 relative_path):
+            if version["is_latest"]:
+                continue
+            try:
+                blob_client.delete_blob(version_id=version["version_id"])
+                deleted += 1
+            except Exception as error:
+                errors.append(f"{version['version_id']}: {error}")
+        return deleted, errors

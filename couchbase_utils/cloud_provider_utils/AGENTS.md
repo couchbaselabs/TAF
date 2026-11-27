@@ -70,6 +70,7 @@ Each provider:
 | `attempt_overwrite(archive_uri, repo_name, relative_path, content="tampered")` | `(succeeded: bool, message: str)` |
 | `delete_object(archive_uri, repo_name, relative_path)` | `(succeeded: bool, message: str)` |
 | `list_object_versions(archive_uri, repo_name, relative_path)` | `[{version_id, is_latest, delete_marker}, ...]` |
+| `delete_noncurrent_versions(archive_uri, repo_name, relative_path)` | Delete every non-latest version, as a NoncurrentVersionExpiration lifecycle rule would; `(deleted, [errors])`, a WORM-locked version is an error |
 
 Every method takes `archive_uri` (e.g. `s3://bucket/prefix`) **per call** rather than storing it on `self` — same convention as `cleanup_for_bkrs(location)`, since one provider instance is reused across archive locations in a run.
 
@@ -142,7 +143,7 @@ Every method takes `archive_uri` (e.g. `s3://bucket/prefix`) **per call** rather
 - **`create_credential_store(...)`** — reads `gcp_service_account_key_file` **raw** (whole file as one string, NOT `json.load`-parsed — unlike `cleanup_for_bkrs`), builds `build_gcp_service_account_payload(json_credentials, gcp_region, ...)` → `create_credential(...)`.
 - **WORM ops** use a lazily-cached `storage.Client` (`self._gcs_client` via `_client()` — loads/parses the local key file once, separate from `cleanup_for_bkrs()`'s own fresh load).
   - `get_retention_until` calls `blob.reload()` then reads `retention_expiration_time`.
-  - `list_object_versions` needs `bucket.list_blobs(prefix=key, versions=True)` (GCS "versions" = object generations).
+  - `list_object_versions` needs `bucket.list_blobs(prefix=key, versions=True)` (GCS "versions" = object generations); `is_latest` = no `time_deleted` (noncurrent generations have one).
 
 ## LocalstackProvider
 

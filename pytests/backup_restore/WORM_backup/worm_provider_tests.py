@@ -268,12 +268,13 @@ class WormProviderTest(WormBackupBase):
                          "Expected --obj-versions remove to clean all object versions")
 
     def _log_live_version_counts(self, helper, label):
-        """Log live (non-delete-marker) version counts of each log object
-        and of backup-meta.json, whose old versions cbbackupmgr prunes."""
+        """Log live (non-delete-marker) version counts of each repo log
+        object and of backup-meta.json, whose old versions cbbackupmgr
+        prunes."""
         counts = {}
         for path in helper.find_relative_paths(self.backup_archive_dir,
                                                self.backup_repo_name):
-            if "log" not in path.lower() and \
+            if not path.startswith("logs/") and \
                     not path.endswith("backup-meta.json"):
                 continue
             versions = helper.list_object_versions(
@@ -283,31 +284,53 @@ class WormProviderTest(WormBackupBase):
         self.log.info(f"Live object versions {label}: {counts}")
 
     def test_worm_log_versioning_cleanup_limits_non_locked_log_versions(self):
+        """Repo logs are not WORM-locked, so a lifecycle rule can expire their
+        old versions, and the repo still works after that cleanup.
+
+        cbbackupmgr writes a new version of logs/backup-N.log on every backup
+        and restore and never prunes the old ones. MB-75487: as designed;
+        customers add a lifecycle rule to expire noncurrent versions. The
+        test deletes them itself, as a NoncurrentVersionExpiration rule
+        would, then checks info, another backup and a restore.
+        """
         helper = self._require_storage_provider(
             ["AWS", "Azure", "GCP"], "WORM log versioning cleanup validation")
         self._create_worm_repo()
         self._load_data_and_return_count()
         self._run_backup()
         self._log_live_version_counts(helper, "after backup 1")
-        self._generate_additional_docs_and_return_count()
+        expected_count = self._generate_additional_docs_and_return_count()
         self._run_backup()
         self._log_live_version_counts(helper, "after backup 2")
-        # Jenkins saw 2 log versions after 2 backups. A third shows whether
-        # old versions are never pruned (3) or pruned a backup late (2).
         self._run_backup()
         self._log_live_version_counts(helper, "after backup 3")
 
         log_paths = [path for path in helper.find_relative_paths(
                         self.backup_archive_dir, self.backup_repo_name)
-                     if "log" in path.lower()]
+                     if path.startswith("logs/")]
         if not log_paths:
-            self.fail("No archive log objects found for version cleanup validation")
+            self.fail("No repo log objects found for version cleanup validation")
         for log_path in log_paths:
-            versions = helper.list_object_versions(
+            deleted, errors = helper.delete_noncurrent_versions(
                 self.backup_archive_dir, self.backup_repo_name, log_path)
-            live_versions = [version for version in versions
-                             if not version.get("delete_marker")]
-            self.assertLessEqual(
-                len(live_versions), 1,
-                "Expected at most one live version for log object %s, found %s"
-                % (log_path, live_versions))
+            self.assertFalse(
+                errors, f"Old versions of {log_path} could not be deleted, so "
+                        f"a lifecycle rule could not expire them either: "
+                        f"{errors}")
+            live_versions = [
+                version for version in helper.list_object_versions(
+                    self.backup_archive_dir, self.backup_repo_name, log_path)
+                if not version.get("delete_marker")]
+            self.assertEqual(
+                1, len(live_versions),
+                f"Expected one live version of {log_path} after deleting "
+                f"{deleted} old ones, found {live_versions}")
+        self._log_live_version_counts(helper, "after deleting old log versions")
+
+        self._assert_repo_reports_worm()
+        self._run_backup()
+        restore_bucket_name = self._create_restore_bucket("log_cleanup")
+        self._run_restore(map_data="%s=%s" % (self.bucket.name, restore_bucket_name))
+        self.bucket_util._wait_for_stats_all_buckets(
+            self.cluster, self.cluster.buckets)
+        self._verify_doc_count(expected_count, bucket_name=restore_bucket_name)

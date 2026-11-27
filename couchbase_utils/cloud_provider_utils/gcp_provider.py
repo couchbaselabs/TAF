@@ -176,12 +176,35 @@ class GCPProvider(CloudProviderInterface):
         location = self._parse_location(archive_uri)
         key = self._object_path(location["prefix"], repo_name, relative_path)
         bucket = self._client().bucket(location["bucket"])
+        # Noncurrent (archived) generations carry a time_deleted
         return [{
             "version_id": getattr(blob, "generation", None),
-            "is_latest": True,
+            "is_latest": getattr(blob, "time_deleted", None) is None,
             "delete_marker": False,
         } for blob in bucket.list_blobs(prefix=key, versions=True)
             if blob.name == key]
+
+    def delete_noncurrent_versions(self, archive_uri, repo_name,
+                                   relative_path):
+        """Delete every noncurrent version of an object, as a
+        NoncurrentVersionExpiration lifecycle rule would.
+
+        Return (versions deleted, [errors]); a WORM-locked version fails.
+        """
+        location = self._parse_location(archive_uri)
+        key = self._object_path(location["prefix"], repo_name, relative_path)
+        bucket = self._client().bucket(location["bucket"])
+        deleted, errors = 0, []
+        for version in self.list_object_versions(archive_uri, repo_name,
+                                                 relative_path):
+            if version["is_latest"]:
+                continue
+            try:
+                bucket.blob(key, generation=version["version_id"]).delete()
+                deleted += 1
+            except Exception as error:
+                errors.append(f"{version['version_id']}: {error}")
+        return deleted, errors
 
     def _build_kms_client(self):
         with open(self.gcp_service_account_key_file) as key_file:
