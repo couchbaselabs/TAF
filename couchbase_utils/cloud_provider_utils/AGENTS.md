@@ -122,6 +122,7 @@ Every method takes `archive_uri` (e.g. `s3://bucket/prefix`) **per call** rather
 - **WORM ops** use a lazily-cached `BlobServiceClient` (`self._blob_service_client` via `_client()`) plus `_blob_client(container, key)`.
   - `get_retention_until` reads `blob_properties.immutability_policy.expiry_time` (falls back to `.expires_on`).
   - `list_object_versions` uses `list_blobs(include=["versions"])`.
+- **Container helpers** (Azure only): `create_container(name)`, `delete_container(name)` (missing = no error), `container_has_version_immutability(name)` (`immutable_storage_with_versioning_enabled`, required by `--worm`), `list_container_blobs(name, prefix)`. `test_azure_missing_immutability_policy_fails_validation` uses them for its temporary non-immutable container.
 - **Overrides `_parse_location()`** to also accept `https://<account>.blob.core.windows.net/<container>/<prefix>` (falls back to base `scheme://netloc/path` parsing for `az://`/`azblob://`).
 
 ## GCPProvider

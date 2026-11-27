@@ -269,6 +269,34 @@ class AzureProvider(CloudProviderInterface):
         return self._client().get_container_client(container) \
             .get_blob_client(key)
 
+    def create_container(self, name):
+        """Create container `name` (version-level immutability off unless
+        the account enables it)."""
+        self._client().create_container(name)
+        self.log.info(f"Created Azure container {name}")
+
+    def delete_container(self, name):
+        """Delete container `name` and its blobs; missing is not an error."""
+        try:
+            self._client().delete_container(name)
+            self.log.info(f"Deleted Azure container {name}")
+        except ResourceNotFoundError:
+            self.log.info(f"Azure container {name} already gone")
+
+    def container_has_version_immutability(self, name):
+        """Return whether container `name` has version-level immutability,
+        which cbbackupmgr needs for --worm."""
+        properties = self._client().get_container_client(name) \
+            .get_container_properties()
+        enabled = properties.immutable_storage_with_versioning_enabled
+        return str(enabled).lower() == "true"
+
+    def list_container_blobs(self, name, prefix=""):
+        """Return sorted blob names in container `name` under `prefix`."""
+        container_client = self._client().get_container_client(name)
+        return sorted(blob.name for blob in
+                      container_client.list_blobs(name_starts_with=prefix))
+
     def list_objects(self, archive_uri, repo_name, relative_prefix=""):
         location = self._parse_location(archive_uri)
         prefix = self._object_path(location["prefix"], repo_name,

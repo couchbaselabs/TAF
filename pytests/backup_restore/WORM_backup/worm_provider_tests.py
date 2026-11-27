@@ -1,3 +1,6 @@
+import posixpath
+import uuid
+
 from backup_restore.WORM_backup.worm_backup_base import WormBackupBase
 
 
@@ -127,17 +130,69 @@ class WormProviderTest(WormBackupBase):
             output, error,
             expected_texts=["object lock", "retention", "worm", "lock", "configuration"])
 
+    # 8.5.0-1510 error for a container without version-level immutability;
+    # the quoted container name follows
+    AZURE_NO_IMMUTABILITY_ERROR = \
+        "object locking is not enabled for csp bucket/container"
+
     def test_azure_missing_immutability_policy_fails_validation(self):
-        self._require_storage_provider("Azure", "Azure missing immutability validation")
-        archive_dir = self._require_param(
-            "azure_missing_immutability_archive_dir",
-            "Azure missing immutability validation")
+        """WORM repo creation fails on an Azure container without
+        version-level immutability and writes nothing.
+
+        Container: azure_missing_immutability_archive_dir if set, else a
+        temporary one (immutability off by default), deleted afterwards.
+        """
+        helper = self._require_storage_provider(
+            "Azure", "Azure missing immutability validation")
+        archive_dir = self.input.param(
+            "azure_missing_immutability_archive_dir", None)
+        created_container = None
+        if archive_dir:
+            container = helper._parse_location(archive_dir)["bucket"]
+        else:
+            container = created_container = \
+                f"cbqe-worm-noimm-{uuid.uuid4().hex[:10]}"
+            helper.create_container(container)
+            archive_dir = f"az://{container}/backups/noimm"
+        try:
+            self._assert_azure_worm_config_rejected(
+                helper, container, archive_dir)
+        finally:
+            if created_container:
+                helper.delete_container(created_container)
+
+    def _assert_azure_worm_config_rejected(self, helper, container,
+                                           archive_dir):
+        has_immutability = helper.container_has_version_immutability(container)
+        self.log.info(f"Azure container {container}: version-level "
+                      f"immutability {'on' if has_immutability else 'off'}; "
+                      f"archive {archive_dir}")
+        if has_immutability:
+            self.fail(f"Precondition: container {container} has version-level "
+                      f"immutability on, so a WORM repo is allowed there")
+        prefix = helper._parse_location(archive_dir)["prefix"]
+        prefix = f"{prefix}/" if prefix else ""
+        blobs_before = helper.list_container_blobs(container, prefix)
+
+        # Own staging dir: the shared one may belong to another archive
+        staging_dir = posixpath.join(self.obj_staging_dir_cbbackup,
+                                     f"noimm_{uuid.uuid4().hex[:8]}")
+        self._register_staging_dir_for_cleanup(staging_dir)
         output, error = self.backup_mgr.create_repo(
             archive_dir, self.backup_repo_name, worm_period=self.worm_period_days,
-            obj_staging_dir=self.obj_staging_dir_cbbackup, encrypted=self.ear_bk)
-        self._assert_command_failure(
-            output, error,
-            expected_texts=["immutability", "retention", "worm", "policy", "lock"])
+            obj_staging_dir=staging_dir, encrypted=self.ear_bk)
+        command_text = self._assert_command_failure(
+            output, error, expected_texts=[self.AZURE_NO_IMMUTABILITY_ERROR])
+        self.assertIn(f'"{container}"', command_text,
+                      f"cbbackupmgr's error does not name container "
+                      f"{container}: {command_text}")
+
+        blobs_after = helper.list_container_blobs(container, prefix)
+        self.log.info(f"Blobs under {archive_dir} after the rejected config: "
+                      f"{blobs_after}")
+        new_blobs = sorted(set(blobs_after) - set(blobs_before))
+        self.assertFalse(new_blobs, f"Rejected WORM config still wrote to "
+                                    f"{archive_dir}: {new_blobs}")
 
     def test_non_worm_restore_and_obj_versions_cleanup_behaviour(self):
         helper = self._require_storage_provider(
