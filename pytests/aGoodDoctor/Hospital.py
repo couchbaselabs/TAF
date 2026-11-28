@@ -1697,16 +1697,23 @@ class Murphy(BaseTestCase, OPD, WorkloadTemplateMixin):
                     Nodes In Cluster = 3
                     '''
 
-                    self.PrintStep("Step 13: Updating the bucket replica to %s" %
-                                   (self.num_replicas+1))
+                    new_replicas = self.num_replicas + 1
+                    self.PrintStep(f"Step 13: Updating the bucket replica to {new_replicas}")
 
                     bucket_helper = BucketHelper(self.cluster.master)
                     for i in range(len(self.cluster.buckets)):
                         bucket_helper.change_bucket_props(
-                            self.cluster.buckets[i], replicaNumber=self.num_replicas + 1)
+                            self.cluster.buckets[i], replicaNumber=new_replicas)
 
-                    rebalance_task = self.rebalance(nodes_in=self.rebl_nodes, nodes_out=0,
-                                                    services=self.rebl_services*self.rebl_nodes)
+                    # Active + new_replicas copies need new_replicas + 1 kv
+                    # nodes; add kv nodes only for the shortfall.
+                    kv_needed = new_replicas + 1
+                    kv_nodes_in = max(0, kv_needed - len(self.cluster.kv_nodes))
+                    self.log.info(f"KV nodes: {len(self.cluster.kv_nodes)}, "
+                                  f"needed for {new_replicas} replicas: "
+                                  f"{kv_needed}, adding: {kv_nodes_in}")
+                    rebalance_task = self.rebalance(nodes_in=kv_nodes_in, nodes_out=0,
+                                                    services=["kv"] * kv_nodes_in)
 
                     self.task.jython_task_manager.get_task_result(rebalance_task)
                     self.assertTrue(rebalance_task.result, "Rebalance Failed")
