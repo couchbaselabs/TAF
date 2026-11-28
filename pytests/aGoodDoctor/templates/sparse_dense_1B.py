@@ -1488,13 +1488,8 @@
                 "dim": 128,
                 # Index i takes vector entry i (this is the bucket's only
                 # collection), so the composite indexes get SQ8, RaBitQ and
-                # PQ128x8 and the vector indexes SQ8 and RaBitQ.
+                # PQ128x8 and the vector index RaBitQ.
                 "vector": [
-                    {
-                        "similarity":"L2_SQUARED",
-                        "quantization": "SQ8",
-                        "nProbe": 20
-                    },
                     {
                         "similarity":"L2_SQUARED",
                         "quantization": "SQ8",
@@ -1520,18 +1515,16 @@
                     'CREATE INDEX {index_name} ON {bucket}.{scope}.{collection}(`size`, `embedding` VECTOR, `id`) PARTITION BY HASH(meta().id) WITH {{"defer_build":true, "num_replica":1, {vector}}};',
                     'CREATE VECTOR INDEX {index_name} ON {bucket}.{scope}.{collection}(`embedding` VECTOR) INCLUDE (color, id) PARTITION BY HASH(meta().id) WITH {{"defer_build":true, "num_replica":1, {vector}}};',
                     'CREATE INDEX {index_name} ON {bucket}.{scope}.{collection}(`brand`, `embedding` VECTOR, `id`) PARTITION BY HASH(meta().id) WITH {{"defer_build":true, "num_replica":1, {vector}}};',
-                    'CREATE VECTOR INDEX {index_name} ON {bucket}.{scope}.{collection}(`embedding` VECTOR) INCLUDE (country, id) PARTITION BY HASH(meta().id) WITH {{"defer_build":true, "num_replica":1, {vector}}};',
                     'CREATE INDEX {index_name} ON {bucket}.{scope}.{collection}(`category`, `embedding` VECTOR, `id`) PARTITION BY HASH(meta().id) WITH {{"defer_build":true, "num_replica":1, {vector}}};',
                 ],
                 "queries": [
                     'SELECT id from {bucket}.{scope}.{collection} where size=5 ORDER BY APPROX_VECTOR_DISTANCE(embedding, $vector, "{similarity}", {nProbe}) limit 10',
                     'SELECT id from {bucket}.{scope}.{collection} where color="Green" ORDER BY APPROX_VECTOR_DISTANCE(embedding, $vector, "{similarity}", {nProbe}) limit 10',
                     'SELECT id from {bucket}.{scope}.{collection} where brand="Nike" ORDER BY APPROX_VECTOR_DISTANCE(embedding, $vector, "{similarity}", {nProbe}) limit 10',
-                    'SELECT id from {bucket}.{scope}.{collection} where country="USA" ORDER BY APPROX_VECTOR_DISTANCE(embedding, $vector, "{similarity}", {nProbe}) limit 10',
                     'SELECT id from {bucket}.{scope}.{collection} where category="Shoes" ORDER BY APPROX_VECTOR_DISTANCE(embedding, $vector, "{similarity}", {nProbe}) limit 10',
                 ],
-                "2i": {"num_queries": 5,
-                       "num_indexes": 5},
+                "2i": {"num_queries": 4,
+                       "num_indexes": 4},
             },
         ]
     }

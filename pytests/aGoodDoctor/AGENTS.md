@@ -336,7 +336,7 @@ bucket: 100 in `sparse_dense_500M` / `sparse_dense_1B`, 10 / 10 / 50 in
 |---|---|---|---|---|
 | `single_template` | `8M` (7 indexes/7 queries) | `8M` (7/7) | `1M` (4/4) | 18,683,646 |
 | `sparse_dense_500M` | `GB0_C01..GB0_C10` (3/3 each) | `GB1_C01..GB1_C15` (4/4) | `200M` (8/8) | 421,045,575 |
-| `sparse_dense_1B` | `GB0_C01..GB0_C20` (3/3) | `GB1_C01..GB1_C30` (4/4) | `500M` (5/5) | 942,091,150 |
+| `sparse_dense_1B` | `GB0_C01..GB0_C20` (3/3) | `GB1_C01..GB1_C30` (4/4) | `500M` (4/4) | 942,091,150 |
 | `sparse_bhive_44M` | `GB0_C01..GB0_C05` (5/5) | — | — | 44,209,115 |
 
 `sparse_bhive_44M`: every collection has the same 4 BHIVE sparse vector
