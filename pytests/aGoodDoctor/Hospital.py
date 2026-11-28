@@ -1830,6 +1830,9 @@ class Murphy(BaseTestCase, OPD, WorkloadTemplateMixin):
             self.rebl_nodes = self.input.param("rebl_nodes", 1)
             # self.sleep(300)
             for service in self.rebl_services:
+                # ns_server allows graceful failover only for kv nodes.
+                graceful = service == "kv"
+
                 self.PrintStep("Step 5: Rebalance in of {} node with Loading of docs".format(service))
 
                 rebalance_task = self.rebalance(nodes_in=self.rebl_nodes, nodes_out=0,
@@ -1967,8 +1970,17 @@ class Murphy(BaseTestCase, OPD, WorkloadTemplateMixin):
                 '''
                 self.PrintStep("Step 11: Failover %s node and RebalanceOut that node \
                 with loading in parallel" % self.num_replicas)
-                graceful = False
-                failover_nodes = self.cluster.index_nodes
+                failover_nodes = self.cluster.kv_nodes
+                if service == "fts":
+                    failover_nodes = self.cluster.fts_nodes
+                elif service == "cbas":
+                    failover_nodes = self.cluster.cbas_nodes
+                elif service == "index":
+                    failover_nodes = self.cluster.index_nodes
+                elif service == "query":
+                    failover_nodes = self.cluster.query_nodes
+                elif service == "eventing":
+                    failover_nodes = self.cluster.eventing_nodes
                 nodes = [node for node in failover_nodes if node.ip != self.cluster.master.ip]
                 self.rest = RestConnection(self.cluster.master)
                 self.chosen = random.sample(nodes, self.num_replicas)
@@ -1978,6 +1990,10 @@ class Murphy(BaseTestCase, OPD, WorkloadTemplateMixin):
                 for node in self.chosen:
                     failover_node = self.cluster_util.find_node_info(self.cluster.master, node)
                     node.id = failover_node.id
+                    failover_type = "graceful" if graceful else "hard"
+                    self.log.info(f"Failing over {failover_node.id} "
+                                  f"(services: {failover_node.services}) "
+                                  f"with {failover_type} failover")
                     success_failed_over = self.rest.fail_over(failover_node.id,
                                                                    graceful=graceful)
                     self.success_failed_over = self.success_failed_over and success_failed_over
@@ -1993,7 +2009,8 @@ class Murphy(BaseTestCase, OPD, WorkloadTemplateMixin):
                 for failed_over in self.chosen:
                     servs_out += [node for node in self.cluster.servers
                                   if node.ip == failed_over.ip]
-                    self.cluster.index_nodes.remove(failed_over)
+                    # failover_nodes is the service's cluster node list
+                    failover_nodes.remove(failed_over)
                 self.available_servers += servs_out
                 print("KV nodes in cluster: %s" % [server.ip for server in self.cluster.kv_nodes])
                 print("CBAS nodes in cluster: %s" % [server.ip for server in self.cluster.cbas_nodes])
@@ -2026,7 +2043,17 @@ class Murphy(BaseTestCase, OPD, WorkloadTemplateMixin):
                 '''
                 self.PrintStep("Step 13: Failover a node and FullRecovery\
                  that node")
-                failover_nodes = self.cluster.index_nodes
+                failover_nodes = self.cluster.kv_nodes
+                if service == "fts":
+                    failover_nodes = self.cluster.fts_nodes
+                elif service == "cbas":
+                    failover_nodes = self.cluster.cbas_nodes
+                elif service == "index":
+                    failover_nodes = self.cluster.index_nodes
+                elif service == "query":
+                    failover_nodes = self.cluster.query_nodes
+                elif service == "eventing":
+                    failover_nodes = self.cluster.eventing_nodes
                 nodes = [node for node in failover_nodes if node.ip != self.cluster.master.ip]
                 self.rest = RestConnection(self.cluster.master)
                 self.chosen = random.sample(nodes, self.num_replicas)
@@ -2036,6 +2063,10 @@ class Murphy(BaseTestCase, OPD, WorkloadTemplateMixin):
                 for node in self.chosen:
                     failover_node = self.cluster_util.find_node_info(self.cluster.master, node)
                     node.id = failover_node.id
+                    failover_type = "graceful" if graceful else "hard"
+                    self.log.info(f"Failing over {failover_node.id} "
+                                  f"(services: {failover_node.services}) "
+                                  f"with {failover_type} failover")
                     success_failed_over = self.rest.fail_over(failover_node.id,
                                                                    graceful=graceful)
                     self.success_failed_over = self.success_failed_over and success_failed_over
@@ -2081,7 +2112,18 @@ class Murphy(BaseTestCase, OPD, WorkloadTemplateMixin):
                 '''
                 self.PrintStep("Step 12: Failover a node and DeltaRecovery that \
                 node with loading in parallel")
-                nodes = [node for node in self.cluster.kv_nodes if node.ip != self.cluster.master.ip]
+                failover_nodes = self.cluster.kv_nodes
+                if service == "fts":
+                    failover_nodes = self.cluster.fts_nodes
+                elif service == "cbas":
+                    failover_nodes = self.cluster.cbas_nodes
+                elif service == "index":
+                    failover_nodes = self.cluster.index_nodes
+                elif service == "query":
+                    failover_nodes = self.cluster.query_nodes
+                elif service == "eventing":
+                    failover_nodes = self.cluster.eventing_nodes
+                nodes = [node for node in failover_nodes if node.ip != self.cluster.master.ip]
                 self.rest = RestConnection(self.cluster.master)
                 self.chosen = random.sample(nodes, self.num_replicas)
 
@@ -2090,8 +2132,12 @@ class Murphy(BaseTestCase, OPD, WorkloadTemplateMixin):
                 for node in self.chosen:
                     failover_node = self.cluster_util.find_node_info(self.cluster.master, node)
                     node.id = failover_node.id
+                    failover_type = "graceful" if graceful else "hard"
+                    self.log.info(f"Failing over {failover_node.id} "
+                                  f"(services: {failover_node.services}) "
+                                  f"with {failover_type} failover")
                     success_failed_over = self.rest.fail_over(failover_node.id,
-                                                                   graceful=True)
+                                                                   graceful=graceful)
                     self.success_failed_over = self.success_failed_over and success_failed_over
                     self.sleep(60, "Waiting for failover to finish and settle down cluster.")
                     self.assertTrue(self.rest.monitorRebalance(progress_count=50000), msg="Failover -> Rebalance failed")
