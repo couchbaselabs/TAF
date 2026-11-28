@@ -38,6 +38,9 @@ pipeline {
     agent none
     triggers { cron('TZ=Asia/Kolkata\n30 6 * * *') }   // after the UTC day ends (05:30 IST)
     options {
+        // Loaded with "Pipeline script from SCM": don't clone all of TAF on
+        // each agent; checkoutTaf() does a shallow fetch of TAF_REF instead
+        skipDefaultCheckout()
         disableConcurrentBuilds()
         timeout(time: 4, unit: 'HOURS')
         buildDiscarder(logRotator(numToKeepStr: '120'))
