@@ -380,11 +380,13 @@ class ContinuousBackupUtil(object):
                                    backup_repo_name="repo1", continuous_backup_location="/tmp/cont_bkp",
                                    continuous_backup_interval=5, obj_staging_dir=None):
         """
-        Verify traditional restore and continuous restore (PITR) after rebalance
+        PITR-restore each magma bucket (not default or ephemeral) into
+        restore_<bucket> and check it matches the source bucket's item count.
 
-        NOTE: This method assumes that backup repository has already been created
-        and initial traditional backup has been taken (e.g., by the base class setup
-        when cont_bkp_test=NFS is set). This method only performs restore verification.
+        Assumes the repo exists with a base backup (the base class sets this
+        up when cont_bkp_test is set). Fails on any cbcontbk restore error or
+        count mismatch. Restore buckets are kept for inspection.
+
         Args:
             bucket_util: BucketUtil instance for bucket operations
             cluster: Cluster object
@@ -421,14 +423,15 @@ class ContinuousBackupUtil(object):
                 bucket_util.get_buckets_item_count(cluster, bucket.name)
             self.log.info(f"Original item count for {bucket.name}: {original_item_counts[bucket.name]}")
 
-        # Loop through each bucket for continuous restore verification
-        for bucket in buckets:
+        # Iterate over a copy: creating restore buckets appends to
+        # cluster.buckets, which callers pass in as `buckets`
+        for bucket in list(buckets):
             if (bucket.storageBackend != Bucket.StorageBackend.magma or bucket.bucketType == 'ephemeral' or
                     bucket.name == "default"):
                 self.log.info(f"Skipping continuous restore verification for {bucket.name}: "
                               f"storage backend is {bucket.storageBackend}, not magma")
                 continue
-            restore_bucket_name = f"{bucket.name}"
+            restore_bucket_name = f"restore_{bucket.name}"
             self.log.info(f"Performing continuous restore (PITR) for bucket: {bucket.name}")
             self._create_restore_bucket(bucket_util, cluster, restore_bucket_name, bucket)
             try:
@@ -442,15 +445,13 @@ class ContinuousBackupUtil(object):
                     map_data=f"{bucket.name}={restore_bucket_name}",
                     obj_staging_dir=obj_staging_dir)
 
-                combined_output = (output or []) + (error or [])
-                skip_messages = [
-                    "a required backup has been removed",
-                    "traditional backup has the same or newer data than the log backup"
-                ]
-                if any(msg in line for line in combined_output for msg in skip_messages):
-                    self.log.warning(f"Skipping restore verification for {bucket.name}: "
-                                     f"{next(msg for msg in skip_messages for line in combined_output if msg in line)}")
-                    continue
+                # cbcontbk restore only logs failures, so check its output
+                error_lines = [line for line in (output or [])
+                               if line.strip().lower().startswith("error")]
+                if error or not output or error_lines:
+                    raise AssertionError(
+                        f"cbcontbk restore of {bucket.name} into {restore_bucket_name} "
+                        f"failed. stdout: {output}, stderr: {error}")
 
                 bucket_util._wait_for_stats_all_buckets(cluster, cluster.buckets)
 
@@ -468,22 +469,18 @@ class ContinuousBackupUtil(object):
                 raise e
             except Exception as e:
                 raise AssertionError(f"Continuous restore verification failed for {bucket.name}: {e}\n{traceback.format_exc()}")
-            finally:
-                restore_bucket_obj = bucket_util.get_bucket_obj(cluster.buckets, restore_bucket_name)
-                if restore_bucket_obj:
-                    bucket_util.delete_bucket(cluster, restore_bucket_obj)
 
         self.log.info("Backup and restore verification completed successfully")
         self.log.info("=" * 80)
 
     def _create_restore_bucket(self, bucket_util, cluster, restore_bucket_name, source_bucket):
-        """Create a new bucket for restore"""
+        """Create the restore bucket like source_bucket. The source is kept:
+        its item count is what the restore must match."""
         self.log.info(f"Creating restore bucket: {restore_bucket_name}")
         bucket_type = source_bucket.bucketType
         replica = source_bucket.replicaNumber
         storage = source_bucket.storageBackend
         ram_quota = source_bucket.ramQuotaMB
-        bucket_util.delete_bucket(cluster, source_bucket)
         bucket_util.create_default_bucket(
             cluster,
             bucket_name=restore_bucket_name,
