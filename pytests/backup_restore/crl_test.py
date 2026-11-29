@@ -440,7 +440,7 @@ class CRLBackupRestoreTest(CRLBackupRestoreBase):
         )
         self.log.info("cbbackupmgr backup with a valid cert succeeded")
 
-        backups_before, _ = self.backup_mgr.list_backups(archive, repo)
+        backups_before, _ = self.backup_mgr.info(archive, repo)
         count_before = len([line for line in (backups_before or []) if line.strip()])
 
         # Revoke this same cert's serial, then retry -- must fail cleanly and
@@ -479,7 +479,7 @@ class CRLBackupRestoreTest(CRLBackupRestoreBase):
         self.log.info(f"cbbackupmgr backup with a revoked cert failed as expected: "
                       f"output={output}, error={error}")
 
-        backups_after, _ = self.backup_mgr.list_backups(archive, repo)
+        backups_after, _ = self.backup_mgr.info(archive, repo)
         count_after = len([line for line in (backups_after or []) if line.strip()])
         self.assertEqual(
             count_before, count_after,

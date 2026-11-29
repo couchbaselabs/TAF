@@ -230,36 +230,6 @@ class CbBackupMgr(CbCmdBase):
         return output, error
 
     """
-    Method to list backups in a repository using cbbackupmgr list command
-
-    :param archive_dir str: The location of the backup archive directory
-    :param repo_name str: The name of the backup repository
-    """
-
-    def list_backups(self, archive_dir, repo_name, obj_staging_dir=None):
-        """
-        Execute cbbackupmgr list command to list backups
-        """
-        cmd = "%s list --archive %s --repo %s" % (
-            self.cbstatCmd, archive_dir, repo_name)
-
-        cmd += self.cli_flags
-
-        cmd = self._append_obj_store_flags(cmd, obj_staging_dir)
-
-        cmd = self._append_km_flags(cmd)
-
-        self.log.info(f"Executing command: {cmd}")
-        output, error = self._execute_cmd(cmd)
-
-        self.log.info(f"Command output: {output}")
-
-        if not output or error:
-            self.log.error(f"Command failed with error: {error}")
-
-        return output, error
-
-    """
     Method to restore a backup to a Couchbase cluster using cbbackupmgr restore command
 
     :param archive_dir str: The location of the backup archive directory

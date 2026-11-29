@@ -28,7 +28,7 @@ model: inherit
 
 ## CbBackupMgr
 
-- Covers `backup`, `create_repo`, `worm`, `info`, `list_backups`, `restore`, `remove`, `generate_docs`, `merge`, `examine`, `collect_logs`.
+- Covers `backup`, `create_repo`, `worm`, `info`, `restore`, `remove`, `generate_docs`, `merge`, `examine`, `collect_logs`.
 - `__init__` takes optional `cloud_provider` (any `couchbase_utils.cloud_provider_utils` provider, e.g. `AWSProvider`).
 - If set, every method above except `generate_docs` appends `cloud_provider.get_cbbackupmgr_flags(self.shellConn)` — the provider gets the shell connection so providers needing a remote-staged file (e.g. `GCPProvider`) can stage it on the node the command actually runs on.
 - `--obj-staging-dir <dir>` comes from `obj_staging_dir` passed to `__init__`; each of those methods also takes `obj_staging_dir=None` to override it for one call. Both flag sets go through `_append_obj_store_flags()`.

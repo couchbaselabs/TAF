@@ -62,7 +62,7 @@ See [cloud_provider_utils/AGENTS.md](../cloud_provider_utils/AGENTS.md), [cb_too
 |---|---|
 | `enable_continuous_backup(bucket_util, cluster, buckets, location, interval)` | Enables CB per bucket via `update_bucket_property` |
 | `verify_continuous_backup_params(bucket_util, cluster, buckets)` | Asserts `continuousBackupEnabled=true` per bucket |
-| `verify_backup_and_restore(..., obj_staging_dir=None)` | Polls backup data (`list_backups`), then PITR-restores each magma bucket (not default/ephemeral) into `restore_<bucket>`. Fails if cbcontbk reports an error or the item count differs from the source. Restore buckets are kept. `obj_staging_dir` forwarded to both calls |
+| `verify_backup_and_restore(..., obj_staging_dir=None)` | Polls backup data (`info`), then PITR-restores each magma bucket (not default/ephemeral) into `restore_<bucket>`. Fails if cbcontbk reports an error or the item count differs from the source. Restore buckets are kept. `obj_staging_dir` forwarded to both calls |
 | `_create_restore_bucket(...)` | Creates `restore_<bucket>` with the source's type, replica, storage and RAM quota; keeps the source |
 | `monitor_restore(bucket_util, cluster, bucket, items, timeout, tolerance)` | Polls item count within `+/-tolerance` until restore completes/timeout |
 | `trigger_restore(cluster, archive, repo, cont_backup_location, staging_dir, timestamp, threads, obj_staging_dir=None)` | Wraps `cont_bk_mgr.restore()`; `obj_staging_dir` forwarded (distinct from `staging_dir` → CLI's local `temp_dir`) |

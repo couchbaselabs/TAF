@@ -405,7 +405,7 @@ class ContinuousBackupUtil(object):
         deadline = time.time() + continuous_backup_interval * 120
         backed_up = False
         while time.time() < deadline:
-            output, _ = self.backup_mgr.list_backups(
+            output, _ = self.backup_mgr.info(
                 backup_archive_dir, backup_repo_name,
                 obj_staging_dir=obj_staging_dir)
             if output and any(line.strip() for line in output):
