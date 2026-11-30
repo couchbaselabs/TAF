@@ -1486,37 +1486,55 @@ class basic_ops(ClusterSetup):
             start_task=False,
             print_ops_rate=False)
 
-        retry = 0
+        # Baseline is collected *before* any kill. 'cbstats vbucket-details'
+        # over 1024 vbuckets takes a couple of seconds over SSH, and doing
+        # that between "warmup started" and the second kill was enough for
+        # warmup to finish, which made step 5 unreachable
         before_stats = None
-        warmup_running = False
+        while before_stats is None:
+            before_stats = cb_stat.vbucket_details(bucket.name)
+
+        retry = 0
+        read_task_started = False
+        killed_during_warmup = False
+        max_retries = self.input.param("mc_kill_retries", 20)
         # Kill memcached during ttl load
         cb_error.create(CouchbaseError.KILL_MEMCACHED)
-        while not warmup_running and retry < 10:
+        while not killed_during_warmup and retry < max_retries:
             try:
                 warmup_stats = cb_stat.warmup_stats(bucket.name)
                 self.log.info("Current warmup state %s:%s"
                               % (warmup_stats["ep_warmup_thread"],
                                  warmup_stats["ep_warmup_state"]))
                 if warmup_stats["ep_warmup_thread"] != "complete":
-                    warmup_running = True
-                    while before_stats is None:
-                        before_stats = cb_stat.vbucket_details(bucket.name)
-                    self.log.info("Starting read task to trigger purger")
-                    self.task_manager.add_new_task(load_task)
+                    if not read_task_started:
+                        self.log.info("Starting read task to trigger purger")
+                        self.task_manager.add_new_task(load_task)
+                        read_task_started = True
+                    # Re-read as late as possible: this is the state the
+                    # kill below actually lands on
                     warmup_stats = cb_stat.warmup_stats(bucket.name)
                     cb_error.create(CouchbaseError.KILL_MEMCACHED)
                     self.log.info("Warmup state during mc_kill %s:%s"
                                   % (warmup_stats["ep_warmup_thread"],
                                      warmup_stats["ep_warmup_state"]))
-                    if warmup_stats["ep_warmup_thread"] == "complete":
-                        self.log_failure("Can't trust the outcome, "
-                                         "bucket warmed_up before mc_kill")
-                    self.task_manager.get_task_result(load_task)
+                    # Warmup can finish in the gap between the two reads. That
+                    # is a missed window, not a product issue - the kill above
+                    # restarts warmup, so loop round and try to land inside it
+                    if warmup_stats["ep_warmup_thread"] != "complete":
+                        killed_during_warmup = True
             except Exception:
                 pass
             finally:
                 retry += 1
                 self.sleep(0.3)
+
+        if read_task_started:
+            self.task_manager.get_task_result(load_task)
+        if not killed_during_warmup:
+            self.log_failure("Can't trust the outcome, could not kill "
+                             "memcached while the bucket was warming up "
+                             "within %s attempts" % max_retries)
         while True:
             try:
                 after_stats = cb_stat.vbucket_details(bucket.name)
