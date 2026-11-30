@@ -66,8 +66,10 @@ python testrunner.py -i <ini> -t aGoodDoctor.Hospital.Murphy.ClusterOpsVolume,wo
 setUp logs `Using workload template <path>` and one summary line per bucket:
 valType, collection count, items, per-collection initial and mutation rates
 and pcs, and 2iQPS. It then logs how many DocLoader tasks the initial load
-and the mutation waves ask for against `threads_to_use`, as a warning when
+and the mutation waves ask for against DocLoader's threads, as a warning when
 some must wait for a thread (see [Process concurrency](#process-concurrency)).
+Without a `threads_to_use` param it first resizes DocLoader's pool to fit
+(`threads_to_use not set: resized DocLoader's pool to <n> threads`).
 Grep the test log for these.
 
 ### Template file format
@@ -223,7 +225,10 @@ multiplies the tasks, and `rate // pc` rounds rates down: a GleamBookUsers1
 range does 30 docs/s instead of 33 at pc 10.
 
 **Set `threads_to_use`** to at least the larger of the two task counts setUp
-logs:
+logs. Without the param, setUp (`_grow_docloader_pool`) resizes DocLoader's
+pool to that larger count; an explicit value is kept, with the warning if it
+is too small. Too few threads starve whole buckets: the first-submitted
+tasks hold every thread for days and the later buckets get no mutations.
 
 | Template | Initial-load tasks | Tasks per mutation wave | ClusterOpsVolume, SystemTestIndexer | SteadyStateVolume |
 |---|---|---|---|---|

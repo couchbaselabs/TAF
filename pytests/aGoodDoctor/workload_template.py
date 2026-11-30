@@ -390,6 +390,7 @@ class WorkloadTemplateMixin:
         # runs its own wave alongside the mutation thread's.
         threads = self.input.param("threads_to_use", 60)
         waves = 2 if getattr(self, "_testMethodName", None) == "SteadyStateVolume" else 1
+        phase_tasks = []
         for rate_key, copies, phase in (
             (INITIAL_RATE, 1, "the initial load"),
             (MUTATION_RATE, waves, "a mutation wave" if waves == 1 else f"{waves} concurrent mutation waves"),
@@ -401,12 +402,43 @@ class WorkloadTemplateMixin:
                 for workload in load_defns
                 for defn in workload["collections_defn"]
             )
-            message = f"  DocLoader tasks for {phase}: {tasks}, threads_to_use: {threads}"
+            phase_tasks.append((phase, tasks))
+        needed = max(tasks for _, tasks in phase_tasks)
+        if needed > threads and self._grow_docloader_pool(needed):
+            threads = needed
+        for phase, tasks in phase_tasks:
+            message = f"  DocLoader tasks for {phase}: {tasks}, DocLoader threads: {threads}"
             if tasks > threads:
                 self.log.warning(f"{message}; {tasks - threads} of the tasks wait for a thread")
             else:
                 self.log.info(message)
         return load_defns
+
+    def _grow_docloader_pool(self, workers):
+        """
+        Without a threads_to_use param, resize DocLoader's pool to `workers`
+        so no template task queues behind mutation tasks that hold threads
+        for days. Safe: setUp just reset the pool and no load has started.
+        True if resized.
+        """
+        if self.input.test_params.get("threads_to_use") is not None:
+            return False
+        if getattr(self, "load_docs_using", None) != "sirius_java_sdk":
+            return False
+        # Lazy import: AGENTS.md's offline template check stubs only the
+        # top-level imports
+        from sirius_client_framework.sirius_setup import SiriusSetup
+
+        try:
+            resized = SiriusSetup.reset_java_loader_tasks(workers)
+        except Exception as e:
+            resized = False
+            self.log.warning(f"Resizing DocLoader's pool failed: {e}")
+        if not resized:
+            self.log.warning(f"threads_to_use not set and DocLoader's pool could not be resized to {workers}")
+            return False
+        self.log.info(f"threads_to_use not set: resized DocLoader's pool to {workers} threads")
+        return True
 
     def _template_param_errors(self, template):
         """Test params that a template run cannot honour."""
