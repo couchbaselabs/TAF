@@ -2296,7 +2296,7 @@ class UpgradeTests(UpgradeBase):
 
                 timestamp = self.cont_bk_mgr.get_cluster_timestamp()
                 if i == len(rebalance_tasks) -1 :
-                    timestamp = "everything"
+                    timestamp = "end"
                 self.pitr_timestamps[timestamp] = item_counts
                 self.log.info("Timestamp captured after rebalance: %s"
                               % timestamp)
