@@ -3535,6 +3535,8 @@ class StatsWaitTask(Task):
         self.last_value = None
         self.last_val_dict = dict()
         self.last_change_time = None
+        # Nodes already warned about vbuckets without the checkpoint stat
+        self._stat_missing_logged = set()
 
     def call(self):
         self.start_task()
@@ -3574,7 +3576,9 @@ class StatsWaitTask(Task):
         finally:
             for cbstat_obj in self.cbstatObjList:
                 cbstat_obj.disconnect()
-        if stalled or time.time() > timeout:
+        # self.stop means the comparison matched (or there is nothing to
+        # check); a match on the attempt that crossed the deadline is a pass
+        if not self.stop and (stalled or time.time() > timeout):
             reason = ("stalled: unchanged for %ds" % self.stall_timeout) \
                 if stalled else ("timed out after %ds" % self.timeout)
             msg = ("Could not verify stat %s %s %s on bucket '%s', %s. "
@@ -3599,27 +3603,39 @@ class StatsWaitTask(Task):
         stat_result = 0
         val_dict = dict()
         retry = 10
+        read_ok = False
         while retry > 0:
             # Reset per attempt: a read that failed part-way through the
             # nodes must not be summed again on the retry
             stat_result = 0
             val_dict = dict()
+            node = None
             try:
                 for cb_stat_obj in self.cbstatObjList:
+                    node = cb_stat_obj.server.ip
                     tem_stat = cb_stat_obj.all_stats(self.bucket.name,
                                                      stat_name=self.statCmd)
+                    if self.stat not in tem_stat:
+                        raise KeyError("%s not in '%s' stats of node %s "
+                                       "(%d stats returned)"
+                                       % (self.stat, self.statCmd, node,
+                                          len(tem_stat)))
                     val_dict[cb_stat_obj.server.ip + str(cb_stat_obj.server.memcached_port)] = tem_stat[self.stat]
-                    if self.stat in tem_stat:
-                        stat_result += int(tem_stat[self.stat])
+                    stat_result += int(tem_stat[self.stat])
+                read_ok = True
                 break
             except Exception as error:
-                if retry > 0:
-                    retry -= 1
-                    sleep(5, "MC is down. Retrying.. %s" % str(error))
-                    continue
-                self.set_exception(error)
-                self.stop = True
+                retry -= 1
+                sleep(5, "Stat read failed on %s (%s: %s). Retrying.."
+                      % (node, type(error).__name__, error))
 
+        if not read_ok:
+            # Every retry failed: nothing was read, so don't compare the
+            # zeroed total (it would 'match' an expected 0). The caller's
+            # loop polls again until its timeout.
+            self.test_log.warning("Could not read %s on bucket '%s' from "
+                                  "any retry" % (self.stat, self.bucket.name))
+            return
         self._record_reading(stat_result, val_dict)
         if not self._compare(self.comparison, str(stat_result), self.value):
             self.log.debug("Not Ready: %s %s %s %s. "
@@ -3639,25 +3655,45 @@ class StatsWaitTask(Task):
         stat_result = 0
         val_dict = dict()
         retry = 5
+        read_ok = False
         while retry > 0:
             stat_result = 0
             val_dict = dict()
+            node = None
             try:
                 for cb_stat_obj in self.cbstatObjList:
+                    node = cb_stat_obj.server.ip
                     tem_stat = cb_stat_obj.checkpoint_stats(self.bucket.name)
                     node_stat_val = 0
+                    vbs_without_stat = 0
                     for vb in tem_stat:
+                        if self.stat not in tem_stat[vb]:
+                            # Pre-8.x servers (7.1.6 / 7.2.x on 8.5.0-1510)
+                            # don't report it for every vbucket; count as 0,
+                            # as the wait did before it checked reads
+                            vbs_without_stat += 1
+                            continue
                         node_stat_val += tem_stat[vb][self.stat]
+                    if vbs_without_stat and node not in self._stat_missing_logged:
+                        self._stat_missing_logged.add(node)
+                        self.test_log.warning(
+                            "%s not reported for %d of %d vbuckets on node "
+                            "%s (bucket '%s'); counting them as 0"
+                            % (self.stat, vbs_without_stat, len(tem_stat),
+                               node, self.bucket.name))
                     val_dict[cb_stat_obj.server.ip] = node_stat_val
                     stat_result += node_stat_val
+                read_ok = True
                 break
             except Exception as error:
-                if retry > 0:
-                    retry -= 1
-                    sleep(5, "MC is down. Retrying.. %s" % str(error))
-                    continue
-                self.set_exception(error)
-                self.stop = True
+                retry -= 1
+                sleep(5, "Stat read failed on %s (%s: %s). Retrying.."
+                      % (node, type(error).__name__, error))
+        if not read_ok:
+            # See _get_all_stats_and_compare: no reading, no comparison
+            self.test_log.warning("Could not read %s on bucket '%s' from "
+                                  "any retry" % (self.stat, self.bucket.name))
+            return
         self._record_reading(stat_result, val_dict)
         if not self._compare(self.comparison, str(stat_result), self.value):
             self.test_log.debug("Not Ready: %s %s %s %s. "

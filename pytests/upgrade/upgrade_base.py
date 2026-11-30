@@ -607,10 +607,13 @@ class UpgradeBase(BaseTestCase):
                 CollectionUtils.create_collection_scope_manifest(scopes, collections), manifest)
             status, content = bucket_helper.import_collection_using_manifest(
                 bucket_selected.name, str(updated_manifest).replace("'", '"'))
-            print("status: {}, content: {}".format(status, content))
+            self.log.info("10k collection manifest import: status {}, "
+                          "content {}".format(status, content))
+            # Kept so callers can check *why* it was refused
+            self.last_10k_collection_response = content
             return status
         except Exception as e:
-            print(f"Exception occurred: {e}")
+            self.log.error(f"10k collection manifest import raised: {e}")
             raise
         finally:
             restore_status, restore_content = bucket_helper.import_collection_using_manifest(

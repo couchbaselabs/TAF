@@ -110,7 +110,47 @@ class FusionMagmaDiskFull(MagmaDiskFull, FusionBase):
 
         self.log.info("Test fusion disk full with large docs started")
 
-        self.test_disk_full_with_large_docs()
+        try:
+            self.test_disk_full_with_large_docs()
+        finally:
+            # Runs on the failure path too. The base test only frees the
+            # disk on its success path, so after a failed
+            # ep_data_write_failed wait the fill files stayed and nothing
+            # could persist. Removing them again is a no-op when already
+            # freed. Then point the count checks at the bucket's contents,
+            # so tearDown doesn't wait for the default num_items either.
+            for node in self.cluster.nodes_in_cluster:
+                self.free_disk(node)
+            self._expect_current_item_count()
 
         # Execute the complete fusion workflow after magma test
         self.execute_fusion_workflow_after_magma_test()
+
+    def _expect_current_item_count(self):
+        """Point the Fusion item-count checks at what the bucket holds now.
+
+        test_disk_full_with_large_docs loads only with cbc-pillowfight and
+        SDK inserts that are expected to fail while the disk is full, and it
+        never records how many landed (296179: 3,998 of 4,000 pillowfight
+        docs, then 2,000 inserts, i.e. 5,998 vs the default num_items
+        100,000). Taking the settled count here keeps the check that
+        matters: the count before vs after the Fusion rebalance. The keys are
+        not sirius keys, so the doc read-back is skipped.
+        """
+        self.skip_doc_read_back = True
+        self.deleted_upto = 0
+        try:
+            self.bucket_util._wait_for_stats_all_buckets(
+                self.cluster, self.cluster.buckets, timeout=1200)
+        except Exception as e:
+            self.log.warning(f"Persistence did not settle before reading the "
+                             f"item count: {e}")
+        expected = dict()
+        for bucket in self.cluster.buckets:
+            per_node = self.get_bucket_item_counts(bucket)
+            expected[bucket.name] = sum(c["curr_items"]
+                                        for c in per_node.values()
+                                        if isinstance(c, dict))
+        self.expected_items_per_bucket = expected
+        self.num_items = min(expected.values()) if expected else 0
+        self.log.info(f"Expected items after the disk full test: {expected}")

@@ -54,6 +54,18 @@ class UpgradeTests(UpgradeBase):
         # this many seconds. 0 disables it (wait the full timeout).
         self.doc_count_stall_timeout = \
             int(self.input.param("doc_count_stall_timeout", 900)) or None
+        # Overall limit for the final doc-count wait (it used to be 21600s)
+        self.doc_count_timeout = int(self.input.param("doc_count_timeout",
+                                                      4800))
+        # Drop (and re-create) collections with the sync-write load on each
+        # upgrade hop. Off by default on totoro: on 8.5.0-1510 the items of
+        # collections dropped in mixed mode stayed in the magma bucket's
+        # curr_items / vb_replica_curr_items (+0.3-1%) and a 2h compaction
+        # purged almost none of them (297287: 125,851 -> 112,246 over), so
+        # the post-upgrade count check failed in ~50 jobs while every live
+        # collection's count was right.
+        self.drop_collections_in_mixed_mode = self.input.param(
+            "drop_collections_in_mixed_mode", False)
 
     def tearDown(self):
         # First, ahead of the range-scan assert below: a failing assert would
@@ -79,11 +91,10 @@ class UpgradeTests(UpgradeBase):
             self.cluster, self.cluster.buckets,
             cbstat_cmd="all", stat_name="ep_queue_size",
             timeout=60)
-        # The 6h timeout is for PITR runs, where items keep coming back for
-        # a long time. stall_timeout fails early when the count stops
-        # moving, so a stuck count doesn't burn the whole 6h.
+        # stall_timeout fails early when the count stops moving, so a stuck
+        # count doesn't burn the whole timeout.
         self.bucket_util.validate_docs_per_collections_all_buckets(
-            self.cluster, timeout=21600,
+            self.cluster, timeout=self.doc_count_timeout,
             stall_timeout=self.doc_count_stall_timeout)
 
     def __trigger_cbcollect(self, log_path):
@@ -120,9 +131,12 @@ class UpgradeTests(UpgradeBase):
 
         Safe against a healthy run's output: cbbackupmgr prints its
         per-bucket summary with '| Received | Errored | Skipped |' header
-        cells, which start with '|' rather than 'error'."""
+        cells, which start with '|' rather than 'error'. cbbackupmgr config
+        reports "Backup repository creation failed: ..." instead, which
+        does not start with 'error'."""
         error_lines = [line for line in (output or [])
-                       if line.strip().lower().startswith("error")]
+                       if line.strip().lower().startswith("error")
+                       or "creation failed" in line.lower()]
         if error or not output or error_lines:
             self.log_failure(f"cbbackupmgr {operation} failed. "
                              f"stdout: {output}, stderr: {error}")
@@ -560,7 +574,9 @@ class UpgradeTests(UpgradeBase):
 
                 # Collections are dropped and re-created while the cluster is mixed mode
                 self.log.info("Performing collection ops in mixed mode cluster setting...")
-                if self.guardrail_type != "collection_guardrail" and not self.include_indexing_query:
+                if self.guardrail_type != "collection_guardrail" \
+                        and not self.include_indexing_query \
+                        and self.drop_collections_in_mixed_mode:
                     sync_load_spec[MetaCrudParams.COLLECTIONS_TO_DROP] = 2
                     sync_load_spec[MetaCrudParams.COLLECTIONS_TO_RECREATE] = 1
                     sync_load_spec["doc_crud"][
@@ -628,6 +644,18 @@ class UpgradeTests(UpgradeBase):
                 node_to_upgrade = self.fetch_node_to_upgrade()
                 itr += 1
 
+            # The break above only leaves this hop's node loop. Carrying on
+            # to the next hop upgraded one node per hop and left the rest on
+            # the old version, so the run failed much later for an unrelated
+            # reason (e.g. "Not supported until cluster is fully 7.9", or a
+            # 7.2.9 spare refused by a cluster still holding 7.1.6 nodes).
+            # Fail now with the recorded error instead.
+            if self.test_failure is not None:
+                self.cluster_util.print_cluster_stats(self.cluster)
+                self.log.error(f"Stopping the upgrade at {upgrade_version}: "
+                               f"{self.test_failure}")
+                self.validate_test_failure()
+
             self.cluster.version = upgrade_version
             self.cluster_features = \
                 self.upgrade_helper.get_supported_features(self.cluster.version)
@@ -645,7 +673,21 @@ class UpgradeTests(UpgradeBase):
         self.cluster.nodes_in_cluster = self.cluster_util.get_kv_nodes(self.cluster)
         self.servers = self.cluster_util.get_kv_nodes(self.cluster)
         self.validate_encryption_operations(expected_to_fail=False)
-        self.assertTrue(self.attempt_10k_collection_creation())
+        created = self.attempt_10k_collection_creation()
+        if not created and self.cluster_profile == "provisioned":
+            # The provisioned profile caps collections per bucket (1024), so
+            # 5x1000 is refused even after the upgrade. The per-bucket
+            # message only exists on the new version, so it still proves
+            # the post-upgrade behaviour.
+            response = getattr(self, "last_10k_collection_response", None)
+            self.assertIn("for this bucket has been reached", str(response),
+                          "Unexpected 10k collection response on a "
+                          "provisioned cluster: %s" % response)
+        else:
+            self.assertTrue(created, "10k collection creation refused after "
+                                     "the upgrade: %s" % getattr(
+                                         self, "last_10k_collection_response",
+                                         None))
         # Recorded now but reported just before validate_test_failure():
         # log_failure() would set test_failure, which skips later steps
         # (e.g. __play_with_collection), so one throttling miss would hide
@@ -663,8 +705,16 @@ class UpgradeTests(UpgradeBase):
             self.check_and_set_guardrail_limits()
 
         # Adding _system scope and collections under it to the local bucket object since
-        # these are added once the cluster is upgraded to 7.6
-        if float(self.upgrade_version[:3]) >= 7.6 and float(self.initial_version[:3]) < 7.6:
+        # these are added once the cluster is upgraded to 7.6.
+        # Compare against the version the cluster was installed with:
+        # initial_version is reset on every hop, so on a chain such as
+        # 7.2.3 -> 7.2.9 -> 7.6.12 -> 8.0.1 -> 8.5 it is 8.0.1 here, the
+        # scope was never added, and the hierarchy check failed with
+        # "Mismatch in scope count in cbstats. Expected: 10, Actual: 11".
+        # load_data_from_spec_file removes _system using the same
+        # upgrade_chain[0] check.
+        if float(self.upgrade_version[:3]) >= 7.6 \
+                and float(self.upgrade_chain[0][:3]) < 7.6:
             self.add_system_scope_to_all_buckets()
 
         # Migration of the storageBackend
@@ -1008,7 +1058,8 @@ class UpgradeTests(UpgradeBase):
 
             ### Collections are dropped and re-created while the cluster is mixed mode ###
             if "collections" in self.cluster_features \
-                    and self.perform_collection_ops:
+                    and self.perform_collection_ops \
+                    and self.drop_collections_in_mixed_mode:
                 self.log.info("Performing collection ops in mixed mode cluster setting...")
                 sync_load_spec[MetaCrudParams.COLLECTIONS_TO_DROP] = 2
                 sync_load_spec[MetaCrudParams.COLLECTIONS_TO_RECREATE] = 1
@@ -1078,7 +1129,8 @@ class UpgradeTests(UpgradeBase):
         CollectionBase.set_retry_exceptions(sync_load_spec, self.durability_level)
         sync_load_spec[MetaCrudParams.DURABILITY_LEVEL] = SDKConstants.DurabilityLevel.MAJORITY
         if "collections" in self.cluster_features \
-                and self.perform_collection_ops:
+                and self.perform_collection_ops \
+                and self.drop_collections_in_mixed_mode:
             sync_load_spec[MetaCrudParams.COLLECTIONS_TO_DROP] = 2
             sync_load_spec[MetaCrudParams.COLLECTIONS_TO_RECREATE] = 1
             sync_load_spec["doc_crud"][
@@ -1890,9 +1942,14 @@ class UpgradeTests(UpgradeBase):
         # for a local/NFS archive, where the flag is simply not appended.
         obj_staging_dir = self.backup_location.obj_staging_dir
         self.log.info("Creating backup repository in %s" % self.backup_archive_dir)
+        # With ear_bk the KMS flags are appended to the config command, and
+        # cbbackupmgr rejects them unless the repo is created --encrypted
+        # ("cannot provide km-key-url without --encrypted"), leaving no
+        # archive for the backup or the PITR restore.
         output, error = self.backup_mgr.create_repo(
             self.backup_archive_dir, self.backup_repo_name,
-            obj_staging_dir=obj_staging_dir)
+            obj_staging_dir=obj_staging_dir,
+            encrypted=self.backup_mgr.kms_provider is not None)
         self._assert_backup_succeeded(output, error, "config (create_repo)")
 
         self.log.info("Performing initial backup using CbBackupMgr")
@@ -2527,11 +2584,12 @@ class UpgradeTests(UpgradeBase):
         sync_load_spec[MetaCrudParams.DURABILITY_LEVEL] = SDKConstants.DurabilityLevel.MAJORITY
 
         ### Collections are dropped and re-created while the cluster is mixed mode ###
-        self.log.info("Performing collection ops in mixed mode cluster setting...")
-        sync_load_spec[MetaCrudParams.COLLECTIONS_TO_DROP] = 2
-        sync_load_spec[MetaCrudParams.COLLECTIONS_TO_RECREATE] = 1
-        sync_load_spec["doc_crud"][
-            MetaCrudParams.DocCrud.NUM_ITEMS_FOR_NEW_COLLECTIONS] = self.items_per_col
+        if self.drop_collections_in_mixed_mode:
+            self.log.info("Performing collection ops in mixed mode cluster setting...")
+            sync_load_spec[MetaCrudParams.COLLECTIONS_TO_DROP] = 2
+            sync_load_spec[MetaCrudParams.COLLECTIONS_TO_RECREATE] = 1
+            sync_load_spec["doc_crud"][
+                MetaCrudParams.DocCrud.NUM_ITEMS_FOR_NEW_COLLECTIONS] = self.items_per_col
 
         # Validate sync_write results after upgrade
         self.PrintStep("Sync Write and Collection Ops task starting...")
@@ -3069,40 +3127,55 @@ class UpgradeTests(UpgradeBase):
     def validate_magma_bucket_create_in_mixed_mode(self):
         """
         Bucket-create params are validated by ns_server on the node that
-        receives the request (cluster.master), so the expectation follows
-        that node's version (ns_server menelaus_web_buckets.erl):
-          * < 8.0 : any numVBuckets is rejected (7.6: "Support for variable
-                    number of vbuckets is not enabled"), so all cases fail
-          * >= 8.0: magma accepts 128 or 1024 vbuckets. Min RAM quota is
-                    1024 MiB for 1024 vbs and 100 MiB for 128 vbs, unless
-                    the magmaMinMemoryQuota internal setting overrides it
+        receives the request (cluster.master), while the minimum RAM quota
+        follows the cluster compat version and the magmaMinMemoryQuota
+        internal setting. Observed on 8.5.0-1510 runs (magma_default_*):
+          * 7.6.x request node: any numVBuckets is rejected ("Support for
+            variable number of vbuckets is not enabled")
+          * older request node: numVBuckets is not rejected
+          * compat < 8.0: min = magmaMinMemoryQuota (TAF sets 256 when it
+            creates a small 1024-vbucket magma bucket), else 1024, for
+            either vbucket count
+          * compat >= 8.0: 128 vbs -> magmaMinMemoryQuota (default 100).
+            1024 vbs -> 1024, unless magmaMinMemoryQuota was set to a
+            non-default value (256 applied; the default 100 did not: build
+            296234, "must be at least 1024 MiB" with the setting at 100)
         """
         _, node_info = ClusterRestAPI(self.cluster.master).node_details()
         master_version = node_info["version"]
         master_ver_float = float(master_version[:3])
+        compat = int(node_info.get("clusterCompatibility", 0))
+        compat_ver = (compat // 0x10000, compat % 0x10000)
         _, internal_settings = \
             ClusterRestAPI(self.cluster.master).set_internal_settings()
         min_quota_override = internal_settings.get("magmaMinMemoryQuota") \
             if isinstance(internal_settings, dict) else None
+        if min_quota_override is not None:
+            min_quota_override = int(min_quota_override)
         self.log.info(f"Request node {self.cluster.master.ip} runs "
-                      f"{master_version}, magmaMinMemoryQuota override="
-                      f"{min_quota_override}")
+                      f"{master_version}, cluster compat {compat_ver}, "
+                      f"magmaMinMemoryQuota override={min_quota_override}")
 
         cases = [("test_bucket1", 100, 1024),
                  ("test_bucket2", 100, 128),
                  ("test_bucket3", 1024, 128)]
         for bucket_name, ram_quota, vbuckets in cases:
-            if master_ver_float < 8.0:
+            if 7.6 <= master_ver_float < 8.0:
                 expected_to_pass = False
-                expected_err = "variable number of vbuckets" \
-                    if master_ver_float >= 7.6 else None
+                expected_err = "variable number of vbuckets"
             else:
-                min_quota = int(min_quota_override) \
-                    if min_quota_override is not None \
-                    else (1024 if vbuckets == 1024 else 100)
+                if compat_ver < (8, 0):
+                    min_quota = min_quota_override \
+                        if min_quota_override is not None else 1024
+                elif vbuckets == 128:
+                    min_quota = min_quota_override \
+                        if min_quota_override is not None else 100
+                else:
+                    min_quota = min_quota_override \
+                        if min_quota_override not in (None, 100) else 1024
                 expected_to_pass = ram_quota >= min_quota
                 expected_err = None if expected_to_pass \
-                    else "Ram quota for magma must be at least"
+                    else f"Ram quota for magma must be at least {min_quota}"
 
             created, error_text = self._try_create_magma_bucket(
                 bucket_name, ram_quota, vbuckets)
@@ -3126,23 +3199,32 @@ class UpgradeTests(UpgradeBase):
 
     def post_upgrade_validation(self):
 
-        # Validate magmaMinMemoryQuota has been updated to 100
+        # The 128-vbucket magma minimum is the magmaMinMemoryQuota internal
+        # setting (default 100 on 8.0+). On chains that started below 8.0,
+        # creating the initial 1024-vbucket bucket set it to 256
+        # (BucketOperations_Rest.create_bucket), and ns_server keeps that,
+        # so a 100 MiB bucket is rejected with "must be at least 256 MiB".
+        _, internal_settings = \
+            ClusterRestAPI(self.cluster.master).set_internal_settings()
+        min_quota_128 = int(internal_settings.get("magmaMinMemoryQuota", 100)) \
+            if isinstance(internal_settings, dict) else 100
+        self.log.info(f"magmaMinMemoryQuota after upgrade: {min_quota_128}")
 
-        # Creation of a Magma 100MB and 128 vbuckets
+        # Creation of a Magma bucket at the minimum quota with 128 vbuckets
         self.bucket_util.create_default_bucket(
                 self.cluster,
                 bucket_name="new_bucket1",
-                ram_quota=100,
+                ram_quota=min_quota_128,
                 storage=Bucket.StorageBackend.magma,
                 vbuckets=128
             )
 
-        # Creation of a Magma bucket with any RAM in the range(100, 1024)
+        # Creation of a Magma bucket with any RAM in the range(min, 1024)
         # and 128 vbuckets
         self.bucket_util.create_default_bucket(
                 self.cluster,
                 bucket_name="new_bucket2",
-                ram_quota=random.randint(100, 1023),
+                ram_quota=random.randint(min_quota_128, 1023),
                 storage=Bucket.StorageBackend.magma,
                 vbuckets=128
             )

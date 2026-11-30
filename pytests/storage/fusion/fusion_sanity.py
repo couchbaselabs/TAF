@@ -80,6 +80,26 @@ class FusionSanity(MagmaBaseTest, FusionBase):
             self.sync_stats_th.join()
 
 
+    def _resume_crashing_once_persisted(self, phase):
+        """Resume the memcached-kill loop only after the writes of 'phase'
+        are on disk on every node (active and replica).
+
+        A finished load only means the writes were acknowledged. Resuming
+        the kills straight away lost the creates still in the disk-write
+        queue (296289: 20M docs per bucket, crashes resumed the moment the
+        load returned, buckets ended 22,652 / 41,742 / 63,427 short).
+        """
+        self.log.info(f"Waiting for {phase} to be persisted before resuming "
+                      f"the memcached crash loop")
+        try:
+            self.bucket_util._wait_for_stats_all_buckets(
+                self.cluster, self.cluster.buckets, timeout=3600)
+            self.bucket_util._wait_for_stats_all_buckets(
+                self.cluster, self.cluster.buckets, cbstat_cmd="all",
+                stat_name="ep_queue_size", timeout=3600)
+        finally:
+            self.resume_crashing()
+
     def start_optional_monitor_threads(self):
         # Shared by test_fusion_data_lifecycle and test_fusion_longevity
         if self.monitor_log_store:
@@ -107,7 +127,7 @@ class FusionSanity(MagmaBaseTest, FusionBase):
 
         self.initial_load()
         if self.crash_during_test:
-            self.resume_crashing()
+            self._resume_crashing_once_persisted("the initial load")
         sleep_time = 120 + self.fusion_upload_interval + 30
         self.sleep(sleep_time, "Sleep after data loading")
 
@@ -316,7 +336,8 @@ class FusionSanity(MagmaBaseTest, FusionBase):
                         self.doc_loading_tm.get_task_result(task)
                 finally:
                     if self.crash_during_test:
-                        self.resume_crashing()
+                        self._resume_crashing_once_persisted(
+                            "the rebalance-time create load")
 
                 # Perform reads when no extent migration has taken place yet
                 self.perform_batch_reads(start=self.deleted_upto)
@@ -1437,6 +1458,32 @@ class FusionSanity(MagmaBaseTest, FusionBase):
         return reupload_count_dict
 
 
+    # perform_workload() sets the doc-op ranges and percentages on self and
+    # java_doc_loader() reads them back per bucket while it creates the
+    # Sirius tasks. Two run_workload_custom threads (the create and read loads
+    # of test_fusion_rebalance_scale_up_down_loop) did that at the same time,
+    # so the read thread's reset_doc_params() turned the create thread's
+    # second bucket into a read: magma.1 ended with 20M of 40M docs in
+    # 296419/296423. Task creation is serialised; the loads still run in
+    # parallel.
+    _workload_setup_lock = threading.Lock()
+
+    def _record_workload_error(self, msg):
+        self.log.error(msg)
+        if getattr(self, "workload_errors", None) is None:
+            self.workload_errors = list()
+        self.workload_errors.append(msg)
+
+    def _start_workload_batch(self, buckets, start, end, ops_rate, doc_op):
+        with self._workload_setup_lock:
+            return self.perform_workload(start, end, buckets=buckets,
+                                         ops_rate=ops_rate, doc_op=doc_op,
+                                         wait=False)
+
+    def _wait_workload_batch(self, tasks):
+        return [task for task in tasks
+                if not self.doc_loading_tm.get_task_result(task)]
+
     def run_workload_custom(self, bucket_batch_size, start, end, ops_rate=10000,
                             sleep_before_start=0, doc_op="create"):
 
@@ -1447,19 +1494,32 @@ class FusionSanity(MagmaBaseTest, FusionBase):
             bucket_names = ', '.join(bucket.name for bucket in buckets_batch)
             self.log.info(f"Performing data load of type: {doc_op} on {bucket_names}")
             try:
-                self.perform_workload(start, end, buckets=buckets_batch,
-                                      ops_rate=ops_rate,
-                                      doc_op=doc_op)
+                tasks = self._start_workload_batch(buckets_batch, start, end,
+                                                   ops_rate, doc_op)
+                failed = self._wait_workload_batch(tasks)
+                if failed and doc_op == "create":
+                    # The DocLoader runs with retry=0 and no durability, so
+                    # creates that time out while vbuckets move are lost
+                    # (296419: magma.0 258 short of 40M). Sirius updates are
+                    # upserts, so re-applying the range recreates only the
+                    # missing keys with the same values.
+                    self.log.warning(f"create {start}:{end} on {bucket_names}"
+                                     f" had failed ops, re-applying the "
+                                     f"range as upserts")
+                    tasks = self._start_workload_batch(buckets_batch, start,
+                                                       end, ops_rate, "update")
+                    failed = self._wait_workload_batch(tasks)
+                if failed:
+                    self._record_workload_error(
+                        f"{doc_op} {start}:{end} on {bucket_names}: "
+                        f"{len(failed)} loader task(s) reported failures: "
+                        f"{[task.thread_name for task in failed]}")
             except Exception as e:
                 # This runs in a thread, where an exception only ends the
                 # thread. Record it so the caller can fail with the real
                 # error instead of a count mismatch for the batches that
                 # never ran.
-                self.log.error(f"{doc_op} workload {start}:{end} on "
-                               f"{bucket_names} failed: {e}")
-                if getattr(self, "workload_errors", None) is None:
-                    self.workload_errors = list()
-                self.workload_errors.append(
+                self._record_workload_error(
                     f"{doc_op} {start}:{end} on {bucket_names}: {e}")
                 raise
             self.sleep(10, "Wait after one batch")

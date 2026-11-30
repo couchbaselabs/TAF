@@ -1,4 +1,5 @@
 import random
+from cb_server_rest_util.cluster_nodes.cluster_nodes_api import ClusterRestAPI
 from storage.guardrails.guardrails_base import GuardrailsBase
 
 
@@ -18,12 +19,56 @@ class BucketGuardrails(GuardrailsBase):
     def tearDown(self):
         super(BucketGuardrails, self).tearDown()
 
+    def fit_bucket_ram_quota(self, buckets_to_create, min_quota=100):
+        """
+        Lower self.bucket_ram_quota so buckets_to_create new buckets, plus
+        one more, fit in the cluster's KV memory quota next to the existing
+        buckets.
+
+        With the conf's fixed quota (e.g. 20 x 512 MiB on a 9552 MiB node)
+        the buckets don't fit. ns_server still accepted the parallel creates
+        (ramSummary otherBuckets > total), but every later create, including
+        the one the guardrail test expects to be refused by the bucket-count
+        guardrail, failed with "RAM quota specified is too large" instead.
+        The extra bucket is for that create / the delete+recreate cycle.
+        """
+        if not self.bucket_ram_quota:
+            return
+        status, content = ClusterRestAPI(self.cluster.master).cluster_details()
+        if not status or "memoryQuota" not in content:
+            self.log.warning("Could not read the KV memory quota, keeping "
+                             "bucket_ram_quota={}: {}".format(
+                                 self.bucket_ram_quota, content))
+            return
+        kv_quota = int(content["memoryQuota"])
+        used = sum(int(bucket.ramQuotaMB) for bucket in self.cluster.buckets)
+        fitted = (kv_quota - used) // (buckets_to_create + 1)
+        self.log.info("KV quota {} MiB, existing buckets {} MiB, {} new "
+                      "buckets (+1 spare) -> at most {} MiB each, "
+                      "bucket_ram_quota={}".format(kv_quota, used,
+                                                   buckets_to_create, fitted,
+                                                   self.bucket_ram_quota))
+        if fitted >= int(self.bucket_ram_quota):
+            return
+        if fitted < min_quota:
+            self.log.warning("Only {} MiB per bucket is available, below the "
+                             "{} MiB minimum; keeping bucket_ram_quota={}. "
+                             "Bucket creates may fail on RAM quota rather "
+                             "than on the guardrail".format(
+                                 fitted, min_quota, self.bucket_ram_quota))
+            return
+        self.log.info("Lowering bucket_ram_quota from {} to {} MiB so the "
+                      "buckets fit in the KV quota".format(
+                          self.bucket_ram_quota, fitted))
+        self.bucket_ram_quota = fitted
+
 
     def test_max_bucket_guardrail(self):
         buckets_to_create = int(self.cpu_cores / self.cores_per_bucket)
         self.log.info("Max number of buckets allowed in the cluster according "
                       "to the guardrail = {}".format(buckets_to_create))
         buckets_to_create -= len(self.cluster.buckets)
+        self.fit_bucket_ram_quota(buckets_to_create)
 
         self.log.info("Creating buckets...")
         buckets_created = self.bucket_util.create_multiple_buckets(
@@ -63,6 +108,7 @@ class BucketGuardrails(GuardrailsBase):
         self.log.info("Max number of buckets allowed in the cluster according "
                       "to the guardrail = {}".format(buckets_to_create))
         buckets_to_create -= len(self.cluster.buckets)
+        self.fit_bucket_ram_quota(buckets_to_create)
 
         self.log.info("Creating buckets...")
         buckets_created = self.bucket_util.create_multiple_buckets(

@@ -13,12 +13,27 @@ import socket
 import concurrent.futures
 import threading
 import shutil
+import traceback
+from collections import deque
 
 # Constants that don't vary
 REBALANCE_PLAN_FILE = "/root/fusion/reb_plan.json"
 MANIFEST_OUTPUT_DIR = "/root/fusion/out"
 NODE_PORT = 18091
 DATA_PATH = "/data"
+
+def _raise_for_status(response):
+    """response.raise_for_status(), but with ns_server's response body in
+    the message. The body says why a request was rejected (e.g. why
+    /controller/addNode or /controller/rebalance returned 400); the stock
+    HTTPError only has the status line and URL."""
+    try:
+        response.raise_for_status()
+    except requests.exceptions.HTTPError as e:
+        body = (response.text or "").strip()[:2000]
+        raise requests.exceptions.HTTPError(
+            f"{e}. Response body: {body}", response=response) from None
+
 
 def load_config(config_file: str, env: str) -> dict:
     if not config_file:
@@ -118,7 +133,7 @@ class RebalanceAutomation:
                 retry_count -= 1
                 start_time = time.time()
                 response = requests.post(url, auth=self.auth, data=data)
-                response.raise_for_status()
+                _raise_for_status(response)
                 plan_data = response.json()
                 end_time = time.time()
 
@@ -198,7 +213,7 @@ class RebalanceAutomation:
                 auth=self.auth,
                 json=nodes_config
             )
-            response.raise_for_status()
+            _raise_for_status(response)
             return response.status_code
         except requests.exceptions.RequestException as e:
             print(f"Failed to upload mounted volumes: {str(e)}")
@@ -229,17 +244,25 @@ class RebalanceAutomation:
 
             # Use thread-safe printing
             print_lock = threading.Lock()
+            # Last lines this node printed, for the failure message: the
+            # stream below consumes stderr, so stderr.read() after exit is
+            # empty and the error used to carry no reason at all.
+            recent_output = deque(maxlen=30)
 
             # Stream both stdout and stderr in real-time
             while not stdout.channel.exit_status_ready():
                 if stdout.channel.recv_ready():
                     stdout_line = stdout.channel.recv(1024).decode('utf-8', errors='ignore')
                     if stdout_line:
+                        recent_output.extend(stdout_line.splitlines())
                         with print_lock:
                             print(f"[{node}] {stdout_line}", end='')
                 if stderr.channel.recv_stderr_ready():
                     stderr_line = stderr.channel.recv_stderr(1024).decode('utf-8', errors='ignore')
                     if stderr_line:
+                        recent_output.extend(
+                            line for line in stderr_line.splitlines()
+                            if "unable to resolve host" not in line)
                         with print_lock:
                             print(f"[{node}] {stderr_line}", end='', file=sys.stderr)
 
@@ -248,8 +271,9 @@ class RebalanceAutomation:
             if exit_status != 0:
                 stderr_output = stderr.read().decode('utf-8', errors='ignore')
                 raise Exception(
-                    f"Command failed on node {node} with exit status {exit_status}\n"
-                    f"STDERR:\n{stderr_output}"
+                    f"Command failed on node {node} with exit status "
+                    f"{exit_status}. STDERR: {stderr_output.strip()} "
+                    f"Last output lines: {' || '.join(recent_output)}"
                 )
 
         except Exception as e:
@@ -287,7 +311,7 @@ class RebalanceAutomation:
         try:
             print("Forcing sync to log store...")
             response = requests.post(url, auth=self.auth)
-            response.raise_for_status()
+            _raise_for_status(response)
             print(f"Force sync completed - Status: {response.status_code}")
             return response.status_code
         except requests.exceptions.RequestException as e:
@@ -313,7 +337,7 @@ class RebalanceAutomation:
 
         try:
             response = requests.post(url, auth=self.auth, data=data)
-            response.raise_for_status()
+            _raise_for_status(response)
             return response.status_code
         except requests.exceptions.RequestException as e:
             print(f"Failed to start rebalance: {str(e)}")
@@ -330,7 +354,7 @@ class RebalanceAutomation:
                 auth=self.auth,
                 data={'dataPath': DATA_PATH}
             )
-            response.raise_for_status()
+            _raise_for_status(response)
             print(f"Successfully initialized node {node}")
         except requests.exceptions.RequestException as e:
             print(f"Failed to initialize node {node}: {str(e)}")
@@ -358,7 +382,7 @@ class RebalanceAutomation:
                     'password': self.auth[1]
                 }
                 response = requests.post(add_url, auth=self.auth, data=data)
-                response.raise_for_status()
+                _raise_for_status(response)
                 print(f"Successfully added node: {node}")
             except Exception as e:
                 print(f"Failed to add node {node}: {str(e)}")
@@ -513,7 +537,12 @@ def main():
             print("Acceleration completed successfully!")
 
     except Exception as e:
-        print(f"Error during rebalance automation: {str(e)}", file=sys.stderr)
+        # Type and repr as well: some exceptions (e.g. socket timeouts) have
+        # an empty str(), which left 'Error during rebalance automation:'
+        # with no reason.
+        print(f"Error during rebalance automation: {type(e).__name__}: "
+              f"{str(e) or repr(e)}", file=sys.stderr)
+        traceback.print_exc()
         sys.exit(1)
 
 if __name__ == "__main__":

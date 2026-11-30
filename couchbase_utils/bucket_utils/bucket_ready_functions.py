@@ -1121,6 +1121,29 @@ class DocLoaderUtils(object):
                                         in str(exception):
                                     ambiguous_state = True
 
+                            if not ambiguous_state \
+                                    and op_type == DocLoading.Bucket.DocOps.CREATE \
+                                    and SDKException.check_if_exception_exists(
+                                        SDKException.DocumentExistsException,
+                                        str(exception)):
+                                # The SDK retried an ambiguous insert itself
+                                # and its retry hit the doc the first attempt
+                                # wrote. Count it as ours only if the stored
+                                # value is the one we wrote, so a genuinely
+                                # pre-existing doc still fails.
+                                stored = client.read(
+                                    key, timeout=op_data["sdk_timeout"],
+                                    time_unit=op_data["sdk_timeout_unit"])
+                                expected_val = failed_doc.get("value", None)
+                                ambiguous_state = stored["status"] and (
+                                    stored["value"] == expected_val
+                                    or str(stored["value"]) == str(expected_val))
+                                DocLoaderUtils.log.info(
+                                    "Key %s: initial DocumentExists on create, "
+                                    "stored value %s the loaded value"
+                                    % (key, "matches" if ambiguous_state
+                                       else "does not match"))
+
                             if op_type in DocLoading.Bucket.DOC_OPS:
                                 result = client.crud(
                                     op_type, key, failed_doc.get("value", None),

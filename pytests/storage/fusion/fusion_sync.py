@@ -361,6 +361,14 @@ class FusionSync(MagmaBaseTest, FusionBase):
         self.monitor_du = False
         du_th.join()
 
+        # While the log files were immutable, every checkpoint that had to
+        # rewrite or remove one failed (8.5.0-1510: 106-187 checkpoint
+        # failures per node and bucket, nothing else), and the tearDown
+        # health check flagged those. They are caused by the test. Count
+        # only failures from here on, now the files are writable again.
+        self.record_fusion_failure_baseline(
+            reason="log files were immutable on purpose until now")
+
 
     def test_crash_during_large_file_sync(self):
 
@@ -1142,6 +1150,7 @@ class FusionSync(MagmaBaseTest, FusionBase):
             self.nfs_server, self.nfs_server_path)
         self.assertGreater(log_count_before_flush, 0,
                            "Expected log files on NFS before flush, found 0")
+        pre_flush_logs = self._list_nfs_log_files()
 
         # Enable flush and flush all buckets
         for bucket in self.cluster.buckets:
@@ -1158,27 +1167,38 @@ class FusionSync(MagmaBaseTest, FusionBase):
         sleep_time = 120 + self.fusion_upload_interval + 60
         self.sleep(sleep_time, "Wait after flushing buckets for upload interval")
 
-        # Verify log store has no data after flush. Cleanup of the old logs
-        # is asynchronous, so poll for a while before calling it a failure
-        # (8.5.0-1510 still had 388 files after the single fixed sleep).
+        # The pre-flush logs must go. The log store isn't empty after a
+        # flush, though: Fusion stays enabled and the flushed, empty
+        # vBuckets write logs of their own (8.5.0-1510: 188 files before
+        # the flush, a steady 384 after it). So check that the files from
+        # before the flush are removed, and report the new ones apart.
+        # Cleanup is asynchronous, so poll before calling it a failure.
         flush_cleanup_timeout = int(self.input.param(
             "flush_log_cleanup_timeout", 900))
-        self.log.info(f"Checking log files on NFS after flush (expected 0, "
-                      f"waiting up to {flush_cleanup_timeout}s)")
+        self.log.info(f"Checking that the {len(pre_flush_logs)} pre-flush "
+                      f"log files leave NFS (waiting up to "
+                      f"{flush_cleanup_timeout}s)")
         end_time = time.time() + flush_cleanup_timeout
         while True:
-            _, log_count_after_flush = self.check_log_files_on_nfs(
-                self.nfs_server, self.nfs_server_path)
-            if log_count_after_flush == 0 or time.time() > end_time:
+            current_logs = self._list_nfs_log_files()
+            stale_logs = pre_flush_logs & current_logs
+            if not stale_logs or time.time() > end_time:
                 break
-            self.log.info(f"{log_count_after_flush} log files still on NFS "
-                          f"after flush")
+            self.log.info(f"{len(stale_logs)} of {len(pre_flush_logs)} "
+                          f"pre-flush log files still on NFS, "
+                          f"{len(current_logs - pre_flush_logs)} new ones")
             self.sleep(60, "Waiting for log store cleanup after flush")
-        self.assertEqual(log_count_after_flush, 0,
-                         f"Expected 0 log files on NFS after flush, found "
-                         f"{log_count_after_flush} after waiting "
-                         f"{flush_cleanup_timeout}s past the upload "
-                         f"interval (log store not cleaned up after flush)")
+        self.log.info(f"After the flush: {len(current_logs)} log files on "
+                      f"NFS, {len(stale_logs)} of them from before the "
+                      f"flush")
+        self.assertEqual(
+            len(stale_logs), 0,
+            f"{len(stale_logs)} of the {len(pre_flush_logs)} log files "
+            f"written before the flush are still on NFS "
+            f"{flush_cleanup_timeout}s after the upload interval (log store "
+            f"not cleaned up after flush; orphaned logs may only be "
+            f"reclaimed by the orphan-log janitor after 24h of memcached "
+            f"uptime, cf. MB-75664). Examples: {sorted(stale_logs)[:5]}")
 
         # Verify Fusion is (still) in 'enabled' state after flush
         fusion_enabled_after_flush = self.monitor_fusion_state_transition(state="enabled", timeout=300)
@@ -1605,6 +1625,17 @@ class FusionSync(MagmaBaseTest, FusionBase):
         self.log.info(f"Deleted log-store segments in {len(kvstore_dirs)} "
                       f"kvstore dir(s)")
 
+
+    def _list_nfs_log_files(self):
+        """Paths of every Fusion log file under the NFS log store."""
+        ssh = RemoteMachineShellConnection(self.nfs_server)
+        try:
+            o, _ = ssh.execute_command(
+                f"find {self.nfs_server_path} -name 'log-*' -type f "
+                f"2>/dev/null", debug=False)
+        finally:
+            ssh.disconnect()
+        return {line.strip() for line in o if line.strip()}
 
     def delete_chronicle_volume_state(self, bucket):
         # volumeState holds the Fusion term and the checkpoint LogID.

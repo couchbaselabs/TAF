@@ -126,6 +126,29 @@ class MagmaRollbackTests(MagmaBaseTest):
             setattr(self, op + "_start", new_start)
             setattr(self, op + "_end", new_start + mem_only_items)
 
+    @staticmethod
+    def next_targeted_start(gen, start):
+        """
+        First doc index after the keys a targeted generator handed out.
+
+        genrate_docs_basic(start, n, target_vbucket) scans doc indexes from
+        'start' and keeps the first n keys that hash into target_vbucket, so
+        it consumes about n * num_vbuckets / len(target_vbucket) indexes, not
+        n. Moving the next window on by only n made consecutive batches to
+        the same vbuckets reuse keys: the overlapping creates failed with
+        DocumentExistsException (46,875 of the 2nd 50,000 batch in
+        test_magma_rollback_on_all_nodes), so ep_queue_size never reached
+        the expected count.
+        """
+        keys = getattr(gen, "pre_generated_keys", None)
+        if not keys:
+            return start + len(gen)
+        last_key = keys[max(keys)]
+        doc_index = start
+        while gen.get_key(doc_index) != last_key:
+            doc_index += 1
+        return doc_index + 1
+
     def test_magma_rollback_with_CDC(self):
         '''
          -- Multiple upsert ops so that some historical data
@@ -282,33 +305,47 @@ class MagmaRollbackTests(MagmaBaseTest):
             self.fail("Not enough nodes/replicas in the cluster/bucket \
             to test rollback")
         self.num_rollbacks = self.input.param("num_rollbacks", 10)
-        shell = RemoteMachineShellConnection(self.cluster.master)
-        cbstats = Cbstats(self.cluster.master)
+        # Node A: persistence is stopped, the keys are targeted at its active
+        # vbuckets and memcached is killed - all on the same node. Persistence
+        # used to be stopped on nodes_in_cluster[0] while the target vbuckets
+        # were read from, and memcached killed on, cluster.master. When the
+        # two differ (296168: master .219, nodes_in_cluster[0] .217), node A
+        # held the batch as replicas, so vb_replica_queue_size stayed at
+        # rollback_items and the wait for 0 timed out.
+        node_a = self.cluster.master
+        other_nodes = [node for node in self.cluster.nodes_in_cluster
+                       if node.ip != node_a.ip]
+        shell = RemoteMachineShellConnection(node_a)
+        cbstats = Cbstats(node_a)
         self.target_vbucket = cbstats.vbucket_list(self.cluster.buckets[0].
                                                    name)
         cbstats.disconnect()
         start = self.num_items
         self.gen_read = copy.deepcopy(self.gen_create)
         for _ in range(1, self.num_rollbacks+1):
-            # Stopping persistence on NodeA
-            mem_client = MemcachedClientHelper.direct_client(
-                self.cluster.nodes_in_cluster[0], self.cluster.buckets[0])
-            mem_client.stop_persistence()
+            # Stopping persistence on NodeA. loadgen_docs writes to every
+            # bucket and the queue-size waits below check every bucket, so
+            # persistence is stopped on every bucket (it used to be only
+            # buckets[0], so the wait for rollback_items queued failed on
+            # magma.1 in the multi-bucket confs).
+            for bucket in self.cluster.buckets:
+                mem_client = MemcachedClientHelper.direct_client(node_a,
+                                                                 bucket)
+                mem_client.stop_persistence()
+                mem_client.close()
             self.gen_create = self.genrate_docs_basic(start, mem_only_items,
                                                       self.target_vbucket)
 
             self.loadgen_docs(_sync=True,
                               retry_exceptions=self.retry_exceptions)
             # gen_create.itr is not a cursor on the sirius (range based)
-            # loaders - see advance_doc_ranges(). Move the window on by the
-            # block that was just loaded.
-            start += mem_only_items
+            # loaders - see advance_doc_ranges() / next_targeted_start().
+            start = self.next_targeted_start(self.gen_create, start)
 
-            ep_queue_size_map = {self.cluster.nodes_in_cluster[0]:
-                                 mem_only_items}
-            vb_replica_queue_size_map = {self.cluster.nodes_in_cluster[0]: 0}
+            ep_queue_size_map = {node_a: mem_only_items}
+            vb_replica_queue_size_map = {node_a: 0}
 
-            for node in self.cluster.nodes_in_cluster[1:]:
+            for node in other_nodes:
                 ep_queue_size_map.update({node: 0})
                 vb_replica_queue_size_map.update({node: 0})
 
@@ -335,14 +372,16 @@ class MagmaRollbackTests(MagmaBaseTest):
                 else:
                     self.log.info("Fusion already enabled, skipping enable_fusion() call")
 
-            self.assertTrue(self.bucket_util._wait_warmup_completed(
-                self.cluster.buckets[0],
-                servers=[self.cluster.master],
-                wait_time=self.wait_timeout * 10))
+            for bucket in self.cluster.buckets:
+                self.assertTrue(self.bucket_util._wait_warmup_completed(
+                    bucket,
+                    servers=[node_a],
+                    wait_time=self.wait_timeout * 10))
             self.sleep(10, "Not Required, but waiting for 10s after warm up")
 
-            self.bucket_util.verify_stats_for_bucket(self.cluster, self.buckets[0], items,
-                                                     timeout=300)
+            for bucket in self.cluster.buckets:
+                self.bucket_util.verify_stats_for_bucket(self.cluster, bucket,
+                                                         items, timeout=300)
 
         data_validation = self.task.async_validate_docs(
                 self.cluster, self.cluster.buckets[0],
@@ -782,8 +821,9 @@ class MagmaRollbackTests(MagmaBaseTest):
                                   retry_exceptions=self.retry_exceptions)
 
                 # see advance_doc_ranges() - gen_create.itr never advances
-                # on the sirius loaders
-                start += mem_only_items
+                # on the sirius loaders - and next_targeted_start(): the
+                # batch used more than mem_only_items indexes
+                start = self.next_targeted_start(self.gen_create, start)
 
                 if time.time() < time_start + 60:
                     self.sleep(time_start + 60 - time.time(),
@@ -876,9 +916,8 @@ class MagmaRollbackTests(MagmaBaseTest):
                                   self.ignore_exceptions,
                                   _sync=True)
 
-                # see advance_doc_ranges() - gen_create.itr never advances
-                # on the sirius loaders
-                start_2 += mem_only_items
+                # see advance_doc_ranges() / next_targeted_start()
+                start_2 = self.next_targeted_start(self.gen_create, start_2)
 
                 self.log.debug("slave_itr == {}, Loading docs on master".format(slave_itr))
                 self.gen_create = self.genrate_docs_basic(start_2, mem_only_items,
@@ -887,9 +926,8 @@ class MagmaRollbackTests(MagmaBaseTest):
                                   self.ignore_exceptions,
                                   _sync=True)
 
-                # see advance_doc_ranges() - gen_create.itr never advances
-                # on the sirius loaders
-                start_2 += mem_only_items
+                # see advance_doc_ranges() / next_targeted_start()
+                start_2 = self.next_targeted_start(self.gen_create, start_2)
 
                 ep_queue_size_map = {self.cluster.nodes_in_cluster[0]:
                                      0}

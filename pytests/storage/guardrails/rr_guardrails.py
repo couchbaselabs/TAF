@@ -61,6 +61,41 @@ class RRGuardrails(GuardrailsBase):
                              ops_rate=ops_rate if ops_rate is not None else self.ops_rate,
                              skip_default=True)
 
+    def wait_for_rr_guardrail_state(self, expect_breached, timeout=600,
+                                    interval=10, stage=""):
+        """
+        Poll until both the resident ratio samples and ns_server's
+        cm_resource_limit_reached metric agree with expect_breached.
+
+        Both are eventually consistent (ep-engine stats -> Prometheus scrape
+        -> ns_server guardrail evaluation), so a single read right after a
+        quota change or a collection drop sees the old state.
+
+        :return: (reached, last_rr, last_cm_result)
+        """
+        end_time = time.time() + timeout
+        current_rr, cm_result = dict(), dict()
+        while True:
+            current_rr = self.check_resident_ratio(self.cluster)
+            cm_result = self.check_cm_resource_limit_reached(
+                self.cluster, "resident_ratio")
+            cm_bucket = cm_result.get(self.bucket.name, [])
+            rr_breached = self.check_if_rr_guardrail_breached(
+                self.bucket, current_rr, self.rr_guardrail_threshold)
+            cm_breached = 1 in cm_bucket
+            self.log.info("RR guardrail state {}: RR={}, threshold={}, "
+                          "cm_resource_limit_reached={}, expecting "
+                          "breached={}".format(stage, current_rr,
+                                               self.rr_guardrail_threshold,
+                                               cm_result, expect_breached))
+            if self.bucket.name in current_rr and cm_bucket \
+                    and rr_breached == expect_breached \
+                    and cm_breached == expect_breached:
+                return True, current_rr, cm_result
+            if time.time() > end_time:
+                return False, current_rr, cm_result
+            self.sleep(interval, "Wait for the RR guardrail state to settle")
+
     def test_rr_guardrail_with_data_growth(self):
 
         number_of_docs = self.input.param("number_of_docs", 10)
@@ -304,12 +339,33 @@ class RRGuardrails(GuardrailsBase):
                 break
 
         self.sleep(60, "Wait for a few seconds after dropping collections")
+        new_rr = self.check_resident_ratio(self.cluster)
+        self.log.info("Resident ratio after dropping collection = {}".format(new_rr))
+
+        # The guardrail's RR is ep_max_size / kv_logical_data_size_bytes.
+        # On magma the dropped collection's data stays in the logical data
+        # size until compaction purges it, so RR does not move after the
+        # drop by itself. Compact, then wait for RR and ns_server's
+        # guardrail state to lift before expecting writes to succeed.
+        self.log.info("Compacting bucket {} to purge the dropped "
+                      "collection".format(self.bucket.name))
+        compaction_task = self.task.async_compact_bucket(
+            self.cluster.master, self.bucket)
+        self.task_manager.get_task_result(compaction_task)
+        self.assertTrue(compaction_task.result, "Bucket compaction failed")
+        lifted, new_rr, cm_result = self.wait_for_rr_guardrail_state(
+            expect_breached=False,
+            timeout=self.input.param("rr_recovery_timeout", 600),
+            stage="after dropping a collection and compacting")
+        self.assertTrue(lifted,
+                        "RR guardrail did not lift after dropping a collection "
+                        "and compacting: RR={}, threshold={}, "
+                        "cm_resource_limit_reached={}".format(
+                            new_rr, self.rr_guardrail_threshold, cm_result))
+
         bucket_item_count3 = self.bucket_util.get_buckets_item_count(
             self.cluster, self.bucket.name)
         self.log.info("Bucket item count after dropping collections = {}".format(bucket_item_count3))
-
-        new_rr = self.check_resident_ratio(self.cluster)
-        self.log.info("Resident ratio after dropping collection = {}".format(new_rr))
 
         # Trying inserts after dropping a collection
         result = self.insert_new_docs_sdk(num_docs=number_of_docs,
@@ -859,21 +915,48 @@ class RRGuardrails(GuardrailsBase):
         self.log.info("Starting initial data load...")
         self.initial_data_load_until_guardrail_limit(self.load_till_rr)
 
-        self.log.info("Current resident ratio = {}".format(
-                                    self.check_resident_ratio(self.cluster)))
+        rr_before = self.check_resident_ratio(self.cluster)
+        self.log.info("Current resident ratio = {}".format(rr_before))
 
-        self.log.info("Changing bucket memory quota")
+        old_bucket_quota = self.bucket.ramQuotaMB
+        self.log.info("Changing bucket memory quota from {} to {} MiB".format(
+            old_bucket_quota, self.new_bucket_quota))
         self.bucket_util.update_bucket_property(self.cluster.master,
                                                 self.bucket,
                                                 ram_quota_mb=self.new_bucket_quota)
         self.bucket_util.print_bucket_stats(self.cluster)
 
-        current_rr = self.check_resident_ratio(self.cluster)
+        # RR here is kv_ep_max_size / logical data size, read from
+        # Prometheus. Right after the quota change it still reports the old
+        # max size, so the test used to decide "still breached" from a stale
+        # sample (e.g. 43/37% with a 200->512 MiB increase, where the real
+        # RR is ~100%) and then failed when the server correctly allowed the
+        # writes. Work out the expected state from the quota ratio and wait
+        # for both RR and ns_server's guardrail flag to reach it.
+        expected_rr = dict()
+        for bucket_name, node_rrs in rr_before.items():
+            expected_rr[bucket_name] = [
+                min(rr * float(self.new_bucket_quota) / float(old_bucket_quota),
+                    100) for rr in node_rrs]
+        expect_breached = self.check_if_rr_guardrail_breached(
+            self.bucket, expected_rr, self.rr_guardrail_threshold)
+        self.log.info("Expected RR after the quota change = {}, guardrail "
+                      "expected breached = {}".format(expected_rr,
+                                                      expect_breached))
+        settled, current_rr, cm_result = self.wait_for_rr_guardrail_state(
+            expect_breached=expect_breached,
+            timeout=self.input.param("rr_settle_timeout", 300),
+            stage="after changing the bucket RAM quota")
         self.log.info("Current RR after changing bucket RAM quota = {}".format(current_rr))
+        self.assertTrue(settled,
+                        "RR guardrail state did not settle to breached={} "
+                        "after changing the bucket quota {} -> {} MiB: RR={}, "
+                        "threshold={}, cm_resource_limit_reached={}".format(
+                            expect_breached, old_bucket_quota,
+                            self.new_bucket_quota, current_rr,
+                            self.rr_guardrail_threshold, cm_result))
 
-        threshold_res = self.check_if_rr_guardrail_breached(self.bucket,
-                                                            current_rr,
-                                                            self.rr_guardrail_threshold)
+        threshold_res = expect_breached
         result = self.insert_new_docs_sdk(num_docs=number_of_docs,
                                           bucket=self.bucket,
                                           doc_key="temp_docs")

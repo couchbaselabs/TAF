@@ -19,6 +19,10 @@ class FusionLease(MagmaBaseTest, FusionBase):
         subprocess.run(f"mkdir -p {self.fusion_output_dir}", shell=True, executable="/bin/bash")
         self.volume_ids = []
         self.retry_rebalance_util = RetryRebalanceUtil()
+        # Volumes metadata_dump returned a volumeState for at some point;
+        # a later 'not found' for these means the state was removed, not
+        # that it was never readable.
+        self.volumes_seen_with_state = set()
 
     def tearDown(self):
         super().tearDown()
@@ -36,19 +40,21 @@ class FusionLease(MagmaBaseTest, FusionBase):
 
     def _fetch_leases(self, ssh, volume_id, retries=3, retry_delay=2):
         """
-        Leases of a Fusion volume from metadata_dump, or None when
-        metadata_dump output could not be read (as opposed to [] for a
-        volume that has no leases).
+        Leases of a Fusion volume from metadata_dump, as (status, leases):
+          ("ok", [...])        - volumeState read; [] means no leases
+          ("not_found", None)  - chronicle has no volumeState for the volume
+          ("unreadable", None) - any other output that isn't JSON
 
-        8.5.0-1510 runs got empty output for every volume via
-        chronicle://localhost:8091 (json 'Expecting value: line 1 column 1'),
-        which the test then reported as 'failed to acquire lease'. Each
-        attempt tries localhost and then the node IP (as the janitor and
-        checkpoint tests do), takes the JSON from the first '{' line so log
-        lines before it don't break parsing, and logs the raw output, error
-        and exit code when nothing parses.
+        Each attempt tries localhost and then the node IP, takes the JSON
+        from the first '{' line, and logs raw output and exit code when
+        nothing parses. 'NotFound: ... volumeState not found' is kept apart
+        from unreadable output so the checks can tell "no volume state"
+        from "tool output we can't parse". volume_id is the plan's form,
+        which metadata_dump takes as is.
         """
         uris = ["chronicle://localhost:8091", f"chronicle://{ssh.ip}:8091"]
+        self._check_plan_volume(volume_id)
+        not_found = False
         for attempt in range(1, retries + 1):
             for uri in uris:
                 cmd = (f'/opt/couchbase/bin/fusion/metadata_dump '
@@ -61,19 +67,54 @@ class FusionLease(MagmaBaseTest, FusionBase):
                 if start is not None:
                     try:
                         metadata = json.loads("\n".join(lines[start:]))
-                        return metadata.get("leases") or []
+                        self.volumes_seen_with_state.add(volume_id)
+                        return "ok", metadata.get("leases") or []
                     except ValueError:
                         pass
+                if any("NotFound" in line and "volumeState" in line
+                       for line in lines + [str(err) for err in error]):
+                    not_found = True
+                    break
                 self.log.warning(
                     f"metadata_dump for {volume_id} via {uri} "
                     f"(attempt {attempt}/{retries}) returned no JSON. "
                     f"exit code: {exit_code}, output: {output}, "
                     f"error: {error}")
+            if not_found:
+                break
             if attempt < retries:
                 time.sleep(retry_delay)
+        if not_found:
+            self.log.warning(f"metadata_dump: chronicle has no volumeState "
+                             f"for {volume_id}")
+            return "not_found", None
         self.log.error(f"Could not read leases for {volume_id} with "
                        f"metadata_dump after {retries} attempts")
-        return None
+        return "unreadable", None
+
+    def _check_plan_volume(self, plan_volume_id):
+        """
+        Fail when a plan volume belongs to none of the test's buckets.
+
+        metadata_dump takes the plan's volumeID as is
+        ('kv/<bucketUUID>/kvstore-<vb>'; the Fusion2 reference's
+        '<bucketName>/<bucketUUID>/kv/kvstore-<vb>' is out of date on 8.5).
+        A UUID matching no test bucket means a stale plan from an earlier
+        run (see _remove_stale_plan), whose volumes all read as 'no
+        volumeState'.
+        """
+        parts = plan_volume_id.split("/")
+        if len(parts) != 3 or parts[0] != "kv":
+            return plan_volume_id
+        bucket_uuid = parts[1]
+        for bucket in self.cluster.buckets:
+            uuid = getattr(bucket, "uuid", None) \
+                or self.get_bucket_uuid(bucket.name)
+            if uuid == bucket_uuid:
+                return plan_volume_id
+        raise Exception(f"Plan volume {plan_volume_id} belongs to bucket "
+                        f"UUID {bucket_uuid}, which matches none of the "
+                        f"test's buckets (stale rebalance plan?)")
 
     def extract_volume_ids_from_plan(self, ssh, plan_file_path):
         output, error = ssh.execute_command(f'cat "{plan_file_path}"')
@@ -88,8 +129,25 @@ class FusionLease(MagmaBaseTest, FusionBase):
                     volume_ids.append(vid)
         return volume_ids
 
+    def _plan_file_path(self, rebalance_count=1):
+        return (f"/root/fusion/reb_plan_test{self.case_number}_"
+                f"{rebalance_count}.json")
+
+    def _remove_stale_plan(self, ssh, rebalance_count=1):
+        """Delete the plan file a previous run left on the master.
+
+        Every run uses the same case number, and with skip_fusion_setup=True
+        /root/fusion is never cleaned, so wait_for_plan() found the last
+        job's plan the moment the rebalance started (8.5.0-1510 build
+        297349: the monitor checked bucket f2c678fd... while the rebalance
+        moved b938dca6...) and every volume came back 'no volumeState'.
+        Call it before starting the rebalance."""
+        plan_file_path = self._plan_file_path(rebalance_count)
+        ssh.execute_command(f'rm -f "{plan_file_path}"')
+        self.log.info(f"Removed any stale rebalance plan {plan_file_path}")
+
     def wait_for_plan(self, ssh, rebalance_count=1, timeout=300, poll_interval=5):
-        plan_file_path = f"/root/fusion/reb_plan_test{self.case_number}_{rebalance_count}.json"
+        plan_file_path = self._plan_file_path(rebalance_count)
         end_time = time.time() + timeout
         while time.time() < end_time:
             out, _ = ssh.execute_command(f'test -f "{plan_file_path}" && echo 1 || echo 0')
@@ -98,48 +156,92 @@ class FusionLease(MagmaBaseTest, FusionBase):
             time.sleep(poll_interval)
         raise TimeoutError(f"Rebalance plan {plan_file_path} not found in {timeout}s")
 
-    def monitor_leases_during_rebalance(self, ssh, monitor_duration=900, poll_interval=1):
-        """Poll each volume until it acquires a lease during rebalance, fail immediately if missing."""
+    def monitor_leases_during_rebalance(self, ssh, monitor_duration=900,
+                                        poll_interval=1):
+        """Poll each volume of the rebalance plan until it shows a lease.
+
+        A volume whose state is readable but has no lease fails at once (the
+        plan's volumes are leased by prepareRebalance). A volume without a
+        volumeState in chronicle is polled again until monitor_duration;
+        if no volume of the plan ever has one within monitor_duration, the
+        check can't be made and that is the failure reported.
+        """
         plan_file = self.wait_for_plan(ssh, rebalance_count=1)
         self.volume_ids = self.extract_volume_ids_from_plan(ssh, plan_file)
         lease_acquired = set()
+        not_found = set()
         end_time = time.time() + monitor_duration
-        while time.time() < end_time and len(lease_acquired) < len(self.volume_ids):
+        while time.time() < end_time \
+                and len(lease_acquired) < len(self.volume_ids):
             for vid in self.volume_ids:
                 if vid in lease_acquired:
                     continue
-                leases = self._fetch_leases(ssh, vid)
-                if leases is None:
+                status, leases = self._fetch_leases(ssh, vid)
+                if status == "unreadable":
                     raise Exception(f"Could not read the leases of volume "
                                     f"{vid} during rebalance (metadata_dump "
                                     f"returned no JSON, see the warnings "
                                     f"above), so lease acquisition can't be "
                                     f"checked")
+                if status == "not_found":
+                    not_found.add(vid)
+                    continue
+                not_found.discard(vid)
                 if not leases:
-                    raise Exception(f"Volume {vid} failed to acquire lease during rebalance")
+                    raise Exception(f"Volume {vid} failed to acquire lease "
+                                    f"during rebalance")
                 lease_acquired.add(vid)
             time.sleep(poll_interval)
+        if not lease_acquired and len(not_found) == len(self.volume_ids):
+            raise Exception(
+                f"Chronicle had no volumeState for any of the "
+                f"{len(self.volume_ids)} volumes of the rebalance plan "
+                f"within {monitor_duration}s (e.g. {sorted(not_found)[:3]}), "
+                f"so lease acquisition can't be checked")
+        if len(lease_acquired) < len(self.volume_ids):
+            missing = sorted(set(self.volume_ids) - lease_acquired)
+            raise Exception(f"{len(missing)} of {len(self.volume_ids)} "
+                            f"volumes never showed a lease within "
+                            f"{monitor_duration}s (no volumeState: "
+                            f"{len(not_found)}): {missing[:10]}")
         self.log.info(f"All volumes acquired leases: {len(lease_acquired)}")
 
     def validate_leases_released(self, ssh):
-        """Verify all leases are released after rebalance, debug lease count."""
+        """Verify all leases are released after rebalance.
+
+        A volume without a volumeState counts as released only if its
+        state was read earlier in the test (the state, and with it the
+        lease, was removed). Otherwise nothing was ever read for it and the
+        release can't be verified.
+        """
         lease_release_failures = []
         for vid in self.volume_ids:
-            leases = self._fetch_leases(ssh, vid)
-            # Unreadable used to count as 'no leases', so this check passed
-            # without having read a single lease.
-            if leases is None:
+            status, leases = self._fetch_leases(ssh, vid)
+            if status == "unreadable":
                 lease_release_failures.append(
                     f"Could not read the leases of volume {vid} after "
                     f"rebalance")
+            elif status == "not_found":
+                if vid in self.volumes_seen_with_state:
+                    self.log.info(f"Volume {vid} has no volumeState any "
+                                  f"more after the rebalance, so it holds "
+                                  f"no lease")
+                else:
+                    lease_release_failures.append(
+                        f"Chronicle has no volumeState for volume {vid}, "
+                        f"and none was ever read in this test, so the "
+                        f"lease release can't be verified")
             elif leases:
                 lease_release_failures.append(
                     f"Volume {vid} still has {len(leases)} lease(s) after "
                     f"rebalance: {leases}")
         if lease_release_failures:
-            for f in lease_release_failures:
+            for f in lease_release_failures[:20]:
                 self.log.error(f)
-            raise Exception("Lease release check failed")
+            raise Exception(f"Lease release check failed for "
+                            f"{len(lease_release_failures)} of "
+                            f"{len(self.volume_ids)} volumes, e.g. "
+                            f"{lease_release_failures[0]}")
         self.log.info("All leases released successfully")
 
     def throttle_nfs_traffic(self, rate_limit):
@@ -179,13 +281,27 @@ class FusionLease(MagmaBaseTest, FusionBase):
                 target=self.run_rebalance,
                 kwargs={"output_dir": self.fusion_output_dir, "rebalance_count": 1},
             )
+            self._remove_stale_plan(ssh, rebalance_count=1)
             rebalance_thread.start()
-            # Start lease monitoring in parallel
-            lease_thread = threading.Thread(target=self.monitor_leases_during_rebalance, args=(ssh,))
+            # Start lease monitoring in parallel. Thread.join() doesn't
+            # re-raise the target's exception, so a monitor failure used to
+            # be printed and then ignored.
+            monitor_error = list()
+
+            def _monitor():
+                try:
+                    self.monitor_leases_during_rebalance(ssh)
+                except Exception as ex:
+                    monitor_error.append(ex)
+
+            lease_thread = threading.Thread(target=_monitor)
             lease_thread.start()
             # Wait for both threads to finish
             rebalance_thread.join()
             lease_thread.join()
+            if monitor_error:
+                self.fail(f"Lease check during rebalance failed: "
+                          f"{monitor_error[0]}")
             # Validate leases released after rebalance
             self.validate_leases_released(ssh)
         finally:
@@ -229,6 +345,7 @@ class FusionLease(MagmaBaseTest, FusionBase):
                     target=self.run_rebalance,
                     kwargs={"output_dir": self.fusion_output_dir, "rebalance_count": 1},
                 )
+                self._remove_stale_plan(ssh, rebalance_count=1)
                 rebalance_thread.start()
                 # Ensure we know the volumes to check before aborting
                 plan_file = self.wait_for_plan(ssh, rebalance_count=1, timeout=300, poll_interval=2)
@@ -282,6 +399,7 @@ class FusionLease(MagmaBaseTest, FusionBase):
                     rebalance_error.append(ex)
 
             rebalance_thread = threading.Thread(target=_run_rebalance)
+            self._remove_stale_plan(ssh, rebalance_count=1)
             rebalance_thread.start()
 
             plan_file = self.wait_for_plan(ssh, rebalance_count=1)

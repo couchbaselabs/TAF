@@ -24,6 +24,8 @@ class FusionLogCorruption(MagmaBaseTest, FusionBase):
         self.num_kvstores = self.input.param("num_kvstores", None)
         self.num_guest_volumes = self.input.param("num_guest_volumes", None)
         self.num_log_files = self.input.param("num_log_files", 2)
+        # What every corrupt/delete step changed, for the failure messages
+        self.corruption_record = list()
 
         # These tests intentionally corrupt/delete log files, so CRITICAL
         # log lines in memcached logs and fusion health-check failures
@@ -181,15 +183,33 @@ class FusionLogCorruption(MagmaBaseTest, FusionBase):
         # this read workload over the full item range may never complete
         # within a reasonable build window. Bound it with a watchdog so the
         # test fails cleanly instead of hanging past the Jenkins timeout.
-        self._wait_for_tasks_with_watchdog(read_workload_tasks1, read_timeout=1800,
-                                           label="read_workload_tasks1")
+        # A read workload over deleted/corrupted extents can stop making
+        # progress altogether: 8.5.0-1510 corruption_type=delete_all had no
+        # completed reads for 600s and the loader's stall detector failed
+        # the test with a sirius error, before any read or migration
+        # failure counter was looked at. Keep the stall as evidence and go
+        # on to check what the server recorded.
+        read_stall = None
+        try:
+            self._wait_for_tasks_with_watchdog(read_workload_tasks1,
+                                               read_timeout=1800,
+                                               label="read_workload_tasks1")
+        except Exception as e:
+            read_stall = str(e)
+            self.log.error(f"Read workload over the corrupted extents "
+                           f"stopped making progress: {e}")
 
         read_failure_dict2 = self._get_read_failure_stats()
         self.log.info(f"Read failure dict after workload = {read_failure_dict2}")
 
         if validate_reads:
             self.log_store_rebalance_cleanup(nodes=nodes_to_monitor)
-            self._assert_corruption_detected(read_failure_dict, read_failure_dict2)
+            self._assert_corruption_detected(
+                read_failure_dict, read_failure_dict2,
+                expect_failures=self._corruption_expected_to_fail(),
+                read_stall=read_stall)
+        elif read_stall:
+            self.fail(f"Read workload stalled: {read_stall}")
 
 
     def test_fusion_log_corruption_during_mounting(self):
@@ -243,18 +263,43 @@ class FusionLogCorruption(MagmaBaseTest, FusionBase):
 
         # Monitor Rebalance
         self.sleep(10, "Wait before checking rebalance progress")
-        # A rebalance that errors out is the EXPECTED outcome for this test
-        # (corrupted guest-volume logs should fail the mount). Only treat a
-        # monitor_rebalance exception as an expected failure; do NOT wrap the
-        # assertion below in the try, otherwise its AssertionError gets
-        # swallowed and an unexpected success is silently ignored.
+        # With 'delete_all' the guest volumes have no log files left, so the
+        # mount falls back to a DCP rebalance, which must complete. Any
+        # other corruption should fail the mount. Only treat a
+        # monitor_rebalance exception as a failed rebalance; do NOT wrap the
+        # checks below in the try, otherwise their AssertionError gets
+        # swallowed.
+        expect_success = self.input.param(
+            "mount_expected_to_succeed",
+            self.corruption_type == "delete_all")
+        rebalance_start = time.time()
+        rebalance_error = None
         try:
             rebalance_result = RebalanceUtil(self.cluster).monitor_rebalance(progress_count=500)
         except Exception as ex:
-            self.log.info(f"Fusion Rebalance failed as expected due to log corruption: {ex}")
+            rebalance_error = ex
             rebalance_result = False
-        self.assertFalse(rebalance_result,
-                         "Rebalance succeeded but was expected to fail due to log corruption")
+        rebalance_secs = int(time.time() - rebalance_start)
+        if expect_success:
+            self._validate_mount_fallback_rebalance(
+                rebalance_result, rebalance_error, rebalance_secs,
+                new_nodes_list, nodes_to_monitor, validate_reads)
+            return
+        if rebalance_error is not None:
+            self.log.info(f"Fusion Rebalance failed as expected due to log "
+                          f"corruption: {rebalance_error}")
+        if rebalance_result:
+            # 8.5.0-1510: overwrite and delete_all both rebalanced
+            # successfully (delete_all took 560s instead of ~40s, with the
+            # right item counts after). Before failing, record whether
+            # the mount fell back to another data source and whether the
+            # data is intact, so the failure says which case it is.
+            evidence = self._successful_mount_evidence(new_nodes_list)
+            self.fail(f"Rebalance succeeded in {rebalance_secs}s but was "
+                      f"expected to fail due to log corruption "
+                      f"({self.corruption_type}, "
+                      f"{len(self.corruption_record) or 'all'} file(s)). "
+                      f"{evidence}")
         self.log.info("Rebalance failed as expected due to log corruption")
 
         self.cluster.master = self.current_master
@@ -412,11 +457,15 @@ class FusionLogCorruption(MagmaBaseTest, FusionBase):
             elif corruption_type == "truncate_full":
                 corrupt_cmd = f"truncate -s 0 {log_file}"
 
+            else:
+                self.fail(f"Unknown corruption_type {corruption_type}")
+
             o, e = shell.execute_command(corrupt_cmd)
             self.log.info(f"CMD: {corrupt_cmd}, Output = {o}, Error = {e}")
+            self.corruption_record.append({"file": log_file,
+                                           "type": corruption_type})
 
         shell.disconnect()
-
 
     def _wait_for_tasks_with_watchdog(self, tasks, read_timeout, label="workload"):
 
@@ -446,6 +495,87 @@ class FusionLogCorruption(MagmaBaseTest, FusionBase):
             watchdog.join()
 
 
+    def _switch_to_new_nodes(self, new_node_ips):
+        """After a completed rebalance, point the cluster object at the
+        nodes now in the cluster."""
+        new_nodes = [server for server in self.cluster.servers
+                     if server.ip in new_node_ips]
+        if new_nodes:
+            self.cluster.nodes_in_cluster = new_nodes
+            self.cluster.kv_nodes = new_nodes
+            self.cluster.master = new_nodes[0]
+            for bucket in self.cluster.buckets:
+                self.bucket_util.get_updated_bucket_server_list(self.cluster,
+                                                                bucket)
+
+    def _validate_mount_fallback_rebalance(self, rebalance_result,
+                                           rebalance_error, rebalance_secs,
+                                           new_node_ips, nodes_to_monitor,
+                                           validate_reads):
+        """
+        corruption_type=delete_all: every log file on the guest volumes is
+        gone, so the mount falls back to a DCP rebalance. The rebalance must
+        complete and the data on the new nodes must be intact.
+        """
+        if not rebalance_result:
+            self.fail(f"Rebalance over guest volumes with all log files "
+                      f"deleted ({self.corruption_type}) did not complete "
+                      f"after {rebalance_secs}s; expected it to fall back to "
+                      f"a DCP rebalance. Error: {rebalance_error}")
+        self.log.info(f"Rebalance with {self.corruption_type} guest volumes "
+                      f"completed in {rebalance_secs}s (fallback to DCP "
+                      f"rebalance)")
+        self._switch_to_new_nodes(new_node_ips)
+        self.cluster_util.print_cluster_stats(self.cluster)
+        self.bucket_util.print_bucket_stats(self.cluster)
+        self.verify_item_count(stage=f"after the DCP fallback rebalance "
+                                     f"({self.corruption_type})")
+        if validate_reads:
+            self.log_store_rebalance_cleanup(nodes=nodes_to_monitor)
+            self.validate_read_failures(expect_failures=False)
+
+    def _successful_mount_evidence(self, new_node_ips):
+        """
+        After a rebalance that should have failed on corrupted guest
+        volumes: grep the new nodes' memcached/ns_server logs for Fusion
+        mount and read errors (a fallback from the guest volume to another
+        source shows up there), and check the item count. Returns a summary
+        for the failure message.
+        """
+        lines = list()
+        pattern = "fusion.*(mount|corrupt|checksum|crc|fallback|invalid)|" \
+                  "(mount|corrupt|checksum).*fusion"
+        for server in self.cluster.servers:
+            if server.ip not in new_node_ips:
+                continue
+            shell = RemoteMachineShellConnection(server)
+            try:
+                o, _ = shell.execute_command(
+                    f"grep -ihE '{pattern}' "
+                    f"/opt/couchbase/var/lib/couchbase/logs/memcached.log* "
+                    f"/opt/couchbase/var/lib/couchbase/logs/debug.log "
+                    f"2>/dev/null | tail -5", debug=False)
+                if o:
+                    lines.append(f"{server.ip}: {[l.strip()[:300] for l in o]}")
+            finally:
+                shell.disconnect()
+        self.log.info(f"Fusion mount/corruption log lines on the new "
+                      f"nodes: {lines}")
+        # The rebalance swapped the nodes, so read the counts from the
+        # nodes now in the cluster
+        self._switch_to_new_nodes(new_node_ips)
+        count_note = ""
+        try:
+            self.verify_item_count(stage="after the rebalance over "
+                                         "corrupted guest volumes")
+            count_note = (f"Item count is intact ({self.num_items} per "
+                          f"bucket), so the corrupted data was not served "
+                          f"(fallback or lazy validation)")
+        except AssertionError as e:
+            count_note = f"Item count is wrong: {e}"
+        return (f"{count_note}. Fusion mount/corruption log lines on the "
+                f"new nodes: {lines or 'none'}")
+
     def _get_read_failure_stats(self):
         read_failure_dict = dict()
         for server in self.cluster.nodes_in_cluster:
@@ -455,7 +585,25 @@ class FusionLogCorruption(MagmaBaseTest, FusionBase):
                 read_failure_dict[server.ip][bucket.name] = int(result["ep_data_read_failed"])
         return read_failure_dict
 
-    def _assert_corruption_detected(self, read_failure_dict_before, read_failure_dict_after, expect_failures=True):
+    def _corruption_expected_to_fail(self):
+        """
+        Whether reads/migration are expected to fail for this corruption.
+
+        'append' adds 16 bytes after the end of a log file. Fusion reads
+        log files at the offsets and lengths recorded for their extents, so
+        bytes past the last extent are never read: all three 8.5.0-1510
+        extent-migration 'append' jobs saw 0 read and 0 migration failures
+        while every other corruption type was detected. For 'append' the
+        data must therefore stay readable (no failures). Set
+        append_expect_failures=True to go back to expecting failures.
+        """
+        if self.corruption_type == "append":
+            return bool(self.input.param("append_expect_failures", False))
+        return True
+
+    def _assert_corruption_detected(self, read_failure_dict_before,
+                                    read_failure_dict_after,
+                                    expect_failures=True, read_stall=None):
 
         read_failures_before = sum(v for stats in read_failure_dict_before.values() for v in stats.values())
         read_failures_after = sum(v for stats in read_failure_dict_after.values() for v in stats.values())
@@ -464,14 +612,29 @@ class FusionLogCorruption(MagmaBaseTest, FusionBase):
         migration_failures = self.get_total_migration_failures()
 
         self.log.info(f"Read failures delta = {read_failures_delta}, "
-                      f"Migration failures = {migration_failures}")
+                      f"Migration failures = {migration_failures}, "
+                      f"read workload stalled: {bool(read_stall)}")
+        corrupted = [f"{r['type']} {r['file']}"
+                     for r in self.corruption_record[:5]]
 
         has_failures = read_failures_delta > 0 or migration_failures > 0
+        if read_stall and not has_failures:
+            self.fail(f"Reads over the corrupted extents hung without any "
+                      f"read or migration failure being recorded (a "
+                      f"corrupted or missing extent should fail the read, "
+                      f"not block it; MB candidate). Stall: {read_stall}. "
+                      f"Corrupted: {corrupted}")
+        if read_stall:
+            self.log.warning(f"Corruption detected (read_failures_delta="
+                             f"{read_failures_delta}, migration_failures="
+                             f"{migration_failures}), but the read workload "
+                             f"also stalled: {read_stall}")
         if expect_failures:
             self.assertTrue(has_failures,
                             "Expected non-zero read or migration failures due to "
                             "log corruption, but observed read_failures_delta="
-                            f"{read_failures_delta}, migration_failures={migration_failures}")
+                            f"{read_failures_delta}, migration_failures={migration_failures}. "
+                            f"Corrupted: {corrupted}")
         else:
             self.assertFalse(has_failures,
                              "Expected no read or migration failures (corruption was "

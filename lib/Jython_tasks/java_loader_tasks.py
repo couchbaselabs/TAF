@@ -567,19 +567,46 @@ class SiriusCouchbaseLoader(BaseSiriusLoader):
             "Stopping sibling tasks: %s"
             % (stalled_task_id, reason, stalled_for, timeout,
                group_ops, self._pool_state_str(pool_state), self.task_ids))
-        ok, _ = self._make_task_request(self.task_ids, "stop_task", timeout=30)
-        if not ok:
-            log.critical("stop_task failed for %s, attempting cancel_task"
-                        % self.task_ids)
-            self._make_task_request(self.task_ids, "cancel_task", timeout=30)
+        # Best effort: when the DocLoader REST server itself has stopped
+        # answering (reason "get_task_progress unreachable"), stop_task
+        # times out as well. That ReadTimeout used to propagate from here
+        # and replace the stall message (8.5.0-1510 sync_manager and
+        # lifecycle jobs failed with a bare 'Read timed out').
+        stop_note = self._stop_stalled_tasks(log)
         self.completed = True
+        server_note = ""
+        if reason == "get_task_progress unreachable":
+            server_note = (" The DocLoader REST server at %s did not answer "
+                           "get_task_progress for any of these tasks, so "
+                           "the loader process itself is hung or "
+                           "overloaded, not one workload."
+                           % SiriusSetup.sirius_url)
         raise Exception(
             "Sirius task %s stalled (%s): no completed_ops progress from it "
             "or any sibling for %.0fs (timeout=%ss), completed_ops "
-            "across the group=%s%s. Sibling tasks %s have been sent "
-            "stop/cancel."
+            "across the group=%s%s. Sibling tasks %s: %s.%s"
             % (stalled_task_id, reason, stalled_for, timeout,
-               group_ops, self._pool_state_str(pool_state), self.task_ids))
+               group_ops, self._pool_state_str(pool_state), self.task_ids,
+               stop_note, server_note))
+
+    def _stop_stalled_tasks(self, log):
+        """Send stop_task, then cancel_task if that fails, to every task of
+        the group. Stops at the first request that raises (the server is
+        not answering, so the rest would only time out one by one).
+        Returns a note for the stall message."""
+        for endpoint in ("stop_task", "cancel_task"):
+            try:
+                ok, _ = self._make_task_request(self.task_ids, endpoint,
+                                                timeout=30)
+            except Exception as e:
+                log.critical("%s for %s raised %s; not sending further "
+                             "requests to an unresponsive DocLoader"
+                             % (endpoint, self.task_ids, e))
+                return "%s could not be sent (%s)" % (endpoint, e)
+            if ok:
+                return "sent %s" % endpoint
+            log.critical("%s failed for %s" % (endpoint, self.task_ids))
+        return "stop_task and cancel_task both failed"
 
     def _wait_for_completion_or_stall(self):
         """

@@ -613,44 +613,83 @@ class FusionUploader(MagmaBaseTest, FusionBase):
             if node.ip == target_node.ip:
                 return node
 
+    NFT_TABLE = "taf_chronicle_block"
+
     def block_chronicle_communication(self, node):
         """
         Block Fusion Chronicle (uploader) ports on localhost so uploads fail,
         but rebalance and node addition still succeed.
+
+        Uses iptables, or nftables where there is no iptables binary
+        (Debian 12 hosts: 8.5.0-1510 uploader_term_stale_chronicle logged
+        'iptables: command not found' for every rule, carried on unblocked
+        and then reported the uploader starting as the failure). Fails the
+        test if neither can install the rules, since every later check
+        would be meaningless.
         """
         shell = RemoteMachineShellConnection(node)
         self.log.info(f"Blocking Chronicle uploader ports on {node.ip}")
 
         chronicle_ports = [21200, 21300]
-
-        for port in chronicle_ports:
-            # Block only localhost loopback for these ports
-            cmds = [
-                f"iptables -A OUTPUT -o lo -p tcp -d 127.0.0.1 --dport {port} -j DROP",
-                f"iptables -A INPUT -i lo -p tcp -s 127.0.0.1 --sport {port} -j DROP"
-            ]
-            for cmd in cmds:
-                o, e = shell.execute_command(cmd)
-                if e:
-                    self.log.warning(f"Error executing iptables command on {node.ip}: {e}")
-                else:
-                    self.log.info(f"Executed iptables command on {node.ip}: {cmd}")
-
-        # Show rules for verification
-        o, e = shell.execute_command("iptables -L -n -v | grep 127.0.0.1 | grep DROP || true")
-        self.log.info(f"iptables rules on {node.ip} after blocking uploader:\n{o}")
-
-        # Keep track of nodes where we blocked ports
-        if node not in self.nodes_with_blocked_chronicle:
-            self.nodes_with_blocked_chronicle.append(node)
-
-        shell.disconnect()
+        try:
+            o, _ = shell.execute_command("command -v iptables || true")
+            use_iptables = bool([line for line in o if line.strip()])
+            if use_iptables:
+                for port in chronicle_ports:
+                    # Block only localhost loopback for these ports
+                    cmds = [
+                        f"iptables -A OUTPUT -o lo -p tcp -d 127.0.0.1 --dport {port} -j DROP",
+                        f"iptables -A INPUT -i lo -p tcp -s 127.0.0.1 --sport {port} -j DROP"
+                    ]
+                    for cmd in cmds:
+                        o, e = shell.execute_command(cmd)
+                        if e:
+                            self.fail(f"Could not block Chronicle port {port} "
+                                      f"on {node.ip} with '{cmd}': {e}")
+                        self.log.info(f"Executed iptables command on {node.ip}: {cmd}")
+                o, e = shell.execute_command(
+                    "iptables -L -n -v | grep 127.0.0.1 | grep DROP || true")
+                self.log.info(f"iptables rules on {node.ip} after blocking uploader:\n{o}")
+                applied = len([line for line in o if "DROP" in line]) \
+                    >= 2 * len(chronicle_ports)
+            else:
+                ports = ", ".join(str(port) for port in chronicle_ports)
+                table = self.NFT_TABLE
+                cmds = [
+                    f"nft add table inet {table}",
+                    f"nft 'add chain inet {table} output "
+                    f"{{ type filter hook output priority 0 ; }}'",
+                    f"nft 'add chain inet {table} input "
+                    f"{{ type filter hook input priority 0 ; }}'",
+                    f"nft 'add rule inet {table} output oifname \"lo\" "
+                    f"ip daddr 127.0.0.1 tcp dport {{ {ports} }} drop'",
+                    f"nft 'add rule inet {table} input iifname \"lo\" "
+                    f"ip saddr 127.0.0.1 tcp sport {{ {ports} }} drop'",
+                ]
+                for cmd in cmds:
+                    o, e = shell.execute_command(cmd)
+                    if e:
+                        self.fail(f"Could not block Chronicle ports on "
+                                  f"{node.ip} with '{cmd}' (no iptables on "
+                                  f"the node, nft failed too): {e}")
+                    self.log.info(f"Executed nft command on {node.ip}: {cmd}")
+                o, e = shell.execute_command(f"nft list table inet {table}")
+                self.log.info(f"nft rules on {node.ip} after blocking uploader:\n{o}")
+                applied = len([line for line in o if "drop" in line]) >= 2
+            if not applied:
+                self.fail(f"Chronicle port block rules not found on "
+                          f"{node.ip} after adding them: {o}")
+        finally:
+            # Keep track of nodes where we blocked ports
+            if node not in self.nodes_with_blocked_chronicle:
+                self.nodes_with_blocked_chronicle.append(node)
+            shell.disconnect()
 
 
     def cleanup_iptables_rules(self):
         """
-        Remove Chronicle uploader-blocking iptables rules from all nodes
-        where we blocked them.
+        Remove Chronicle uploader-blocking iptables / nftables rules from
+        all nodes where we blocked them.
         """
         chronicle_ports = [21100, 21200, 21300]
 
@@ -658,19 +697,22 @@ class FusionUploader(MagmaBaseTest, FusionBase):
             shell = RemoteMachineShellConnection(node)
             self.log.info(f"Cleaning up Chronicle uploader iptables rules on {node.ip}")
 
-            for port in chronicle_ports:
-                cmds = [
-                    f"iptables -D OUTPUT -o lo -p tcp -d 127.0.0.1 --dport {port} -j DROP",
-                    f"iptables -D INPUT -i lo -p tcp -s 127.0.0.1 --sport {port} -j DROP"
-                ]
-                for cmd in cmds:
-                    o, e = shell.execute_command(cmd)
-                    if e:
-                        self.log.warning(f"Error removing iptables rule on {node.ip}: {e}")
-                    else:
-                        self.log.info(f"Removed iptables rule on {node.ip}: {cmd}")
-
-            shell.execute_command("iptables -L -n -v | grep 127.0.0.1 | grep DROP || true")
+            o, _ = shell.execute_command("command -v iptables || true")
+            if [line for line in o if line.strip()]:
+                for port in chronicle_ports:
+                    cmds = [
+                        f"iptables -D OUTPUT -o lo -p tcp -d 127.0.0.1 --dport {port} -j DROP",
+                        f"iptables -D INPUT -i lo -p tcp -s 127.0.0.1 --sport {port} -j DROP"
+                    ]
+                    for cmd in cmds:
+                        o, e = shell.execute_command(cmd)
+                        if e:
+                            self.log.warning(f"Error removing iptables rule on {node.ip}: {e}")
+                        else:
+                            self.log.info(f"Removed iptables rule on {node.ip}: {cmd}")
+                shell.execute_command("iptables -L -n -v | grep 127.0.0.1 | grep DROP || true")
+            o, e = shell.execute_command(
+                f"nft delete table inet {self.NFT_TABLE} 2>/dev/null || true")
             shell.disconnect()
             self.log.info(f"Cleanup complete for {node.ip}")
 

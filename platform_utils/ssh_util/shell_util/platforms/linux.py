@@ -369,7 +369,11 @@ class Linux(ShellConnection, LinuxConstants):
         Given a port, extracts address:port of services
         listening on that port (only ipv4)
         """
-        command = "ss -4anpe | grep :%s | grep 'LISTEN' | awk -F ' ' '{print $5}'" % port
+        # Match the port on the local-address column only. A plain
+        # 'grep :<port>' also hits other columns -- e.g. the '-e' inode
+        # field 'ino:8094...' -- and returned 0.0.0.0:11207 for port 8094.
+        command = "ss -4anpe | awk '$2 == \"LISTEN\" && $5 ~ /:%s$/ " \
+                  "{print $5}'" % port
         o, r = self.execute_command(command)
         self.log_command_output(o, r)
         return o

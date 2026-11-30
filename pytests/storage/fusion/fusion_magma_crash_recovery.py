@@ -103,6 +103,17 @@ class FusionMagmaCrashRecovery(MagmaCrashTests, FusionBase):
 
         self.test_crash_during_get_ops()
 
+        # The Fusion confs run this with init_loading=False, so the base
+        # test's fragmentation upserts over [0, num_items) are what create
+        # the docs - while memcached is being killed, with no durability and
+        # no retries. Writes acked before a kill but not yet persisted are
+        # lost (296253: 4,763,339 of 5,000,000 before the Fusion rebalance).
+        # No crash is running now: re-upsert the range so the bucket holds
+        # the num_items docs the Fusion checks expect.
+        self.log.info(f"Re-applying upserts [0, {self.num_items}) lost to "
+                      f"the memcached kills")
+        self.perform_workload(0, self.num_items, doc_op="update")
+
         self.sleep(120, "Wait before executing fusion workflow after magma test")
 
         # Execute the complete fusion workflow after magma test

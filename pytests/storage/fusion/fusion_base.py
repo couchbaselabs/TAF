@@ -1062,14 +1062,34 @@ class FusionBase(BaseTestCase):
             fusion_rebalance_setup = False
             # Keep the lines for the failure message below
             setup_errors = (output or error)[-2000:]
+            # 8.5.0-1510 swap_rebalance_loop: the only matching line was
+            # "Error during rebalance automation:" with nothing after it,
+            # so the failure said nothing. Add the tail of the script's own
+            # output, where the per-node accelerator lines are.
+            if len(setup_errors.split(":", 1)[-1].strip()) < 10:
+                tail = [line for line in (o + e)[-40:]
+                        if "unable to resolve host" not in line]
+                setup_errors += (" | last lines of the rebalance automation "
+                                 "output: " + " || ".join(tail))[-3000:]
 
         nodes_to_monitor = list()
         ssh = RemoteMachineShellConnection(self.cluster.master)
         reb_plan_path = os.path.join(self.fusion_scripts_dir, "reb_plan_test{}_{}.json".format(str(self.case_number), str(rebalance_count)))
         cat_cmd = f"cat {reb_plan_path}"
-        o, e = ssh.execute_command(cat_cmd)
-        json_str = "\n".join(o)
-        data = json.loads(json_str)
+        plan_o, plan_e = ssh.execute_command(cat_cmd)
+        json_str = "\n".join(plan_o)
+        try:
+            data = json.loads(json_str)
+        except ValueError:
+            ssh.disconnect()
+            # No plan means the automation failed before prepareRebalance
+            # (8.5.0-1510 failover_expired_items: addNode returned 400 and
+            # the test then failed on 'Expecting value: line 1 column 1').
+            # Report the automation's error instead of the JSON error.
+            self.fail(f"Fusion rebalance automation produced no readable "
+                      f"rebalance plan at {reb_plan_path} (output: "
+                      f"{plan_o[:5]}, error: {plan_e}). Automation errors: "
+                      f"{setup_errors or 'none found'}")
         self.reb_plan_uuids.append(data['planUUID'])
         involved_nodes = list(data['nodes'].keys())
         node_ips_to_monitor = set([node.split("@", 1)[1] for node in involved_nodes])
@@ -1826,6 +1846,37 @@ class FusionBase(BaseTestCase):
                 cbstats.disconnect()
         return counts
 
+    def record_fusion_failure_baseline(self, reason=""):
+        """
+        Record the Fusion failure counters (sync / migration / checkpoint /
+        read) of every node and bucket in self.fusion_failure_baseline, so
+        validate_fusion_health only counts failures after this point. For
+        tests that inject a log-store fault on purpose; call it once the
+        fault has been removed.
+        """
+        baseline = dict()
+        for node in self.cluster.nodes_in_cluster:
+            cbstats = Cbstats(node)
+            try:
+                for bucket in self.cluster.buckets:
+                    stats = cbstats.all_stats(bucket.name)
+                    baseline[(node.ip, bucket.name)] = {
+                        "sync": int(stats.get("ep_fusion_sync_failures", 0)),
+                        "migration": int(stats.get(
+                            "ep_fusion_migration_failures", 0)),
+                        "checkpoint": int(stats.get(
+                            "ep_fusion_checkpoint_failures", 0)),
+                        "read": int(stats.get("ep_data_read_failed", 0))}
+            except Exception as e:
+                self.log.warning(f"Could not read Fusion failure counters "
+                                 f"from {node.ip}: {e}")
+            finally:
+                cbstats.disconnect()
+        self.fusion_failure_baseline = baseline
+        self.log.info(f"Fusion failure counters recorded as the baseline "
+                      f"({reason}): {baseline}")
+        return baseline
+
     def verify_item_count(self, expected_items=None, stage="",
                           failure_hint=None):
         """
@@ -1953,7 +2004,27 @@ class FusionBase(BaseTestCase):
                                       f"(skip_migration_failure_check enabled)")
                     counted_migration_failures = 0 if skip_migration else migration_failures
 
-                    if sync_failures or counted_migration_failures or checkpoint_failures or read_failures:
+                    # Tests that deliberately break the log store for a
+                    # while (e.g. reupload_from_scratch makes every log
+                    # file immutable) record the counters once the fault is
+                    # removed in self.fusion_failure_baseline; only failures
+                    # after that point count here.
+                    baseline = (getattr(self, "fusion_failure_baseline",
+                                        None) or {}).get(
+                        (node.ip, bucket.name), {})
+                    if baseline:
+                        self.log.info(f"Node {node.ip}, Bucket {bucket.name}: "
+                                      f"subtracting failure counters "
+                                      f"recorded while the fault was "
+                                      f"injected: {baseline}")
+                    sync_failures -= baseline.get("sync", 0)
+                    counted_migration_failures -= \
+                        0 if skip_migration else baseline.get("migration", 0)
+                    checkpoint_failures -= baseline.get("checkpoint", 0)
+                    read_failures -= baseline.get("read", 0)
+
+                    if sync_failures > 0 or counted_migration_failures > 0 \
+                            or checkpoint_failures > 0 or read_failures > 0:
                         self.log.error(f"Node {node.ip}, Bucket {bucket.name}: "
                                        f"sync={sync_failures}, migration={migration_failures}, "
                                        f"checkpoint={checkpoint_failures}, read={read_failures}")
@@ -2011,7 +2082,23 @@ class FusionBase(BaseTestCase):
                         f"cbstats_total={cbstats_total / (1024**3):.3f} GiB, "
                         f"deviation={deviation * 100:.1f}%"
                     )
-                    if deviation > du_size_threshold:
+                    # du also counts directory blocks and per-file
+                    # rounding, which dominate on near-empty buckets
+                    # (8.5.0-1510 failover_expired_items: 8 MiB vs 6 MiB
+                    # flagged as 29%). Only flag a deviation that is also
+                    # large in absolute terms.
+                    du_min_bytes = int(self.input.param(
+                        "du_deviation_min_bytes", 64 * 1024 * 1024))
+                    abs_diff = abs(log_store_du - cbstats_total)
+                    if deviation > du_size_threshold \
+                            and abs_diff < du_min_bytes:
+                        self.log.info(
+                            f"[validate_fusion_health] Bucket "
+                            f"'{bucket.name}': deviation "
+                            f"{deviation * 100:.1f}% is only {abs_diff} "
+                            f"bytes (< du_deviation_min_bytes "
+                            f"{du_min_bytes}), not flagging")
+                    elif deviation > du_size_threshold:
                         msg = (
                             f"Bucket '{bucket.name}': log-store DU vs cbstats size deviation "
                             f"{deviation * 100:.1f}% exceeds 20% threshold "
