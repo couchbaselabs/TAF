@@ -1067,6 +1067,13 @@ class DocLoaderUtils(object):
 
                     if failed_keys:
                         keys_to_remove = []
+                        # suppress_error_table loads (e.g. loads run while
+                        # nodes are down) can retry thousands of keys: log
+                        # bounded counts instead of a line/row per key
+                        suppress_tables = op_data.get(
+                            "suppress_error_table", False)
+                        retry_counts = defaultdict(int)
+                        failed_samples = []
                         for key, failed_doc in op_data["fail"].items():
                             is_key_to_ignore = False
                             exception = failed_doc["error"]
@@ -1174,9 +1181,11 @@ class DocLoaderUtils(object):
                                         and op_type == DocLoading.Bucket.SubDocOps.REMOVE):
                                 op_data[retry_strategy]["success"][key] = \
                                     result
-                                DocLoaderUtils.log.info(
-                                    "Key %s confirmed successful (retry_strategy=%s)"
-                                    % (key, retry_strategy))
+                                if not suppress_tables:
+                                    DocLoaderUtils.log.info(
+                                        "Key %s confirmed successful "
+                                        "(retry_strategy=%s)"
+                                        % (key, retry_strategy))
                                 keys_to_remove.append(key)
                                 if retry_strategy == "retried":
                                     target_tbl = retry_succeeded_table
@@ -1201,7 +1210,18 @@ class DocLoaderUtils(object):
                                     DocLoaderUtils.get_exception_name(
                                         result["error"])
                                 tbl_row = [initial_exception, key, retry_exception]
-                            target_tbl.add_row(tbl_row)
+                                if suppress_tables and len(failed_samples) < 5:
+                                    failed_samples.append(
+                                        "%s (%s -> %s)" % (key,
+                                                           initial_exception,
+                                                           retry_exception))
+                            if suppress_tables:
+                                outcome = "succeeded" if len(tbl_row) == 2 \
+                                    else "failed"
+                                retry_counts[(retry_strategy, outcome,
+                                              initial_exception)] += 1
+                            else:
+                                target_tbl.add_row(tbl_row)
                         # Remove keys that should be ignored or succeeded in retry after iteration
                         for key in keys_to_remove:
                             op_data["fail"].pop(key)
@@ -1212,12 +1232,31 @@ class DocLoaderUtils(object):
                         #                     "%s keys ignored from retry" % gen_str)
                         #                 retry_succeeded_table.display(
                         #                     "%s keys succeeded after expected retry" % gen_str)
-                        retry_failed_table.display(
-                            "%s keys failed after expected retry" % gen_str)
-                        unwanted_retry_succeeded_table.display(
-                            "%s unwanted exception keys succeeded in retry" % gen_str)
-                        unwanted_retry_failed_table.display(
-                            "%s unwanted exception keys failed in retry" % gen_str)
+                        if suppress_tables:
+                            if retry_counts:
+                                counts = ", ".join(
+                                    "%s %s %s: %s" % (strategy, outcome,
+                                                      exc, count)
+                                    for (strategy, outcome, exc), count
+                                    in sorted(retry_counts.items()))
+                                log_fn = DocLoaderUtils.log.error \
+                                    if failed_samples \
+                                    else DocLoaderUtils.log.info
+                                log_fn("%s retry summary: %s%s"
+                                       % (gen_str, counts,
+                                          ("; first failed keys: %s"
+                                           % ", ".join(failed_samples))
+                                          if failed_samples else ""))
+                        else:
+                            retry_failed_table.display(
+                                "%s keys failed after expected retry"
+                                % gen_str)
+                            unwanted_retry_succeeded_table.display(
+                                "%s unwanted exception keys succeeded in "
+                                "retry" % gen_str)
+                            unwanted_retry_failed_table.display(
+                                "%s unwanted exception keys failed in retry"
+                                % gen_str)
         except Exception as retry_err:
             # A validator that dies takes its collection's failures with it:
             # validate_doc_loading_results() only joins these threads, so the
@@ -1290,6 +1329,46 @@ class DocLoaderUtils(object):
                     "Retry validation did not complete for %s:%s:%s - %s"
                     % (target[0], target[1], target[2], validation_err))
             doc_loading_task.result = False
+
+    @staticmethod
+    def log_doc_loading_failure_summary(doc_loading_task, max_keys=5):
+        """
+        Log a bounded summary of the failures left in a spec-based load:
+        per collection and op, the failed count, the failures per error
+        type and the first few keys. Meant for loads whose per-doc failure
+        tables are too large to log (thousands of keys while nodes are down)
+        :param doc_loading_task: Task object returned from
+                                 DocLoaderUtils.perform_doc_loading_for_spec
+        :param max_keys: Number of failed keys to list per collection/op
+        """
+        table = TableView(DocLoaderUtils.log.error)
+        table.set_headers(["Bucket", "Scope", "Collection", "Op", "Failed",
+                           "Errors", "First keys"])
+        loader_spec = getattr(doc_loading_task, "loader_spec", None) or {}
+        for bucket, bucket_data in loader_spec.items():
+            for scope, scope_data in bucket_data.get("scopes", {}).items():
+                for collection, col_data in \
+                        scope_data.get("collections", {}).items():
+                    for op_type, op_data in col_data.items():
+                        if not isinstance(op_data, dict) \
+                                or not op_data.get("fail"):
+                            continue
+                        failed = op_data["fail"]
+                        errors = defaultdict(int)
+                        for value in failed.values():
+                            error = value.get("error") \
+                                if isinstance(value, dict) else value
+                            errors[str(error).split("(")[0].strip()[:60]] += 1
+                        table.add_row([
+                            getattr(bucket, "name", bucket), scope,
+                            collection, op_type, len(failed),
+                            ", ".join("%s: %s" % (err, count)
+                                      for err, count
+                                      in sorted(errors.items(),
+                                                key=lambda e: -e[1])),
+                            ", ".join(str(key) for key
+                                      in list(failed.keys())[:max_keys])])
+        table.display("Doc loading failures (summary)")
 
     @staticmethod
     def update_num_items_based_on_expired_docs(buckets, doc_loading_task,
