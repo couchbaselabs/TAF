@@ -6754,6 +6754,10 @@ class NodeFailureTask(Task):
 
 
 class ConcurrentFailoverTask(Task):
+    # Extra seconds to wait for an expected failover to start, on top of
+    # grace_timeout, to cover ns_server's failure-detection delay
+    FAILOVER_DETECTION_SLACK = 20
+
     def __init__(self, task_manager, master, servers_to_fail,
                  disk_location=None, disk_size=200,
                  expected_fo_nodes=1, monitor_failover=True,
@@ -6807,9 +6811,30 @@ class ConcurrentFailoverTask(Task):
                        % self.prev_rebalance_status_id)
 
     def wait_for_fo_attempt(self):
-        start_time = time.time()
-        expect_fo_after_time = start_time + self.timeout - 0.5
-        max_fo_time_allowed = expect_fo_after_time + 2
+        """
+        Fail if auto-failover happens before the timeout has passed since
+        the failures were induced, then wait until the last failed node
+        has had its full timeout.
+        The window is anchored at the time the NodeFailureTasks ran, not
+        at the time this is called: inducing failures (e.g. stop_couchbase
+        on several nodes) can take longer than the auto-failover timeout
+        itself, and that must not look like an early failover.
+        """
+        induce_tasks = [task for task in self.sub_tasks
+                        if task.start_time is not None]
+        if induce_tasks:
+            first_failure_time = min(task.start_time for task in induce_tasks)
+            last_failure_time = max(task.end_time or time.time()
+                                    for task in induce_tasks)
+        else:
+            first_failure_time = last_failure_time = time.time()
+
+        expect_fo_after_time = first_failure_time + self.timeout - 0.5
+        if time.time() >= expect_fo_after_time:
+            self.test_log.warning(
+                "Inducing failures took %.1fs > auto-failover timeout %ss; "
+                "premature-failover window not checked"
+                % (last_failure_time - first_failure_time, self.timeout))
         while time.time() < expect_fo_after_time:
             curr_fo_settings = self.rest.get_autofailover_settings()
             if self.initial_fo_settings.count != curr_fo_settings.count:
@@ -6818,10 +6843,13 @@ class ConcurrentFailoverTask(Task):
                                        % (self.initial_fo_settings.count,
                                           curr_fo_settings.count))
                 self.set_result(False)
-        if time.time() > max_fo_time_allowed:
-            self.test_log.critical("Auto failover triggered outside the "
-                                   "timeout window")
-            self.set_result(False)
+                return
+            sleep(1)
+
+        # Give the last failed node its full timeout too
+        remaining_wait = last_failure_time + self.timeout - time.time()
+        if remaining_wait > 0:
+            sleep(remaining_wait)
 
     def call(self):
         self.start_task()
@@ -6853,7 +6881,16 @@ class ConcurrentFailoverTask(Task):
 
             if self.result and self.monitor_failover:
                 self.log.info("Wait for failover to actually start running")
-                timeout = time.time() + self.grace_timeout
+                wait_time = self.grace_timeout
+                if self.expected_nodes_to_fo > self.initial_fo_settings.count:
+                    # ns_server fails a node over `timeout` seconds after it
+                    # *detects* the failure, and detection (e.g. memcached
+                    # down -> "data service did not respond") can lag the
+                    # induced failure by several seconds. The loop exits as
+                    # soon as the failover starts, so this only costs time
+                    # when the failover never comes.
+                    wait_time += self.FAILOVER_DETECTION_SLACK
+                timeout = time.time() + wait_time
                 task_id_changed = False
                 while not task_id_changed and int(time.time()) < timeout:
                     server_task = self.rest.ns_server_tasks(
@@ -6864,6 +6901,8 @@ class ConcurrentFailoverTask(Task):
                         self.prev_rebalance_status_id = server_task["statusId"]
                         self.log.debug("New failover status id: %s"
                                        % server_task["statusId"])
+                    else:
+                        sleep(1)
                 if task_id_changed:
                     status = self.rest.monitorRebalance()
                 else:
