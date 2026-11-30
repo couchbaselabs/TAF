@@ -648,7 +648,7 @@ class Murphy(BaseTestCase, OPD, WorkloadTemplateMixin):
         # self.stop_stats = True
         # stat_th.join()
 
-        # Record "everything" as a timestamp for PITR
+        # Record "end" (latest data) as a timestamp for PITR
         self.traditional_backup_and_record_timestamp_for_continuous_backup(order=["record_everything"])
 
         # Restore using backup/PITR.
@@ -1750,7 +1750,7 @@ class Murphy(BaseTestCase, OPD, WorkloadTemplateMixin):
                     self.assertTrue(rebalance_task.result, "Rebalance Failed")
                     self.end_step_checks()
 
-                    # Record "everything" as a timestamp for PITR
+                    # Record "end" (latest data) as a timestamp for PITR
                     self.traditional_backup_and_record_timestamp_for_continuous_backup(order=["record_everything"])
 
                 ###################################################################
@@ -2161,7 +2161,7 @@ class Murphy(BaseTestCase, OPD, WorkloadTemplateMixin):
                 self.PrintStep("Crash indexer with Loading of docs")
                 self.crash_indexer(num_kills=2, graceful=False)
 
-                # Record "everything" as a timestamp for PITR
+                # Record "end" (latest data) as a timestamp for PITR
                 self.traditional_backup_and_record_timestamp_for_continuous_backup(order=["record_everything"])
 
                 ###################################################################

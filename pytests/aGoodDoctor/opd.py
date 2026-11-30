@@ -1520,7 +1520,7 @@ class OPD:
         # are fixed-width ISO-8601 UTC, so ordering them lexicographically on
         # the first element is chronological; the per-bucket counts in the
         # second element are never compared. A "record_everything" entry
-        # holds the literal "everything" instead, which sorts after every
+        # holds cbcontbk's literal "end" instead, which sorts after every
         # ISO timestamp ('e' > any digit) -- the right place for "the latest
         # data cbcontbk has backed up" -- and the stable sort keeps several
         # of them in the order they were recorded.
@@ -2425,7 +2425,7 @@ class OPD:
         Record a PITR restore point as [timestamp, {bucket_name: item_count}].
 
         `timestamp` defaults to the backup node's current UTC time. Pass
-        "everything" to restore up to the latest data cbcontbk has backed up
+        "end" to restore up to the latest data cbcontbk has backed up
         instead of to a fixed point in time.
 
         The item count is captured for every bucket, since one cbcontbk
@@ -2465,7 +2465,7 @@ class OPD:
                                     current time; a no-op unless
                                     cont_bkp_test is set
             "record_everything"  -- the same, but the restore point is
-                                    cbcontbk's "everything" (the latest data
+                                    cbcontbk's "end" (the latest data
                                     it has backed up) instead of a fixed time
 
         With no `order`, a continuous-backup run only records a restore
@@ -2503,7 +2503,7 @@ class OPD:
                     self.record_timestamp_for_continuous_backup(
                         self.cluster, self.bucket_util,
                         self.continuous_backup_timestamps,
-                        timestamp=("everything" if step == "record_everything"
+                        timestamp=("end" if step == "record_everything"
                                    else None))
             else:
                 self.fail(f"Unknown backup step {step!r}, expected "
