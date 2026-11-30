@@ -255,10 +255,10 @@ class ContinuousBackupTest(ContinuousBackupBase):
         self.sleep(self.continuous_backup_interval * 60, f"Waiting for {self.continuous_backup_interval} minutes...")
         self._wait_for_history_upload("the latest loaded data")
 
-        # Restore the latest state ("everything") into a FRESH bucket. We must
+        # Restore the latest state ("end") into a FRESH bucket. We must
         # not flush the continuous-backup-enabled source bucket and restore
-        # "everything" into it: flushing churns the bucket's vbucket UUIDs and
-        # breaks the log-backup lineage, so an "everything" restore then fails
+        # "end" into it: flushing churns the bucket's vbucket UUIDs and
+        # breaks the log-backup lineage, so an "end" restore then fails
         # with "traditional backup has the same or newer data than the log
         # backup" (product issue -- see the flush+everything bug report).
         restore_bucket_name = f"restore_bucket_happy_{int(time.time())}"
@@ -315,8 +315,8 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # This test targets the latest state. A captured wall-clock timestamp is
         # invalid here -- read after a trailing interval sleep, it lands one
         # interval past the newest backed-up mutation, so cbcontbk rejects it.
-        # Restore "everything" into a FRESH bucket instead: flushing the
-        # continuous-backup source bucket and restoring "everything" into it
+        # Restore "end" into a FRESH bucket instead: flushing the
+        # continuous-backup source bucket and restoring "end" into it
         # breaks the log lineage (see the flush+everything bug report).
         restore_bucket_name = f"restore_bucket_after_second_{int(time.time())}"
         self._create_restore_bucket(restore_bucket_name)
@@ -456,7 +456,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # span extends past it -- this update is EXCLUDED from a PITR restore to
         # timestamp_after_mutation, so the restored content still matches the 50%
         # mutation validated below. (Restore is into the source bucket for
-        # validate_cruds, so a fresh-bucket "everything" restore is not usable.)
+        # validate_cruds, so a fresh-bucket "end" restore is not usable.)
         # The span only passes it once every vBucket has an update. With
         # initial_load=False collections hold 1000 docs: 10% (keys 0-99)
         # reaches 84 of 128 vBuckets, all docs reach every vBucket.
@@ -571,7 +571,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # 4. Restore and verify using timestamps. The final timestamp is the
         # latest state with no mutation after it, so a captured wall-clock value
         # lands past the newest backed-up mutation and cbcontbk rejects it.
-        # Restore "everything" for that last point (fresh restore bucket, so no
+        # Restore "end" for that last point (fresh restore bucket, so no
         # flush-lineage concern); earlier timestamps are valid PITR targets.
         for i, (ts, count) in enumerate(zip(timestamps, item_counts)):
             if i > 0:
@@ -614,7 +614,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # 3. Verify restores from all valid PITR points. The final timestamp
         # is the latest state with no mutation after it, so a captured
         # wall-clock value lands past the newest backed-up mutation and
-        # cbcontbk rejects it. Restore "everything" for that last point.
+        # cbcontbk rejects it. Restore "end" for that last point.
         for i, (ts, count) in enumerate(zip(timestamps, item_counts[1:])):
             restore_ts = None if i == len(timestamps) - 1 else ts
             self._restore_entire_bucket(restore_ts, restore_bucket_name)
@@ -716,7 +716,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
 
         # The final timestamp is the latest state with no mutation after it,
         # so a captured wall-clock value lands past the newest backed-up
-        # mutation and cbcontbk rejects it. Restore "everything" for that
+        # mutation and cbcontbk rejects it. Restore "end" for that
         # last point instead.
         for i, (ts, count) in enumerate(zip(timestamps, item_counts)):
             restore_ts = None if i == len(timestamps) - 1 else ts
@@ -755,7 +755,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
             # The last interval's timestamp is the latest state with no
             # mutation after it, so a captured wall-clock value lands past
             # the newest backed-up mutation and cbcontbk rejects it.
-            # Restore "everything" for that one regardless of where it
+            # Restore "end" for that one regardless of where it
             # lands in the shuffled order.
             ts = None if i == len(timestamps) - 1 else timestamps[i]
             if i > max_restored_interval:
@@ -859,7 +859,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
 
         # 2. Restore to after deletions -> Should have final count. This is the
         # latest state (no mutation follows ts_after_delete), so restore
-        # "everything" rather than a wall-clock timestamp that lands one interval
+        # "end" rather than a wall-clock timestamp that lands one interval
         # past the newest backed-up mutation. The fresh restore bucket avoids any
         # flush-lineage concern.
         self._restore_entire_bucket(None, restore_bucket_name)
@@ -951,7 +951,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         self.sleep(self.continuous_backup_interval * 60)
         # No mutation happens between this point and disabling continuous
         # backup below, so the log's newest data at disable time is exactly
-        # this pre-flush state -- restoring "everything" here (while CB is
+        # this pre-flush state -- restoring "end" here (while CB is
         # still disabled, before the flush's absence gets re-enabled into a
         # new epoch) is equivalent to restoring to this instant, without
         # relying on a captured wall-clock timestamp cbcontbk might reject
@@ -970,7 +970,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # than the new baseline and reject it with "traditional backup has
         # the same or newer data than the log backup". Restoring first, while
         # still disabled, keeps the original (older) baseline in play so the
-        # pre-flush log correctly fills the gap up to "everything".
+        # pre-flush log correctly fills the gap up to "end".
         self.log.info(f"Disabling continuous backup before flush: {self.bucket.name}")
         self.bucket_util.update_bucket_property(
             self.cluster.master, self.bucket,
@@ -1041,11 +1041,11 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # This is the latest state with no mutation after it, so a captured
         # wall-clock timestamp would land one interval past the newest
         # backed-up mutation and cbcontbk would reject it. Restore
-        # "everything" instead. A fixed one-interval sleep
+        # "end" instead. A fixed one-interval sleep
         # (_wait_for_history_upload) isn't reliably long enough for
         # re-enabling continuous backup's fresh internal baseline (see
         # comment above) to be cleared by this mutation -- poll the log's
-        # own range.end instead, same as the other "everything" restores.
+        # own range.end instead, same as the other "end" restores.
         self._wait_for_continuous_backup_catchup(mutation_time)
 
         # Flush the restore bucket so the next restore starts from an empty state
@@ -1093,11 +1093,11 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # This is the latest state with no mutation after it, so a captured
         # wall-clock timestamp would land one interval past the newest
         # backed-up mutation and cbcontbk would reject it. Restore
-        # "everything" (filtered per test case below) instead. A fixed
+        # "end" (filtered per test case below) instead. A fixed
         # one-interval sleep (_wait_for_history_upload) isn't reliably long
         # enough for the collection being filtered to fully land -- poll the
         # log's own range.end instead, same as continuous_backup_base's
-        # other "everything" restores.
+        # other "end" restores.
         self._wait_for_continuous_backup_catchup(mutation_time)
 
         # Get first scope and first collection name from the bucket
@@ -1254,7 +1254,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # This is the latest state with no mutation after it, so a captured
         # wall-clock timestamp would land one interval past the newest
         # backed-up mutation and cbcontbk would reject it. Restore
-        # "everything" instead, once the log has actually caught up.
+        # "end" instead, once the log has actually caught up.
         self._wait_for_continuous_backup_catchup(mutation_time)
 
         self.log.info("Restoring with new interval setting")
@@ -1336,7 +1336,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # T2 is the latest state with no mutation after it, so a captured
         # wall-clock timestamp would land one interval past the newest
         # backed-up mutation and cbcontbk would reject it. Restore
-        # "everything" instead.
+        # "end" instead.
         self._wait_for_history_upload("T2 (post-drop)")
 
         # Anchor the post-drop state in a traditional backup
@@ -1344,7 +1344,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
                                obj_staging_dir=self.obj_staging_dir_cbbackup)
         # cbcontbk restore uses the newest traditional backup <= timestamp as
         # its base and replays log data past it. With no mutations after this
-        # backup the log has nothing newer than the base, and an "everything"
+        # backup the log has nothing newer than the base, and an "end"
         # restore fails with "traditional backup has the same or newer data
         # than the log backup". Update-only mutations keep count_t2 intact
         # while giving the log data newer than the traditional base.
@@ -1427,14 +1427,14 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # T2 is the latest state with no mutation after it, so a captured
         # wall-clock timestamp would land one interval past the newest
         # backed-up mutation and cbcontbk would reject it. Restore
-        # "everything" instead.
+        # "end" instead.
         self._wait_for_history_upload("T2 (post-scope-drop)")
 
         self.backup_mgr.backup(self.backup_archive_dir, self.backup_repo_name,
                                obj_staging_dir=self.obj_staging_dir_cbbackup)
         # cbcontbk restore uses the newest traditional backup <= timestamp as
         # its base and replays log data past it. With no mutations after this
-        # backup the log has nothing newer than the base, and an "everything"
+        # backup the log has nothing newer than the base, and an "end"
         # restore fails with "traditional backup has the same or newer data
         # than the log backup". Update-only mutations keep count_t2 intact
         # while giving the log data newer than the traditional base.
@@ -1521,14 +1521,14 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # T3 is the latest state with no mutation after it, so a captured
         # wall-clock timestamp would land one interval past the newest
         # backed-up mutation and cbcontbk would reject it. Restore
-        # "everything" instead.
+        # "end" instead.
         self._wait_for_history_upload("T3 (post-recreate+load)")
 
         self.backup_mgr.backup(self.backup_archive_dir, self.backup_repo_name,
                                obj_staging_dir=self.obj_staging_dir_cbbackup)
         # cbcontbk restore uses the newest traditional backup <= timestamp as
         # its base and replays log data past it. With no mutations after this
-        # backup the log has nothing newer than the base, and an "everything"
+        # backup the log has nothing newer than the base, and an "end"
         # restore fails with "traditional backup has the same or newer data
         # than the log backup". Update-only mutations keep the item count
         # intact while giving the log data newer than the traditional base.
@@ -1585,7 +1585,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         self.log.info(f"T1 (within retention window): {ts_t1}, count: {count_t1}")
         # ts_t1 is reused later (after shrinking retention) to test the
         # expired-timestamp path, so it must stay a real point in time rather
-        # than switching to "everything". It has no natural mutation after it,
+        # than switching to "end". It has no natural mutation after it,
         # which would otherwise leave it one interval past the newest backed-up
         # data and make cbcontbk reject it. Issue one count-preserving update so
         # the backup span extends past ts_t1 (the update is excluded from a PITR
@@ -1692,14 +1692,14 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # T2 is the latest state with no mutation after it, so a captured
         # wall-clock timestamp would land one interval past the newest
         # backed-up mutation and cbcontbk would reject it. Restore
-        # "everything" instead.
+        # "end" instead.
         self._wait_for_history_upload("T2 (post-retention-change)")
 
         self.backup_mgr.backup(self.backup_archive_dir, self.backup_repo_name,
                                obj_staging_dir=self.obj_staging_dir_cbbackup)
         # cbcontbk restore uses the newest traditional backup <= timestamp as
         # its base and replays log data past it. With no mutations after this
-        # backup the log has nothing newer than the base, and an "everything"
+        # backup the log has nothing newer than the base, and an "end"
         # restore fails with "traditional backup has the same or newer data
         # than the log backup". Update-only mutations keep count_t2 intact
         # while giving the log data newer than the traditional base.
@@ -1775,7 +1775,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # bucket1 gets no further mutations before its restore below, so a
         # captured wall-clock timestamp would land one interval past the
         # newest backed-up mutation and cbcontbk would reject it. Restore
-        # "everything" (scoped to bucket1 via map_data) instead.
+        # "end" (scoped to bucket1 via map_data) instead.
 
         # Load data into bucket2 only
         self.log.info(f"Loading data into {bucket2.name} only")
@@ -1808,7 +1808,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
                                obj_staging_dir=self.obj_staging_dir_cbbackup)
         # cbcontbk restore uses the newest traditional backup <= timestamp as
         # its base and replays log data past it. With no mutations after this
-        # backup the log has nothing newer than the base, and an "everything"
+        # backup the log has nothing newer than the base, and an "end"
         # restore fails with "traditional backup has the same or newer data
         # than the log backup" -- for EITHER bucket, since both source their
         # restore from this same backup point. Update-only mutations keep
@@ -1918,7 +1918,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # bucket1 gets no further mutations before its restore below, so a
         # captured wall-clock timestamp would land one interval past the
         # newest backed-up mutation and cbcontbk would reject it. Restore
-        # "everything" (scoped to bucket1 via map_data) instead.
+        # "end" (scoped to bucket1 via map_data) instead.
 
         # Load data into bucket2, wait one (shorter) bucket2 interval
         doc_spec2 = self.bucket_util.get_crud_template_from_package(self.data_spec_name)
@@ -1939,7 +1939,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # Both buckets get no further mutations before their restores below,
         # so captured wall-clock timestamps would land past the newest
         # backed-up mutation and cbcontbk would reject them. Restore
-        # "everything" for both instead. Also wait one full interval so both
+        # "end" for both instead. Also wait one full interval so both
         # buckets' continuous-backup history is fully uploaded before we
         # restore -- without this, bucket2 (shorter interval) restores a
         # partial archive whose count plateaus below count_b2.
@@ -1949,7 +1949,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
                                obj_staging_dir=self.obj_staging_dir_cbbackup)
         # cbcontbk restore uses the newest traditional backup <= timestamp as
         # its base and replays log data past it. With no mutations after this
-        # backup the log has nothing newer than the base, and an "everything"
+        # backup the log has nothing newer than the base, and an "end"
         # restore fails with "traditional backup has the same or newer data
         # than the log backup" -- for EITHER bucket, since both source their
         # restore from this same backup point. Update-only mutations keep
@@ -1980,7 +1980,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
                             f"Hist retention sentinel load failed for {b.name}")
         # A fixed one-interval sleep is not enough here: cbcontbk's range.end
         # lags the data and was still short of the sentinel when the restore
-        # ran, so "everything" failed with "traditional backup has the same or
+        # ran, so "end" failed with "traditional backup has the same or
         # newer data than the log backup". Wait on cbcontbk info per bucket.
         for b in (bucket1, bucket2):
             self._wait_for_continuous_backup_catchup(
@@ -2060,7 +2060,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
             # T2 is the latest state with no mutation after it, so a captured
             # wall-clock timestamp would land one interval past the newest
             # backed-up mutation and cbcontbk would reject it. Restore
-            # "everything" instead.
+            # "end" instead.
             self._wait_for_history_upload("T2 (second MAJORITY load)")
 
             self.backup_mgr.backup(self.backup_archive_dir, self.backup_repo_name,
@@ -2068,7 +2068,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
             # cbcontbk restore uses the newest traditional backup <= timestamp
             # as its base and replays log data past it. With no mutations
             # after this backup the log has nothing newer than the base, and
-            # an "everything" restore fails with "traditional backup has the
+            # an "end" restore fails with "traditional backup has the
             # same or newer data than the log backup". Update-only mutations
             # keep count_t2 intact while giving the log data newer than the
             # traditional base.
@@ -2147,7 +2147,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
             # T2 is the latest state with no mutation after it, so a captured
             # wall-clock timestamp would land one interval past the newest
             # backed-up mutation and cbcontbk would reject it. Restore
-            # "everything" instead.
+            # "end" instead.
             self._wait_for_history_upload("T2")
 
             self.backup_mgr.backup(self.backup_archive_dir, self.backup_repo_name,
@@ -2155,7 +2155,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
             # cbcontbk restore uses the newest traditional backup <= timestamp
             # as its base and replays log data past it. With no mutations
             # after this backup the log has nothing newer than the base, and
-            # an "everything" restore fails with "traditional backup has the
+            # an "end" restore fails with "traditional backup has the
             # same or newer data than the log backup". Update-only mutations
             # keep count_t2 intact while giving the log data newer than the
             # traditional base.
@@ -2304,7 +2304,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
                                obj_staging_dir=self.obj_staging_dir_cbbackup)
         # cbcontbk restore uses the newest traditional backup <= timestamp as
         # its base and replays log data past it. With no mutations after this
-        # backup the log has nothing newer than the base, and an "everything"
+        # backup the log has nothing newer than the base, and an "end"
         # restore fails with "traditional backup has the same or newer data
         # than the log backup". Update-only mutations keep count_after_subdoc
         # intact while giving the log data newer than the traditional base.
@@ -2428,13 +2428,13 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # This is the latest state with no mutation after it, so a captured
         # wall-clock timestamp would land one interval past the newest
         # backed-up mutation and cbcontbk would reject it. Restore
-        # "everything" into a fresh bucket instead.
+        # "end" into a fresh bucket instead.
         self._wait_for_history_upload("the latest loaded data")
 
         self.backup_mgr.backup(self.backup_archive_dir, self.backup_repo_name,
                                obj_staging_dir=self.obj_staging_dir_cbbackup)
 
-        # cbcontbk restore "everything" uses the newest traditional backup as
+        # cbcontbk restore "end" uses the newest traditional backup as
         # its base and replays log data past it. With no mutations after this
         # backup the log has nothing newer than the base, and the restore
         # fails with "traditional backup has the same or newer data than the
@@ -2502,20 +2502,20 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # T2 is the latest state with no mutation after it, so a captured
         # wall-clock timestamp would land one interval past the newest
         # backed-up mutation and cbcontbk would reject it. Restore
-        # "everything" instead.
+        # "end" instead.
         self._wait_for_history_upload("T2 (ACTIVE compression)")
 
         self.backup_mgr.backup(self.backup_archive_dir, self.backup_repo_name,
                                obj_staging_dir=self.obj_staging_dir_cbbackup)
 
-        # cbcontbk's "-T everything" (latest) restore requires the continuous
+        # cbcontbk's "-T end" (latest) restore requires the continuous
         # log to have data newer than this traditional backup snapshot, or it
         # fails with "traditional backup has the same or newer data than the
         # log backup" (confirmed expected/documented behavior, not a bug --
         # see docs/agent-context/backup-restore/
         # BUG-contbk-everything-restore-fails-without-newer-log-data.md).
         # Mutate again and wait for the log to catch up before restoring
-        # "everything", same workaround already used in
+        # "end", same workaround already used in
         # continuous_backup_cluster_ops_test.py.
         mutation_time = time.time()
         CollectionBase.load_data_from_spec_file(self, self.data_spec_name)

@@ -98,7 +98,7 @@ class ContinuousBackupBase(CollectionBase):
         """
         Wait for the continuous-backup log to actually cover
         `since_timestamp` (unix epoch seconds) before attempting an
-        "everything" (latest) restore. `bucket_name` selects which bucket's
+        "end" (latest) restore. `bucket_name` selects which bucket's
         range.end to track (default: self.bucket); `location` and
         `interval` (minutes) are its continuous backup settings (default:
         self.continuous_backup_location / _interval).

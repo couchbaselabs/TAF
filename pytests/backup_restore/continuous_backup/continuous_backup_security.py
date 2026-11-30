@@ -262,7 +262,7 @@ class ContinuousBackupSecurityTest(ContinuousBackupBase, BackupSecurityHelpers):
         return (
             f"restore -a {self.backup_archive_dir} -r {self.backup_repo_name} -c {self.cluster_url} "
             f"-u {self.user} -p {self.password} -l {self.continuous_backup_location} -d {tmp_dir} "
-            f"-T everything --map-data {self.bkt}={self.target} --no-progress-bar{self.cont_bk_mgr.cli_flags} "
+            f"-T end --map-data {self.bkt}={self.target} --no-progress-bar{self.cont_bk_mgr.cli_flags} "
             f"{extra}"
         )
 
@@ -334,7 +334,7 @@ class ContinuousBackupSecurityTest(ContinuousBackupBase, BackupSecurityHelpers):
         probe = f"/data/tmp/security_probe_{uuid.uuid4().hex[:8]}"
         probe_restore_log = f"{probe}/logs/restore-0.log"
         probe_collect_log = f"{probe}/logs/collect-logs-0.log"
-        nowhere = f"-a {probe}/noarchive -r norepo -l {probe}/nolocation -d {probe} -T everything"
+        nowhere = f"-a {probe}/noarchive -r norepo -l {probe}/nolocation -d {probe} -T end"
         excluded = f"{self.bkt}.{self.excl_scope}"
         collection = f"{self.bkt}.{self.scope}.{self.coll}"
 

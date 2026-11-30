@@ -376,8 +376,8 @@ class ContinuousBackupRetentionTest(ContinuousBackupBase):
           2. Load 10000 additional docs.
           3. Wait for continuous backup interval so the new docs are captured.
           4. Wait for the bucket's next (hourly) retention run.
-          5. Restore everything (no writes happen after this point, so
-             "everything" == T_after_backup); verify count = original + new docs.
+          5. Restore to "end" (no writes happen after this point, so
+             "end" == T_after_backup); verify count = original + new docs.
           6. Restore to a new bucket at T_before_add; verify count = original (new docs absent).
         """
         self.log.info("Starting test_retention_pitr_restore")
@@ -422,9 +422,9 @@ class ContinuousBackupRetentionTest(ContinuousBackupBase):
         self._wait_for_retention_run(self._parse_cbcontbk_timestamp(
             self.cont_bk_mgr.get_cluster_timestamp()))
 
-        # 5. Delete and recreate bucket, restore everything → expect original + new docs.
+        # 5. Delete and recreate bucket, restore to "end" → expect original + new docs.
         # No further writes happen after count_with_new_docs was captured, so
-        # "everything" cbcontbk has is bounded by it -- no need for a specific
+        # "end" (the latest data cbcontbk has) is bounded by it -- no need for a specific
         # timestamp here (and "now" risks landing outside the backup's covered
         # range, since cbcontbk now rejects timestamps it doesn't contain).
         self._delete_and_recreate_bucket()
@@ -436,10 +436,10 @@ class ContinuousBackupRetentionTest(ContinuousBackupBase):
             obj_staging_dir=self.obj_staging_dir_cont_bkp)
         # Check the restore result itself: just after the bucket is recreated,
         # REST can still report the deleted bucket's count.
-        self._assert_restore_succeeded(output, error, "everything")
+        self._assert_restore_succeeded(output, error, "end")
         self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
         self._verify_doc_count(count_with_new_docs)
-        self.log.info(f"Restore of everything verified: {count_with_new_docs} docs")
+        self.log.info(f"Restore to end verified: {count_with_new_docs} docs")
 
         # 6. Delete and recreate bucket, restore at T_before_add → expect only original count
         self._delete_and_recreate_bucket()
