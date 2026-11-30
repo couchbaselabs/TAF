@@ -5958,6 +5958,53 @@ class UDFUtil(Index_Util):
             else:
                 return True
 
+
+    def create_external_function(
+            self, cluster, name, parameters, link_name, options=None,
+            returns=None, or_replace=False, validate_error_msg=False,
+            expected_error=None, expected_error_code=None, username=None,
+            password=None, timeout=300, analytics_timeout=300):
+        """
+        Create an external function that calls an HTTP API through a link:
+        CREATE [OR REPLACE] EXTERNAL FUNCTION name(params) [RETURNS type]
+        AT link [WITH {options}]
+        :param name str, name of the function.
+        :param parameters list, parameter names, e.g. ["city"]. They become
+        the request's argument names.
+        :param link_name str, name of the HTTP link the function calls through.
+        :param options dict/None, the WITH options, e.g.
+        {"path": "/weather/now", "method": "GET", "on_error": "null"}.
+        :param returns str/None, RETURNS type, e.g. "bigint".
+        :param or_replace bool, use CREATE OR REPLACE.
+        :param validate_error_msg bool, validate the error raised against
+        expected_error / expected_error_code instead of returning True/False.
+        :param username : str
+        :param password : str
+        :param timeout : int
+        :param analytics_timeout : int
+        """
+        statement = "CREATE {0}EXTERNAL FUNCTION {1}({2})".format(
+            "OR REPLACE " if or_replace else "", self.format_name(name),
+            ", ".join(parameters))
+        if returns:
+            statement += " RETURNS {0}".format(returns)
+        statement += " AT {0}".format(self.format_name(link_name))
+        if options is not None:
+            statement += " WITH {0}".format(json.dumps(options))
+        statement += ";"
+
+        self.log.info("Executing cmd - \n{0}\n".format(statement))
+        status, _, errors, _, _, _ = self.execute_statement_on_cbas_util(
+            cluster, statement, timeout=timeout, username=username,
+            password=password, analytics_timeout=analytics_timeout)
+        if validate_error_msg:
+            return self.validate_error_and_warning_in_response(
+                status, errors, expected_error, expected_error_code)
+        if status != "success":
+            self.log.error(str(errors))
+            return False
+        return True
+
     def get_udf_obj(self, cluster, name, dataverse_name=None,
                     database_name=None, parameters=[]):
         """
