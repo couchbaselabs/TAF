@@ -379,6 +379,66 @@ class FusionAWSUtil:
         subnet_ids = {instance.get('SubnetId') for instance in instances if instance.get('SubnetId')}
         return sorted(subnet_ids)
 
+    # memcached.log lines that show a replica vBucket rolling back after a
+    # restore, and whether Magma could roll back or had to reset (MB-75394).
+    ROLLBACK_LOG_EVENTS = {
+        "requested": "Received rollback request",
+        "not_found": "Rollback point not found",
+        "reset": "on disk rollback failed, resetting vbucket",
+        "completed": "Rollback completed",
+    }
+
+    def count_rollback_events_on_cluster_instances(self, cluster_id, since):
+        """
+        Count replica rollback events in memcached.log on each Couchbase
+        node of *cluster_id*, for lines logged at or after *since*.
+
+        memcached.log lines start with a UTC ISO-8601 timestamp, so lines are
+        filtered by comparing that first field with *since* as a string. The
+        counting runs on the node and only the counts come back: SSM returns
+        at most ~24 000 bytes of output, and the matching lines alone passed
+        that on one node of a 3-node rehearsal (fusion_volume_subhra #37).
+
+        :param cluster_id: cluster whose couchbase instances to scan
+        :param since: timezone-aware datetime; earlier lines are ignored
+        :return: dict instance_id -> {event: count} with the keys of
+                 ROLLBACK_LOG_EVENTS, or None for an instance that could not
+                 be read
+        """
+        since_str = since.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        instances = self.list_instances(
+            self._cluster_filter(
+                cluster_id,
+                [{'Name': 'tag:couchbase-cloud-function', 'Values': ['couchbase']}]),
+            log="Couchbase Cluster Instances", suppress_log=True)
+        events = list(self.ROLLBACK_LOG_EVENTS)
+        alternatives = "|".join(self.ROLLBACK_LOG_EVENTS.values())
+        counters = " ".join(
+            f'if (index($0, "{text}")) c{i}++;'
+            for i, text in enumerate(self.ROLLBACK_LOG_EVENTS.values()))
+        totals = ",".join(f'c{i}+0' for i in range(len(events)))
+        cmd = (
+            f'grep -hE "{alternatives}" '
+            f'/opt/couchbase/var/lib/couchbase/logs/memcached.log* 2>/dev/null '
+            f'| awk -v s="{since_str}" \'$1 >= s {{ {counters} }} '
+            f'END {{ print {totals} }}\''
+        )
+
+        def count_instance(instance):
+            instance_id = instance.get('InstanceId', 'N/A')
+            result = self.ec2.run_shell_command(instance_id, cmd, timeout=120)
+            fields = result.get('stdout', '').split()
+            if len(fields) != len(events) or not all(f.isdigit() for f in fields):
+                self.log.warning(
+                    f"Could not count rollback events on {instance_id}: "
+                    f"stdout={result.get('stdout')!r} stderr={result.get('stderr')!r}")
+                return instance_id, None
+            return instance_id, dict(zip(events, map(int, fields), strict=True))
+
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=max(1, min(16, len(instances)))) as pool:
+            return dict(pool.map(count_instance, instances))
+
     def scan_logs_for_errors_on_cluster_instances(self, cluster_id):
         """
         Scan cluster instances for core dumps and memcached log errors.

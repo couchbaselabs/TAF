@@ -117,6 +117,15 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
         super().setUp()
 
         self.restore_to = self.input.param("restore_to", "same")
+        # False: keep the mutation workload running while scaling-loop
+        # backups are taken (secondary restores only), to see whether
+        # restored replicas still fail rollbacks and get reset (MB-75394).
+        # The clone backup is always taken quiesced. normal_mutations only
+        # updates and reads, so item counts stay exact under load.
+        self.quiesce_backups = self.input.param("quiesce_backups", True)
+        # One entry per restore: replica rollback events counted in the
+        # target's memcached logs, and post-restore rebalance time.
+        self._rollback_report = []
         self.secondary_fusion_enabled = self.input.param("secondary_fusion_enabled", True)
         self.verify_snapshots = self.input.param("verify_snapshots", True)
         # Node delta for rebalances triggered on secondary to build/refresh guest volumes
@@ -195,6 +204,7 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
         # Per-bucket item counts on primary at backup-trigger time, keyed by
         # backup_id -- see _take_backup_and_verify() / _restore_and_verify().
         self._backup_item_counts = {}
+        self._backup_under_load = {}
 
     # ------------------------------------------------------------- tearDown
 
@@ -1636,8 +1646,15 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
         self.PrintStep(f"Taking EBS snapshot backup on primary {primary.id}")
 
         # Stop the mutation workload for the duration of the backup so the
-        # snapshot captures a quiesced dataset
-        self._stop_workload()
+        # snapshot captures a quiesced dataset. A same-cluster restore
+        # replaces the data, so the workload always stops for that.
+        under_load = not self.quiesce_backups and self.restore_to == "secondary"
+        if under_load:
+            self.log.info(
+                f"quiesce_backups=False -- taking backup on {primary.id} with "
+                f"the mutation workload running")
+        else:
+            self._stop_workload()
 
         # Real (in-use) guest volumes on primary right as the backup is
         # about to be triggered. Stopping the workload does not stop fusion
@@ -1654,6 +1671,7 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
 
         backup_id = self._create_snapshot_backup(primary)
         self._backup_item_counts[backup_id] = item_counts
+        self._backup_under_load[backup_id] = under_load
 
         if self.verify_snapshots:
             # Check coverage per volume, not by count: each snapshot names the
@@ -1698,7 +1716,7 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
         # For same-cluster restore the workload must stay stopped — the restore
         # that follows replaces all cluster data and resumes it afterwards.
         # For secondary restore, primary is untouched, so resume immediately.
-        if self.restore_to == "secondary":
+        if self.restore_to == "secondary" and not under_load:
             self._resume_workload()
 
         return backup_id
@@ -1744,6 +1762,7 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
             # an idempotent safety net in case of a direct call
             self._stop_workload()
 
+        restore_start = datetime.datetime.now(datetime.timezone.utc)
         self._restore_snapshot_backup(
             backup_id, primary, target, target_is_fusion=target_fusion,
             pre_restore_gv_ids=pre_restore_gv_ids,
@@ -1812,12 +1831,17 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
             delta = self.secondary_rebalance_delta
             if self.secondary_num_nodes["data"] + delta > self.max_rebl_nodes:
                 delta = -delta
+            rebalance_minutes = []
             for step in (delta, -delta):
                 direction = "up" if step > 0 else "down"
+                step_start = time.time()
                 self._trigger_rebalance_on_secondary(
                     step,
                     label=f"post-restore scale-{direction} on secondary",
                 )
+                rebalance_minutes.append(round((time.time() - step_start) / 60, 1))
+            self._report_rollback_events(
+                target, backup_id, restore_start, rebalance_minutes)
 
         # Verify fusion state on target
         if target_fusion:
@@ -1842,6 +1866,47 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
         # consumed (restored + verified) and is never reused, so clean it up
         # rather than letting it accumulate for the rest of the run.
         self._delete_backup(backup_id)
+
+    def _report_rollback_events(self, target, backup_id, restore_start,
+                                rebalance_minutes):
+        """
+        Log how many replica rollbacks on *target* since *restore_start*
+        failed and reset the vBucket (MB-75394), with the post-restore
+        rebalance times, then the table for every restore so far. Reports
+        only: never fails the test.
+        """
+        under_load = self._backup_under_load.pop(backup_id, False)
+        try:
+            per_node = self.cp_monitor.fusion_aws_util.count_rollback_events_on_cluster_instances(
+                target.id, restore_start)
+        except Exception as e:
+            self.log.warning(f"Could not count rollback events on {target.id}: {e}")
+            per_node = {}
+        totals = dict.fromkeys(
+            self.cp_monitor.fusion_aws_util.ROLLBACK_LOG_EVENTS, 0)
+        unread = 0
+        for instance_id, counts in per_node.items():
+            if counts is None:
+                unread += 1
+                continue
+            for event, n in counts.items():
+                totals[event] += n
+            if any(counts.values()):
+                self.log.info(f"Rollback events on {instance_id}: {counts}")
+        entry = {
+            "backup": backup_id,
+            "under_load": under_load,
+            "rebalance_min": rebalance_minutes,
+            "unread_nodes": unread,
+            **totals,
+        }
+        self._rollback_report.append(entry)
+        log = self.log.warning if totals["reset"] or totals["not_found"] else self.log.info
+        log(f"[secondary] Rollbacks after restoring {backup_id} "
+            f"(backup taken {'under load' if under_load else 'quiesced'}): {entry}")
+        self.log.info("Rollback events per restore so far (MB-75394):")
+        for row in self._rollback_report:
+            self.log.info(f"  {row}")
 
     # ------------------------------------------- primary scaling pass helper
 
