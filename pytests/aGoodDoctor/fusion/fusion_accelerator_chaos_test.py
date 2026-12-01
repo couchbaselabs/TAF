@@ -1548,8 +1548,13 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
     def test_download_rate_limit_expires_lease_falls_back_to_dcp(self):
         """
         Throttle the accelerator's S3 download so far below the shard size that the
-        download cannot finish inside the log-file lease, and assert the rebalance falls
-        back to DCP instead of completing on top of expired leases.
+        download cannot finish inside the log-file lease, and assert the rebalance does NOT
+        complete on top of expired leases.
+
+        The name predates the Fusion devs' position (Slack, 2026-12-01) that a DCP fallback
+        is always a support call and the expected reaction is a loud failure: if the CP
+        does fall back, RL3 now records it through _flag_dcp_fallback (ERROR by default,
+        AV-154062) instead of as an informational outcome.
 
         Boundary B (phase 5, "Download Shards"), and the only fault in this file injected
         purely through configuration rather than AWS or CBS. The knob is
@@ -1742,6 +1747,7 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
             all_volumes = {v.get("VolumeId") for v in volumes if v.get("VolumeId")}
             transferred = dict()
             outcome = None
+            abandoned = False
             with self._stage("Chaos RL3: fusion is abandoned once the lease expires"):
                 deadline = download_start + recovery_timeout
                 # _cluster_instance_ids() matches on the cluster-id tag, which accelerators
@@ -1778,6 +1784,7 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                         outcome = (f"accelerator fleet torn down after {elapsed:.0f}s with "
                                    f"the rebalance still running — the CP abandoned the "
                                    f"fusion path")
+                        abandoned = True
                         break
                     if rebalance_task.state == "healthy":
                         outcome = (f"rebalance completed after {elapsed:.0f}s "
@@ -1810,9 +1817,12 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                     f"passed. The CP is waiting on a download that cannot finish inside "
                     f"its lease — the hang this test exists to catch.")
                 self.log.info(f"Lease-expiry outcome: {outcome}")
-                self._record_issue(
-                    "Chaos RL3: lease-expiry outcome (informational)",
-                    outcome, severity="INFO")
+                if abandoned:
+                    self._flag_dcp_fallback("Chaos RL3: lease-expiry outcome", outcome)
+                else:
+                    self._record_issue(
+                        "Chaos RL3: lease-expiry outcome (informational)",
+                        outcome, severity="INFO")
 
             # ---- the verdict: at least one shard never made it ------------------------
             stuck = set()
@@ -2242,8 +2252,9 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
         :param tag: stage prefix, e.g. "Chaos SD"
         :param windows: [(duration_minutes, gap_seconds_after), ...] — one entry per outage
         :param expect_recovery: True -> the SAME download must resume and hydration must
-            complete. False -> the outage is allowed to push the CP onto the DCP path or a
-            clean failure; only a hang, leftover infrastructure or unreadable data fail.
+            complete. False -> recovery or a clean failure are accepted; a DCP fallback is
+            flagged via _flag_dcp_fallback, and a hang, leftover infrastructure or
+            unreadable data fail.
         """
         self._enable_fusion_feature_flags(self.tenant, self.cluster.id)
         self._ensure_fusion_state(self.tenant, self.cluster, "enabled")
@@ -2335,15 +2346,19 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                     # misread that as a hang.
                     recovery_timeout = int(self.input.param(
                         "s3_outage_recovery_timeout", 7200))
-                    outcome = self._wait_for_rebalance_outcome(
+                    result = self._wait_for_rebalance_outcome(
                         rebalance_task, recovery_timeout, tag)
                     self.assertIsNotNone(
-                        outcome,
+                        result,
                         f"{recovery_timeout}s after S3 came back the accelerators are "
                         f"still up and the rebalance is neither healthy nor failed — "
                         f"the CP is stuck on a plan it can no longer complete")
-                    self._record_issue(f"{tag}3: outcome (informational)", outcome,
-                                       severity="INFO")
+                    kind, outcome = result
+                    if kind == "abandoned":
+                        self._flag_dcp_fallback(f"{tag}3: outcome", outcome)
+                    else:
+                        self._record_issue(f"{tag}3: outcome (informational)", outcome,
+                                           severity="INFO")
         finally:
             self._end_s3_outages()
             self._restore_migration_rate_limit()
@@ -2364,19 +2379,48 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
 
         self._assert_no_stage_issues()
 
+    def _flag_dcp_fallback(self, stage, outcome):
+        """Record that the CP abandoned the fusion path (a DCP fallback) as a finding.
+
+        Fusion devs (Slack, 2026-12-01): a DCP fallback is always a support call, since
+        the cluster is likely in an undefined state, and the expected reaction to a
+        fusion plan that cannot complete is a loud failure plus support intervention,
+        not a silent fallback. A fallback that ends "healthy" is therefore not a normal
+        pass. ERROR (fails the test) by default; dcp_fallback_severity=WARNING records it
+        without failing, e.g. to keep a run green while AV-154062 is open.
+        """
+        severity = str(self.input.param("dcp_fallback_severity", "ERROR")).upper()
+        if severity not in ("ERROR", "WARNING", "INFO"):
+            severity = "ERROR"
+        self._record_issue(
+            f"{stage}: CP fell back from fusion",
+            f"{outcome}. Per the Fusion devs a DCP fallback is always a support-call "
+            f"situation, not a normal outcome; the expected reaction is a loud failure "
+            f"(see AV-154062). Pass dcp_fallback_severity=WARNING to record this "
+            f"without failing.",
+            severity=severity)
+
     def _wait_for_rebalance_outcome(self, rebalance_task, timeout, label):
-        """Poll for the first terminal-ish outcome; return a description or None (hung)."""
+        """Poll for the first terminal-ish outcome.
+
+        :return: (kind, description) with kind one of "failed", "completed",
+            "abandoned" (accelerators torn down while the rebalance is still running,
+            i.e. the CP gave up on the fusion path), or None if nothing happened within
+            `timeout` (self._hung is set).
+        """
         deadline = time.time() + timeout
         start = time.time()
         while time.time() < deadline:
             elapsed = time.time() - start
             if rebalance_task.state in self._FAILED_STATES:
-                return f"clean failure after {elapsed:.0f}s ({rebalance_task.state})"
+                return ("failed",
+                        f"clean failure after {elapsed:.0f}s ({rebalance_task.state})")
             if rebalance_task.state == "healthy":
-                return f"rebalance completed after {elapsed:.0f}s"
+                return ("completed", f"rebalance completed after {elapsed:.0f}s")
             accel = self._list_accelerator_instances_by_tag(log=f"{label}Outcome")
             if not accel:
-                return (f"accelerator fleet torn down after {elapsed:.0f}s with the "
+                return ("abandoned",
+                        f"accelerator fleet torn down after {elapsed:.0f}s with the "
                         f"rebalance still running — the CP abandoned the fusion path")
             if self._budget_exhausted(f"{label} outcome watch"):
                 break
@@ -2444,11 +2488,13 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
         the leases the plan was built on may have been released — the same hazard
         test_download_rate_limit_expires_lease_falls_back_to_dcp reaches by throttling.
 
-        What the product should do once S3 is back is not pinned down in ACCELERATION.md
-        (renew and continue vs. abandon for DCP), so both are accepted and recorded, as is
-        a clean failure. What is NOT accepted: the CP sitting forever on a plan it cannot
-        finish (no outcome within `s3_outage_recovery_timeout`), leftover accelerators /
-        ASGs / guest volumes, or unreadable data afterwards.
+        Recovery (the plan is still usable) and a clean failure are accepted. A DCP
+        fallback is NOT a normal pass: the Fusion devs treat any fallback as a support-call
+        situation and expect a loud failure instead, so it is recorded through
+        _flag_dcp_fallback (ERROR by default, see AV-154062). Also not accepted: the CP
+        sitting forever on a plan it cannot finish (no outcome within
+        `s3_outage_recovery_timeout`), leftover accelerators / ASGs / guest volumes, or
+        unreadable data afterwards.
 
         The conf sizes s3_disrupt_duration_minutes to lease + 10 minutes; the guard below
         refuses to run a window that could not outlast the lease.
