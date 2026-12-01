@@ -1,5 +1,7 @@
 import os
+import shutil
 import socket
+import stat
 import time
 from subprocess import PIPE, Popen
 from typing import re
@@ -97,6 +99,47 @@ class CommonShellAPIs(object):
                     return False
             else:
                 os.system("cp {0} {1}".format('{0}/{1}'.format(remotepath, filename), todir))
+
+    def get_dir(self, remotepath, dirname, todir="."):
+        """
+        Copy the regular files in <remotepath>/<dirname> (not recursive)
+        into the local directory 'todir', creating it if needed.
+        :return: True if every file was copied, False otherwise
+        """
+        src_dir = os.path.join(remotepath, dirname)
+        os.makedirs(todir, exist_ok=True)
+        if not self.remote:
+            result = True
+            for file_name in os.listdir(src_dir):
+                src_file = os.path.join(src_dir, file_name)
+                if not os.path.isfile(src_file):
+                    continue
+                try:
+                    shutil.copy(src_file, todir)
+                except OSError as e:
+                    self.log.critical("Copying %s failed: %s" % (src_file, e))
+                    result = False
+            return result
+
+        result = True
+        sftp = self._ssh_client.open_sftp()
+        try:
+            for entry in sftp.listdir_attr(src_dir):
+                if not stat.S_ISREG(entry.st_mode):
+                    continue
+                src_file = os.path.join(src_dir, entry.filename)
+                self.log.info("Copying %s to %s" % (src_file, todir))
+                try:
+                    sftp.get(src_file, os.path.join(todir, entry.filename))
+                except (IOError, OSError) as e:
+                    self.log.critical("Copying %s failed: %s" % (src_file, e))
+                    result = False
+        except (IOError, OSError) as e:
+            self.log.critical("Listing %s failed: %s" % (src_dir, e))
+            result = False
+        finally:
+            sftp.close()
+        return result
 
     def read_remote_file(self, remote_path, filename):
         if self.file_exists(remote_path, filename):

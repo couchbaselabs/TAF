@@ -710,8 +710,7 @@ class OnPremBaseTest(CouchbaseBaseTest):
                             server.memcached_port = \
                                 ClusterRun.ssl_memcached_port - (4 * index)
                 else:
-                    for server in self.input.servers:
-                        self.set_ports_for_server(server, "ssl")
+                    self.set_ssl_ports_on_all_servers()
             reload(cb_constants)
 
             # Update initial service map for the master node
@@ -927,6 +926,22 @@ class OnPremBaseTest(CouchbaseBaseTest):
         leaves cluster.master on 18091 once TLS is disabled, so plain
         http requests to it fail with a TLS alert.
         """
+        self._set_ports_on_all_servers("non_ssl")
+
+    def set_ssl_ports_on_all_servers(self):
+        """
+        Move every server object to SSL ports.
+        With CbServer.use_https set, get_nodes() reports each node on its
+        SSL port. For multi-cluster ini files the cluster objects are
+        separate from input.servers, so moving only input.servers leaves
+        cluster.servers on 8091. update_cluster_nodes_service_list()
+        then matches no node, and validate_orchestrator_selection() finds
+        no candidate orchestrator, failing every rebalance for any
+        encryption_level other than 'strict'.
+        """
+        self._set_ports_on_all_servers("ssl")
+
+    def _set_ports_on_all_servers(self, port_type):
         servers = list(self.input.servers)
         for nodes in self.input.clusters.values():
             servers.extend(nodes)
@@ -934,11 +949,11 @@ class OnPremBaseTest(CouchbaseBaseTest):
             servers.extend(cluster.servers)
             if getattr(cluster, "master", None):
                 servers.append(cluster.master)
-        reset = set()
+        done = set()
         for server in servers:
-            if id(server) not in reset:
-                reset.add(id(server))
-                self.set_ports_for_server(server, "non_ssl")
+            if id(server) not in done:
+                done.add(id(server))
+                self.set_ports_for_server(server, port_type)
 
     def enforce_tls_and_set_ports(self, cluster_nodes):
         """

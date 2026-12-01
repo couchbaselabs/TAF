@@ -121,9 +121,12 @@ class StorageMigration(BaseTestCase):
                 demandEncryption=1, certificate=cert_val, secureType='full')
 
         else:
+            # Unencrypted remote reference: XDCR talks plain HTTP, so it
+            # must use the non-TLS port even when setUp moved the server
+            # objects to SSL ports (only 'strict' closes 8091).
             rest.add_remote_cluster(
                 self.destination_cluster.master.ip,
-                self.destination_cluster.master.port,
+                CbServer.port,
                 self.destination_cluster.master.rest_username,
                 self.destination_cluster.master.rest_password,
                 self.destination_cluster.master.ip)

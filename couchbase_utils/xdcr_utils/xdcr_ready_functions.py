@@ -720,7 +720,10 @@ class XDCRUtils:
 
         shutil.rmtree(localPath, ignore_errors=True)
         shell = RemoteMachineShellConnection(remoteServer)
-        shell.get_dir(remotePath, "", todir=localPath)
+        try:
+            return shell.get_dir(remotePath, "", todir=localPath)
+        finally:
+            shell.disconnect()
 
     def get_cert_value(self, dir_name, cert_name):
 
