@@ -18,6 +18,7 @@ document loading, and bucket state validation.
 |---|---|
 | `bucket_ready_functions.py` | BucketUtils class with bucket CRUD, scope/collection ops, doc loading |
 | `thanosied.py` | Thanos-style bucket operations |
+| `frag_backpressure_utils.py` | FragBackpressureUtils: direct-client helper that builds the RSS > quota, high-fragmentation state on a single-node bucket and probes the RSS/fragmentation back-pressure gate (MB-55537, MB-74342). Used by `epengine/basic_ops.py` |
 
 ## Key Classes
 

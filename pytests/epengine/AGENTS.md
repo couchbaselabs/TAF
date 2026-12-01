@@ -32,7 +32,7 @@ CAS consistency, OOO returns, TTL/expiry, rate limiting, and secondary warmup.
 | `secondary_warmup.py` | `SecondaryWarmup` | Secondary warmup behavior (background vs blocking) under CRUD load |
 | `expiry_maxttl.py` | `ExpiryMaxTTL` | maxTTL semantics, doc TTL vs bucket TTL precedence, metadata purge |
 | `documentkeys.py` | `DocumentKeysTests` | CRUD and views/DCP with whitespace, binary, and unicode doc keys |
-| `basic_ops.py` | Multiple | General KV CRUD, concurrent mutations, doc-size variations; single-MB regressions incl. MB-73502 `collection_ops_get_bgfetch` cache-miss counter (`test_ops_get_bgfetch`) |
+| `basic_ops.py` | Multiple | General KV CRUD, concurrent mutations, doc-size variations; single-MB regressions incl. MB-73502 `collection_ops_get_bgfetch` cache-miss counter (`test_ops_get_bgfetch`) and MB-74342 fragmentation back-pressure min quota (`test_frag_backpressure_min_quota`, rebalance hang/release `test_rebalance_frag_backpressure_min_quota`, shares `FragBackpressureUtils` (`couchbase_utils/bucket_utils/frag_backpressure_utils.py`) with the MB-55537 check in `test_defragmenter_sleep_time`) |
 
 ---
 
