@@ -1105,6 +1105,7 @@ class CBASCRLBase(CBASBaseTest):
     LINK_REVOKED_MARKERS = (
         "revoked", "revocation", "crl", "certificate_revoked",
         "bad certificate", "certificate unknown", "unknown ca",
+        "client certificate",
     )
     LINK_UNREACHABLE_MARKERS = (
         "connection refused", "no route to host", "timed out", "timeout",
