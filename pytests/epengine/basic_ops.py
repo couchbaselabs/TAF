@@ -1,7 +1,6 @@
 import json
 import os
 import re
-import string
 import struct
 import time
 import urllib.parse
@@ -24,6 +23,7 @@ from Jython_tasks.java_loader_tasks import SiriusCouchbaseLoader
 from SecurityLib.rbac import RbacUtil
 from StatsLib.StatsOperations import StatsHelper
 from basetestcase import ClusterSetup
+from bucket_utils.frag_backpressure_utils import FragBackpressureUtils
 from cb_constants import constants, CbServer, DocLoading
 from cb_server_rest_util.buckets.buckets_api import BucketRestApi
 from cb_server_rest_util.cluster_nodes.cluster_nodes_api import ClusterRestAPI
@@ -42,8 +42,7 @@ from gsiLib.gsiHelper import GsiHelper
 
 from mc_bin_client import MemcachedClient, MemcachedError
 from memcacheConstants import CMD_SET_WITH_META, DATATYPE_XATTR, \
-    ENGINE_PARAM_CHECKPOINT, ENGINE_PARAM_FLUSH, ERR_ETMPFAIL, \
-    ERR_KEY_ENOENT, FEATURE_XATTR, SKIP_META_CMD_FMT
+    ERR_ETMPFAIL, ERR_KEY_ENOENT, FEATURE_XATTR, SKIP_META_CMD_FMT
 from memcached.helper.data_helper import MemcachedClientHelper, \
     VBucketAwareMemcached
 from platform_constants.os_constants import Linux
@@ -2829,41 +2828,14 @@ class basic_ops(ClusterSetup):
 
         self.validate_test_failure()
 
-    @staticmethod
-    def _regions_per_slab(allocator_dump, min_size):
-        """
-        Regions-per-slab of the smallest jemalloc bin that fits 'min_size',
-        read from the 'bins:' table of the server's jemalloc dump.
-        Table columns are,
-          size ind allocated nmalloc (#/sec) ndalloc (#/sec) nrequests
-          (#/sec) nshards curregs curslabs nonfull_slabs regs pgs util ..
-        so 'size' is column 0 and 'regs' is column 13.
-        Returns 0 if the table could not be parsed
-        """
-        in_bins = False
-        for line in allocator_dump.splitlines():
-            if "bins:" in line:
-                # Header line, data rows follow
-                in_bins = True
-                continue
-            if not in_bins:
-                continue
-            cols = line.split()
-            # Skip blank / '---' / section end / non-data rows
-            if len(cols) < 14 or not cols[0].isdigit():
-                continue
-            if int(cols[0]) >= min_size:
-                return int(cols[13])
-        return 0
-
     def _validate_frag_backpressure(self, bucket, node):
         """
         Ref: MB-55537
         Port of kv_engine's testapp MemTrackingBucketTest.HighFragmentation
 
         Builds external jemalloc fragmentation till the bucket's resident
-        memory (RSS) is over its quota while allocated stays under it,
-        then validates,
+        memory (RSS) is over its quota while allocated stays under it
+        (see FragBackpressureUtils), then validates,
         1. Gate: With fragmentation_backpressure_enabled, mutations are
            rejected with ETMPFAIL and each rejection is counted in both
            ep_fragmentation_tmp_ooms and ep_tmp_oom_errors
@@ -2871,37 +2843,17 @@ class basic_ops(ClusterSetup):
            so ep_defragmenter_num_moved goes up, RSS returns under the quota
            and mutations are accepted again
 
-        Fragmentation is built using two jemalloc size classes, so the
-        holes in the first one are not refilled by the second:
-         - Load class-A docs (1KB values -> 1280 bin) up to 0.7x quota
-         - Delete all but one survivor per A slab (stride = regs of the
-           bin), so each slab stays resident while its allocated collapses
-         - Load class-B docs (4KB values -> 5120 bin) till RSS > 1.1x quota
-         - Same survivor-per-slab delete on B
-        Allocated is kept under 0.75x quota, so mem_used stays under the
-        high_wat and the item pager never ejects the pinned values.
-
-        Uses a single memcached connection with sequential mutations, so
-        consecutive docs are allocated from the same slab.
         Expects: Single KV node (all vbuckets active locally), couchstore
         bucket with 100MB quota and compression_mode=off
         """
-        chunk = 1000
-        timeout = 60
-        probe_key = "frag_backpressure_probe"
-        cm_wake_key = "frag_checkpoint_recovery_wake"
-        # Random letters keep the values incompressible, so each Blob
-        # lands in the size class picked by its length
-        value_a = "".join(choice(string.ascii_letters) for _ in range(1024))
-        value_b = "".join(choice(string.ascii_letters) for _ in range(4096))
-
-        client = MemcachedClientHelper.direct_client(node, bucket)
-        stats = client.stats()
+        frag = FragBackpressureUtils(self.cluster, bucket, node,
+                                     self.bucket_util)
+        quota = frag.quota
+        stats = frag.client.stats()
         if "ep_fragmentation_backpressure_enabled" not in stats:
-            client.close()
+            frag.close()
             self.fail("ep_fragmentation_backpressure_enabled not found. "
                       "Server build does not have the MB-55537 changes")
-        quota = int(stats["ep_max_size"])
         orig_flush_params = {
             "defragmenter_enabled": stats["ep_defragmenter_enabled"],
             "defragmenter_age_threshold":
@@ -2912,120 +2864,9 @@ class basic_ops(ClusterSetup):
         # fragmentation_backpressure_min_quota (default 7GiB), so on this
         # 100MB bucket it would never engage. Drop the minimum, as kv_engine's
         # HighFragmentation test does. Older builds do not have the param
-        min_quota_param = "fragmentation_backpressure_min_quota"
+        min_quota_param = frag.MIN_QUOTA_PARAM
         if f"ep_{min_quota_param}" in stats:
             orig_flush_params[min_quota_param] = stats[f"ep_{min_quota_param}"]
-        orig_checkpoint_mem_ratio = stats["ep_checkpoint_memory_ratio"]
-
-        def wait_for(predicate, poll_interval=1.0):
-            end_time = time.time() + timeout
-            while time.time() < end_time:
-                if predicate():
-                    return True
-                time.sleep(poll_interval)
-            return False
-
-        def set_flush_param(key, value):
-            client.set_param(key, str(value), ENGINE_PARAM_FLUSH)
-
-        def arena_memory():
-            # (resident, allocated) from a single stat snapshot
-            arena_stats = client.stats()
-            return (int(arena_stats["ep_arena_memory_resident"]),
-                    int(arena_stats["ep_arena_memory_allocated"]))
-
-        def tmp_oom_counters():
-            # (fragmentation, total) from a single stat snapshot
-            oom_stats = client.stats()
-            return (int(oom_stats["ep_fragmentation_tmp_ooms"]),
-                    int(oom_stats["ep_tmp_oom_errors"]))
-
-        def log_state(stage):
-            mem_stats = client.stats()
-            rss = int(mem_stats["ep_arena_memory_resident"])
-            alloc = int(mem_stats["ep_arena_memory_allocated"])
-            frag = 100.0 * (rss - alloc) / rss if rss > alloc else 0.0
-            self.log.info(
-                f"{stage} :: quota={quota}, resident={rss}, "
-                f"allocated={alloc}, frag={frag:.2f}%, "
-                f"items={mem_stats['curr_items']}, "
-                f"mem_used={mem_stats['mem_used']}, "
-                f"high_wat={mem_stats['ep_mem_high_wat']}, "
-                f"value_ejects={mem_stats['ep_num_value_ejects']}, "
-                f"tmp_ooms={mem_stats['ep_tmp_oom_errors']}, "
-                f"frag_tmp_ooms={mem_stats['ep_fragmentation_tmp_ooms']}")
-
-        def checkpoint_memory():
-            cm_stats = client.stats()
-            return (int(cm_stats["ep_checkpoint_memory"])
-                    + int(cm_stats["ep_checkpoint_memory_pending_destruction"]))
-
-        def recover_checkpoint_memory():
-            # Lowering checkpoint_memory_ratio runs checkpoint memory
-            # recovery to free the deleted Blobs still referenced from the
-            # checkpoints. Setting the ratio does not wake the recovery task,
-            # the next mutation does (and gets ETMPFAIL while checkpoint
-            # memory is over the lowered quota), so wake it with a tiny doc
-            # which stays out of the A/B size classes.
-            # Ratio is restored once the checkpoint memory settles. Left at
-            # 0.01, every later mutation gets the checkpoint-full ETMPFAIL
-            # (kv_engine's testapp hides it with auto-retry on a single vb
-            # bucket), which also cannot be told apart from the gate's
-            # ETMPFAIL in the probes
-            client.set_param("checkpoint_memory_ratio", "0.01",
-                             ENGINE_PARAM_CHECKPOINT)
-            try:
-                try:
-                    client.set(cm_wake_key, 0, 0, "x")
-                except MemcachedError as e:
-                    if e.status != ERR_ETMPFAIL:
-                        raise
-                last_seen = {"mem": None}
-
-                def settled():
-                    # First call only records, so each comparison is a
-                    # poll_interval apart and not before the task has run
-                    prev_mem = last_seen["mem"]
-                    last_seen["mem"] = checkpoint_memory()
-                    return prev_mem is not None \
-                        and last_seen["mem"] >= prev_mem
-
-                if not wait_for(settled):
-                    self.log.warning("Checkpoint memory still dropping, "
-                                     f"now at {last_seen['mem']}")
-                self.log.info("Checkpoint memory after recovery: "
-                              f"{last_seen['mem']}")
-            finally:
-                client.set_param("checkpoint_memory_ratio",
-                                 orig_checkpoint_mem_ratio,
-                                 ENGINE_PARAM_CHECKPOINT)
-
-        def delete_all_but_one_per_slab(key_prefix, num_keys, value_len):
-            # Stored Blob is value + ~9 bytes header. Both value lengths sit
-            # on a size-class boundary, so the Blob spills into the next
-            # class (1280 / 5120). +64 bumps the lookup into that class
-            nregs = self._regions_per_slab(
-                client.stats("allocator")["allocator"], value_len + 64)
-            if nregs == 0:
-                self.fail("Could not parse regions-per-slab for size "
-                          f"{value_len + 64}")
-            self.log.info(f"Deleting all but one '{key_prefix}' doc per "
-                          f"slab, regions_per_slab={nregs}")
-            for index in range(num_keys):
-                if index % nregs != 0:
-                    client.delete(f"{key_prefix}{index}")
-            self.bucket_util._wait_for_stats_all_buckets(self.cluster,
-                                                         [bucket])
-            recover_checkpoint_memory()
-
-        def probe_rejected():
-            try:
-                client.set(probe_key, 0, 0, value_a)
-            except MemcachedError as e:
-                if e.status == ERR_ETMPFAIL:
-                    return True
-                raise
-            return False
 
         try:
             # Defragmenter is disabled so it does not compact the
@@ -3034,41 +2875,20 @@ class basic_ops(ClusterSetup):
             # Gate is disabled (default=true), else the class-B load gets
             # temp-OOMed once RSS crosses the quota, before reaching the
             # required fragmentation
-            set_flush_param("defragmenter_enabled", "false")
-            set_flush_param("fragmentation_backpressure_enabled", "false")
+            frag.set_flush_param("defragmenter_enabled", "false")
+            frag.set_flush_param("fragmentation_backpressure_enabled",
+                                 "false")
             if min_quota_param in orig_flush_params:
-                set_flush_param(min_quota_param, 0)
-            frag_ooms_at_start, _ = tmp_oom_counters()
-            log_state("Start")
+                frag.set_flush_param(min_quota_param, 0)
+            frag_ooms_at_start, _ = frag.tmp_oom_counters()
+            frag.log_state("Start")
 
-            self.log.info("Loading class-A docs till allocated >= 0.7x quota")
-            a_count = 0
-            while arena_memory()[1] < quota * 7 // 10:
-                for _ in range(chunk):
-                    client.set(f"frag_a_{a_count}", 0, 0, value_a)
-                    a_count += 1
-            log_state(f"Loaded {a_count} class-A docs")
-            delete_all_but_one_per_slab("frag_a_", a_count, len(value_a))
-            log_state("After class-A deletes")
-
-            self.log.info("Loading class-B docs till resident > 1.1x quota")
-            b_count = 0
-            rss, alloc = arena_memory()
-            while rss <= quota * 11 // 10 and alloc < quota * 3 // 4:
-                for _ in range(chunk):
-                    client.set(f"frag_b_{b_count}", 0, 0, value_b)
-                    b_count += 1
-                rss, alloc = arena_memory()
-            log_state(f"Loaded {b_count} class-B docs")
-            delete_all_but_one_per_slab("frag_b_", b_count, len(value_b))
-            log_state("After class-B deletes")
-
-            rss, alloc = arena_memory()
-            if rss <= quota or alloc >= quota:
+            frag.build_rss_over_quota()
+            if not frag.is_rss_over_quota():
                 self.fail("Not in allocated < quota < resident state. "
-                          f"quota={quota}, resident={rss}, allocated={alloc}")
+                          f"{frag.gate_state()}")
 
-            stats = client.stats()
+            stats = frag.client.stats()
             defrag_moved_before = int(stats["ep_defragmenter_num_moved"])
             if int(stats["ep_fragmentation_tmp_ooms"]) != frag_ooms_at_start:
                 self.log_failure("ep_fragmentation_tmp_ooms moved while "
@@ -3078,27 +2898,18 @@ class basic_ops(ClusterSetup):
             # MonitorTask publishes RSS/fragmentation every
             # monitor_task_interval, so poll till the probe is rejected
             self.log.info("Enabling fragmentation_backpressure_enabled")
-            set_flush_param("fragmentation_backpressure_enabled", "true")
-            if not wait_for(probe_rejected):
-                gate_stats = client.stats()
-                rss, alloc = arena_memory()
-                self.fail(
-                    "Mutation not rejected with ETMPFAIL though resident > "
-                    f"quota with high fragmentation. quota={quota}, "
-                    f"resident={rss}, allocated={alloc}, "
-                    "fragmentation_backpressure_enabled="
-                    f"{gate_stats.get('ep_fragmentation_backpressure_enabled')}"
-                    f", {min_quota_param}="
-                    f"{gate_stats.get(f'ep_{min_quota_param}', 'n/a')}, "
-                    "defragmenter_auto_upper_threshold="
-                    f"{gate_stats.get('ep_defragmenter_auto_upper_threshold')}")
-            frag_ooms, total_ooms = tmp_oom_counters()
+            frag.set_flush_param("fragmentation_backpressure_enabled", "true")
+            if not frag.wait_for(frag.probe_rejected):
+                self.fail("Mutation not rejected with ETMPFAIL though "
+                          "resident > quota with high fragmentation. "
+                          f"{frag.gate_state()}")
+            frag_ooms, total_ooms = frag.tmp_oom_counters()
             if frag_ooms <= frag_ooms_at_start:
                 self.log_failure("Mutation rejected but "
                                  "ep_fragmentation_tmp_ooms did not move")
-            if not probe_rejected():
+            if not frag.probe_rejected():
                 self.log_failure("Latched gate accepted a mutation")
-            new_frag_ooms, new_total_ooms = tmp_oom_counters()
+            new_frag_ooms, new_total_ooms = frag.tmp_oom_counters()
             if new_frag_ooms != frag_ooms + 1:
                 self.log_failure(f"ep_fragmentation_tmp_ooms {frag_ooms} -> "
                                  f"{new_frag_ooms} for one rejection")
@@ -3106,7 +2917,7 @@ class basic_ops(ClusterSetup):
                 self.log_failure(f"ep_tmp_oom_errors {total_ooms} -> "
                                  f"{new_total_ooms} for one fragmentation "
                                  "rejection")
-            log_state("Gate latched")
+            frag.log_state("Gate latched")
 
             # Recovery: With max age threshold (255) the normal mode cannot
             # move anything, so num_moved going up proves the aggressive
@@ -3118,29 +2929,29 @@ class basic_ops(ClusterSetup):
             # ms. kv_engine's HighFragmentation test dropped the same check
             # for this race (MB-74261)
             self.log.info("Enabling defragmenter to recover")
-            set_flush_param("defragmenter_age_threshold", 255)
-            set_flush_param("defragmenter_enabled", "true")
+            frag.set_flush_param("defragmenter_age_threshold", 255)
+            frag.set_flush_param("defragmenter_enabled", "true")
             last_seen = {}
 
             def recovery_ran():
                 last_seen["moved"] = \
-                    int(client.stats()["ep_defragmenter_num_moved"])
+                    int(frag.client.stats()["ep_defragmenter_num_moved"])
                 return last_seen["moved"] > defrag_moved_before
 
-            if not wait_for(recovery_ran):
+            if not frag.wait_for(recovery_ran):
                 self.fail("Defragmenter not seen in aggressive mode. "
                           f"num_moved={last_seen.get('moved')} "
                           f"(before={defrag_moved_before})")
-            if not wait_for(lambda: arena_memory()[0] <= quota):
+            if not frag.wait_for(lambda: frag.arena_memory()[0] <= quota):
                 self.fail("Resident did not return under quota. "
-                          f"quota={quota}, resident={arena_memory()[0]}")
-            if not wait_for(lambda: not probe_rejected()):
+                          f"quota={quota}, resident={frag.arena_memory()[0]}")
+            if not frag.wait_for(lambda: not frag.probe_rejected()):
                 self.fail("Gate did not lift after resident < quota")
-            log_state("After recovery")
+            frag.log_state("After recovery")
 
-            frag_ooms, total_ooms = tmp_oom_counters()
-            rejections = sum(1 for _ in range(10) if probe_rejected())
-            new_frag_ooms, new_total_ooms = tmp_oom_counters()
+            frag_ooms, total_ooms = frag.tmp_oom_counters()
+            rejections = sum(1 for _ in range(10) if frag.probe_rejected())
+            new_frag_ooms, new_total_ooms = frag.tmp_oom_counters()
             if rejections != 0:
                 self.log_failure("Gate re-latched after recovery. "
                                  f"{rejections}/10 mutations rejected")
@@ -3153,13 +2964,442 @@ class basic_ops(ClusterSetup):
         finally:
             try:
                 for key, value in orig_flush_params.items():
-                    set_flush_param(key, value)
-                client.set_param("checkpoint_memory_ratio",
-                                 orig_checkpoint_mem_ratio,
-                                 ENGINE_PARAM_CHECKPOINT)
+                    frag.set_flush_param(key, value)
+                frag.restore_checkpoint_memory_ratio()
             except Exception as e:
                 self.log_failure(f"Failed to restore bucket params: {e}")
-            client.close()
+            frag.close()
+
+    def test_frag_backpressure_min_quota(self):
+        """
+        Ref: MB-74342
+        kv_engine d17a21927 added fragmentation_backpressure_min_quota
+        (default 7GiB, 0 = no minimum). The RSS/fragmentation gate of
+        MB-55537 engages only when ep_max_size >= this minimum, so a
+        smaller bucket is never temp-OOMed, never has its DCP backfills
+        paused and never runs the defragmenter recovery mode because of
+        RSS/fragmentation. On small quotas the jemalloc thread caches,
+        which mem_used does not count, can keep RSS over quota on their own
+        and the gate never lifted (rebalance hang in MB-74342).
+
+        On a 100MB bucket (under the default minimum) built into the
+        allocated < quota < resident state with high fragmentation,
+        validates
+        1. Defaults: fragmentation_backpressure_enabled=true and
+           fragmentation_backpressure_min_quota=7GiB
+        2. With the gate left at its defaults, building that state is not
+           rejected and ep_fragmentation_tmp_ooms does not move
+        3. Mutations and bgfetch reads are accepted
+        4. Defragmenter recovery mode (age threshold 0) does not run
+        5. min_quota = max_size + 1: gate stays open
+        6. min_quota = max_size: gate closes (min_quota is inclusive).
+           Mutations and bgfetches get ETMPFAIL, each counted once in
+           ep_fragmentation_tmp_ooms and ep_tmp_oom_errors
+        7. min_quota = 0: gate closes
+        8. min_quota back to default: gate opens at once, while RSS is
+           still over quota
+
+        Expects: Single KV node, couchstore bucket with 100MB quota,
+        valueOnly eviction and compression_mode=off
+        """
+        kv_nodes = self.cluster_util.get_kv_nodes(self.cluster)
+        if len(kv_nodes) != 1:
+            self.fail(f"Needs a single KV node, found {len(kv_nodes)}")
+        bucket = self.cluster.buckets[0]
+        frag, stats = self._frag_utils_under_min_quota(bucket, kv_nodes[0])
+        quota = frag.quota
+        min_quota_param = frag.MIN_QUOTA_PARAM
+        min_quota_stat = f"ep_{min_quota_param}"
+
+        # Step 1: Defaults
+        default_min_quota = 7 * 1024 * 1024 * 1024
+        if stats["ep_fragmentation_backpressure_enabled"] != "true":
+            self.log_failure("fragmentation_backpressure_enabled default is "
+                             f"{stats['ep_fragmentation_backpressure_enabled']}"
+                             ", expected true")
+        if int(stats[min_quota_stat]) != default_min_quota:
+            self.log_failure(f"{min_quota_param} default is "
+                             f"{stats[min_quota_stat]}, expected "
+                             f"{default_min_quota}")
+        orig_flush_params = {
+            "defragmenter_enabled": stats["ep_defragmenter_enabled"],
+            "defragmenter_age_threshold":
+                stats["ep_defragmenter_age_threshold"],
+            min_quota_param: stats[min_quota_stat]}
+        monitor_interval = int(stats.get("ep_monitor_task_interval", 1))
+
+        def set_min_quota(value):
+            self.log.info(f"Setting {min_quota_param}={value}")
+            frag.set_flush_param(min_quota_param, value)
+
+        def counters_moved(before, stage):
+            after = frag.tmp_oom_counters()
+            if after != before:
+                self.log_failure(
+                    f"{stage}: temp-OOM counters moved. "
+                    f"ep_fragmentation_tmp_ooms {before[0]} -> {after[0]}, "
+                    f"ep_tmp_oom_errors {before[1]} -> {after[1]}")
+
+        def expect_one_rejection_counted(reject_op, op_name):
+            before_frag, before_total = frag.tmp_oom_counters()
+            if not reject_op():
+                self.log_failure(f"{op_name} accepted while gated")
+                return
+            after_frag, after_total = frag.tmp_oom_counters()
+            if after_frag != before_frag + 1:
+                self.log_failure(f"ep_fragmentation_tmp_ooms {before_frag} "
+                                 f"-> {after_frag} for one {op_name} "
+                                 "rejection")
+            if after_total != before_total + 1:
+                self.log_failure(f"ep_tmp_oom_errors {before_total} -> "
+                                 f"{after_total} for one {op_name} "
+                                 "rejection")
+
+        try:
+            # Step 2: Only the defragmenter is disabled, so it does not
+            # compact the fragmentation being built. The gate is left at its
+            # defaults: on this bucket it must not reject the build
+            # (the MB-55537 test has to disable the gate for the same load)
+            frag.set_flush_param("defragmenter_enabled", "false")
+            layout = self._build_frag_under_min_quota(frag)
+
+            # Step 3: Mutations and bgfetches are accepted. Wait for the
+            # MonitorTask to publish the over-quota RSS first
+            self.sleep(3 * monitor_interval,
+                       "Wait for MonitorTask to publish RSS/fragmentation")
+            survivors = [f"{frag.KEY_PREFIX_A}{index * layout['a_stride']}"
+                         for index in range(21)]
+            counters = frag.tmp_oom_counters()
+            bg_fetched = int(frag.client.stats()["ep_bg_fetched"])
+            rejections = sum(1 for _ in range(50) if frag.probe_rejected())
+            if rejections:
+                self.log_failure(f"{rejections}/50 mutations rejected while "
+                                 f"bucket is under {min_quota_param}")
+            rejections = sum(1 for key in survivors[:20]
+                             if frag.bgfetch_rejected(key))
+            if rejections:
+                self.log_failure(f"{rejections}/20 bgfetches rejected while "
+                                 f"bucket is under {min_quota_param}")
+            bg_fetched_now = int(frag.client.stats()["ep_bg_fetched"])
+            if bg_fetched_now < bg_fetched + 20:
+                self.log_failure(f"ep_bg_fetched {bg_fetched} -> "
+                                 f"{bg_fetched_now}, reads did not bgfetch")
+            counters_moved(counters, "Under min_quota")
+            frag.log_state("Ops accepted under min_quota")
+
+            # Step 4: With max age threshold (255) the normal mode cannot
+            # move anything, so num_moved going up would mean the recovery
+            # mode (age threshold 0) ran
+            moved_before = int(
+                frag.client.stats()["ep_defragmenter_num_moved"])
+            frag.set_flush_param("defragmenter_age_threshold", 255)
+            frag.set_flush_param("defragmenter_enabled", "true")
+            self.sleep(30, "Wait for defragmenter runs")
+            frag.set_flush_param("defragmenter_enabled", "false")
+            frag.set_flush_param(
+                "defragmenter_age_threshold",
+                orig_flush_params["defragmenter_age_threshold"])
+            moved_after = int(
+                frag.client.stats()["ep_defragmenter_num_moved"])
+            if moved_after != moved_before:
+                self.log_failure(
+                    "Defragmenter recovery mode ran under "
+                    f"{min_quota_param}. num_moved {moved_before} -> "
+                    f"{moved_after}")
+
+            rss, alloc = frag.arena_memory()
+            if rss <= quota:
+                self.fail("Resident fell under quota before the boundary "
+                          f"checks. {frag.gate_state()}")
+
+            # Step 5: Minimum just above the bucket quota, gate stays open
+            set_min_quota(quota + 1)
+            counters = frag.tmp_oom_counters()
+            rejections = sum(1 for _ in range(5) if frag.probe_rejected())
+            if rejections:
+                self.log_failure(f"{rejections}/5 mutations rejected with "
+                                 f"{min_quota_param}=quota+1")
+            counters_moved(counters, f"{min_quota_param}=quota+1")
+
+            # Step 6: Minimum equal to the bucket quota, gate closes
+            set_min_quota(quota)
+            if not frag.wait_for(frag.probe_rejected):
+                self.fail(f"Mutation not rejected with {min_quota_param} "
+                          f"equal to the quota. {frag.gate_state()}")
+            expect_one_rejection_counted(frag.probe_rejected, "mutation")
+            expect_one_rejection_counted(
+                lambda: frag.bgfetch_rejected(survivors[20]), "bgfetch")
+            frag.log_state(f"Gated with {min_quota_param}=quota")
+
+            # Step 7: 0 means no minimum, gate closes
+            set_min_quota(0)
+            if not frag.wait_for(frag.probe_rejected):
+                self.fail(f"Mutation not rejected with {min_quota_param}=0. "
+                          f"{frag.gate_state()}")
+
+            # Step 8: Back to the default minimum. Defragmenter is still
+            # disabled, so the gate has to open without RSS going down
+            set_min_quota(orig_flush_params[min_quota_param])
+            if not frag.wait_for(lambda: not frag.probe_rejected()):
+                self.fail(f"Gate did not open after restoring "
+                          f"{min_quota_param}. {frag.gate_state()}")
+            rss, _ = frag.arena_memory()
+            if rss <= quota:
+                self.log_failure("Resident fell under quota, cannot tell if "
+                                 f"{min_quota_param} opened the gate. "
+                                 f"{frag.gate_state()}")
+            counters = frag.tmp_oom_counters()
+            rejections = sum(1 for _ in range(10) if frag.probe_rejected())
+            if rejections:
+                self.log_failure(f"{rejections}/10 mutations rejected after "
+                                 f"restoring {min_quota_param}")
+            counters_moved(counters, f"{min_quota_param} restored")
+            frag.log_state(f"{min_quota_param} restored")
+        finally:
+            try:
+                for key, value in orig_flush_params.items():
+                    frag.set_flush_param(key, value)
+                frag.restore_checkpoint_memory_ratio()
+            except Exception as e:
+                self.log_failure(f"Failed to restore bucket params: {e}")
+            frag.close()
+
+        self.validate_test_failure()
+
+    def _frag_utils_under_min_quota(self, bucket, node):
+        """
+        Ref: MB-74342
+        Opens FragBackpressureUtils for the bucket on the node, after
+        checking the server has fragmentation_backpressure_min_quota and the
+        bucket quota is under it.
+        Returns (FragBackpressureUtils, stats snapshot)
+        """
+        frag = FragBackpressureUtils(self.cluster, bucket, node,
+                                     self.bucket_util)
+        stats = frag.client.stats()
+        min_quota_stat = f"ep_{frag.MIN_QUOTA_PARAM}"
+        if min_quota_stat not in stats:
+            frag.close()
+            self.fail(f"{min_quota_stat} not found. "
+                      "Server build does not have the MB-74342 changes")
+        if frag.quota >= int(stats[min_quota_stat]):
+            frag.close()
+            self.fail(f"Bucket quota {frag.quota} is not under "
+                      f"{frag.MIN_QUOTA_PARAM}={stats[min_quota_stat]}")
+        return frag, stats
+
+    def _build_frag_under_min_quota(self, frag):
+        """
+        Ref: MB-74342
+        Builds the allocated < quota < resident state with fragmentation
+        high enough for the gate, with the gate params left as they are.
+        The bucket is under fragmentation_backpressure_min_quota, so the
+        gate must not reject the build nor move ep_fragmentation_tmp_ooms
+        (the MB-55537 check has to disable the gate for the same load).
+        Caller disables the defragmenter first.
+        Returns the layout from FragBackpressureUtils.build_rss_over_quota
+        """
+        min_quota_param = frag.MIN_QUOTA_PARAM
+        upper_threshold = float(
+            frag.client.stats()["ep_defragmenter_auto_upper_threshold"])
+        counters_at_start = frag.tmp_oom_counters()
+        frag.log_state("Start")
+        try:
+            layout = frag.build_rss_over_quota()
+        except MemcachedError as e:
+            if e.status != ERR_ETMPFAIL:
+                raise
+            self.fail("Mutation rejected with ETMPFAIL while building "
+                      f"fragmentation on a bucket under {min_quota_param}. "
+                      f"Counters (frag, total) {counters_at_start} -> "
+                      f"{frag.tmp_oom_counters()}. {frag.gate_state()}")
+        if not frag.is_rss_over_quota():
+            self.fail("Not in allocated < quota < resident state. "
+                      f"{frag.gate_state()}")
+        rss, alloc = frag.arena_memory()
+        frag_ratio = frag.fragmentation_ratio(rss, alloc)
+        if frag_ratio < upper_threshold:
+            self.fail(f"Fragmentation {frag_ratio:.2f} is under "
+                      f"defragmenter_auto_upper_threshold {upper_threshold}, "
+                      f"gate cannot engage. {frag.gate_state()}")
+        if frag.tmp_oom_counters()[0] != counters_at_start[0]:
+            self.log_failure("ep_fragmentation_tmp_ooms moved while bucket "
+                             f"is under {min_quota_param}")
+        return layout
+
+    def test_rebalance_frag_backpressure_min_quota(self):
+        """
+        Ref: MB-74342
+        Rebalance hung because BackfillManager on a source node snoozed
+        forever. The 200MiB bucket's RSS stayed over quota with high
+        fragmentation (jemalloc thread caches, which the defragmenter cannot
+        free), so the MB-55537 gate never lifted and DCP backfills never
+        resumed. Fixed by fragmentation_backpressure_min_quota (default
+        7GiB): the gate does not engage for smaller buckets.
+
+        A single KV node holding all vbuckets is built into the
+        allocated < quota < resident state. Its defragmenter stays disabled,
+        so RSS stays over quota the way the thread caches kept it.
+        Validates,
+        1. Build: with defaults, the gate does not reject the build
+        2. Fix off (min_quota=0): gate closes. Control, proves the state
+           triggers the gate
+        3. Rebalance-in a node: backfills from the source are held, so
+           rebalance progress does not move for stall_window seconds
+           (the MB-74342 hang)
+        4. min_quota back to default while RSS is still over quota:
+           progress resumes and the rebalance completes within
+           release_timeout seconds
+        5. Item count is unchanged
+
+        File-based rebalance is disabled, as it moves vbuckets without DCP
+        backfills (tearDown restores it).
+        Expects: nodes_init=1 and a spare node, couchstore bucket with
+        100MB quota, valueOnly eviction and compression_mode=off
+        """
+        stall_window = self.input.param("stall_window", 120)
+        release_timeout = self.input.param("release_timeout", 300)
+        kv_nodes = self.cluster_util.get_kv_nodes(self.cluster)
+        if len(kv_nodes) != 1:
+            self.fail(f"Needs a single KV node, found {len(kv_nodes)}")
+        if len(self.cluster.servers) <= self.nodes_init:
+            self.fail("Needs a spare node to rebalance-in")
+        src_node = kv_nodes[0]
+        in_node = self.cluster.servers[self.nodes_init]
+        bucket = self.cluster.buckets[0]
+        frag, stats = self._frag_utils_under_min_quota(bucket, src_node)
+        min_quota_param = frag.MIN_QUOTA_PARAM
+        orig_flush_params = {
+            "defragmenter_enabled": stats["ep_defragmenter_enabled"],
+            min_quota_param: stats[f"ep_{min_quota_param}"]}
+        shell = RemoteMachineShellConnection(src_node)
+        rebalance_task = None
+
+        def set_min_quota(value):
+            self.log.info(f"Setting {min_quota_param}={value}")
+            frag.set_flush_param(min_quota_param, value)
+
+        def snooze_log_count():
+            # Rate limited to one line a minute, so used only as evidence
+            output, _ = shell.execute_command(
+                "grep -h 'BackfillManager::backfill snoozing' "
+                f"{Linux.COUCHBASE_LOGS_PATH}/memcached.log* | wc -l")
+            return int(output[0].strip())
+
+        def rebalance_progress():
+            # (status, progress), status is 'running' or 'none' (done)
+            return self.cluster_util.get_rebalance_status_and_progress(
+                self.cluster)
+
+        def progress_moved(from_progress):
+            status, progress = rebalance_progress()
+            return status == "none" \
+                or (status == "running" and progress != from_progress)
+
+        try:
+            self.log.info("Disabling file-based rebalance")
+            self.cluster_util.set_file_based_rebalance(self.cluster.master,
+                                                       enabled=False)
+
+            # Step 1: Build with the gate params at their defaults
+            frag.set_flush_param("defragmenter_enabled", "false")
+            self._build_frag_under_min_quota(frag)
+            items_before = int(frag.client.stats()["curr_items"])
+
+            # Step 2: Fix off. Gate has to close on this state
+            set_min_quota(0)
+            if not frag.wait_for(frag.probe_rejected):
+                self.fail(f"Mutation not rejected with {min_quota_param}=0, "
+                          f"state does not trigger the gate. "
+                          f"{frag.gate_state()}")
+            frag.log_state(f"Gated with {min_quota_param}=0")
+
+            # Step 3: Rebalance-in. All vbuckets move out of the gated node.
+            # RebalanceTask fails a rebalance whose progress does not move
+            # for retry_get_process_num * 10s, so allow the whole stall
+            snoozes_before = snooze_log_count()
+            rebalance_task = self.task.async_rebalance(
+                self.cluster, [in_node], [],
+                retry_get_process_num=(stall_window + release_timeout) // 10
+                + 10)
+            self.sleep(20, "Wait for vbucket moves to start")
+            status, stalled_progress = rebalance_progress()
+            held = status == "running"
+            stall_end = time.time() + stall_window
+            while held and time.time() < stall_end:
+                time.sleep(10)
+                status, progress = rebalance_progress()
+                if status != "running" or progress != stalled_progress:
+                    self.log.info(f"Rebalance status={status}, progress "
+                                  f"{stalled_progress} -> {progress}")
+                    held = False
+            if held:
+                self.log.info(f"Rebalance held at {stalled_progress}% for "
+                              f"{stall_window}s with {min_quota_param}=0")
+                try:
+                    if not frag.probe_rejected():
+                        self.log_failure("Gate open while rebalance is held")
+                except MemcachedError as e:
+                    # Probe key's vbucket may have moved already
+                    self.log.warning(f"Probe during the hold failed: {e}")
+                self.log.info("'BackfillManager::backfill snoozing' lines on "
+                              f"source since rebalance start: "
+                              f"{snooze_log_count() - snoozes_before}")
+            else:
+                self.log_failure(
+                    f"Rebalance not held with {min_quota_param}=0, could not "
+                    f"reproduce the backfill stall. {frag.gate_state()}")
+            frag.log_state("End of rebalance hold")
+
+            # Step 4: Fix on with the defragmenter still disabled, so the
+            # gate has to lift without RSS going down
+            rss, _ = frag.arena_memory()
+            if rss <= frag.quota:
+                self.log_failure("Resident fell under quota during the hold, "
+                                 f"cannot tell if {min_quota_param} released "
+                                 f"the rebalance. {frag.gate_state()}")
+            set_min_quota(orig_flush_params[min_quota_param])
+            release_start = time.time()
+            if held and not frag.wait_for(
+                    lambda: progress_moved(stalled_progress)):
+                self.log_failure(
+                    f"Rebalance progress did not move within {frag.timeout}s "
+                    f"of restoring {min_quota_param}")
+            self.task_manager.get_task_result(rebalance_task)
+            release_time = time.time() - release_start
+            if not rebalance_task.result:
+                rebalance_task = None
+                self.fail(f"Rebalance failed after restoring "
+                          f"{min_quota_param}")
+            rebalance_task = None
+            self.log.info(f"Rebalance completed {release_time:.0f}s after "
+                          f"restoring {min_quota_param}")
+            if release_time > release_timeout:
+                self.log_failure(f"Rebalance took {release_time:.0f}s after "
+                                 f"restoring {min_quota_param}, expected "
+                                 f"<= {release_timeout}s")
+
+            # Step 5: No docs lost across the moves
+            self.bucket_util._wait_for_stats_all_buckets(self.cluster,
+                                                         [bucket])
+            self.bucket_util.verify_stats_all_buckets(
+                self.cluster, items_before, timeout=120, buckets=[bucket])
+        finally:
+            if rebalance_task is not None:
+                try:
+                    RebalanceUtil(self.cluster).stop_rebalance()
+                    self.task_manager.get_task_result(rebalance_task)
+                except Exception as e:
+                    self.log.warning(f"Stopping rebalance failed: {e}")
+            shell.disconnect()
+            try:
+                for key, value in orig_flush_params.items():
+                    frag.set_flush_param(key, value)
+            except Exception as e:
+                self.log_failure(f"Failed to restore bucket params: {e}")
+            frag.close()
+
+        self.validate_test_failure()
 
     def test_compaction_on_expiry_load(self):
         """
