@@ -905,7 +905,10 @@ class FusionBillingVolumeTest(VolumeTest):
         # ---------------------------------------------------------------
         # Horizontal scaling loop
         # ---------------------------------------------------------------
-        self.compute["data"] = self.input.param("fusion_compute", "m5.4xlarge")
+        # Scale on the deploy compute unless fusion_compute says otherwise.
+        # The old m5.4xlarge default moved every scaling step to an x86
+        # 4xlarge, whatever the cluster was deployed on.
+        self.compute["data"] = self.input.param("fusion_compute", self.compute["data"])
         self.fusion_rebalances = dict()  # cluster.id -> list of rebalance IDs; see VolumeTest.setUp
 
         h_scaling = self.input.param("h_scaling", True)

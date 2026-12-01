@@ -11,6 +11,7 @@ import time
 from datetime import datetime, timezone
 
 import boto3
+import requests
 
 from membase.api.rest_client import RestConnection
 from capella_utils.dedicated import CapellaUtils as CapellaAPI
@@ -1047,7 +1048,10 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
         self._log_store_stop_event.set()
         self._init_ops_stop_event.set()
 
-        self.compute["data"] = self.input.param("fusion_compute", "m5.4xlarge")
+        # Scale on the deploy compute unless fusion_compute says otherwise.
+        # The old m5.4xlarge default moved every scaling step to an x86
+        # 4xlarge, whatever the cluster was deployed on.
+        self.compute["data"] = self.input.param("fusion_compute", self.compute["data"])
         self.fusion_rebalances = dict()  # cluster.id -> list of rebalance IDs; see setUp
 
         h_scaling = self.input.param("h_scaling", True)
@@ -1362,14 +1366,33 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
                 JavaDocLoaderUtils.generate_docs(bucket=bucket, read_start=read_start, read_end=read_end)
                 bucket.original_ops = bucket.loadDefn["ops"]
                 bucket.loadDefn["ops"] = self.input.param("rebl_ops_rate", 5000)
-            self.loader_tasks = JavaDocLoaderUtils.perform_load(cluster=cluster,
-                                                                buckets=cluster.buckets,
-                                                                overRidePattern={"update": self.update_perc,
-                                                                                 "read": self.read_perc},
-                                                                wait_for_load=False,
-                                                                mutate=self.mutate,
-                                                                suppress_error_table=self.suppress_error_table,
-                                                                track_failures=self.track_failures)
+            try:
+                self.loader_tasks = JavaDocLoaderUtils.perform_load(
+                    cluster=cluster,
+                    buckets=cluster.buckets,
+                    overRidePattern={"update": self.update_perc,
+                                     "read": self.read_perc},
+                    wait_for_load=False,
+                    mutate=self.mutate,
+                    suppress_error_table=self.suppress_error_table,
+                    track_failures=self.track_failures)
+            except requests.exceptions.RequestException as e:
+                # The DocLoader REST call can time out when the loader is
+                # busy (600 s read timeout, seen when several builds share
+                # one agent). Without this the background thread died and
+                # the rest of the run had no mutations. A task the loader
+                # created before the timeout is not tracked here.
+                self.loader_tasks = []
+                # Retry with the same mutate value, which data_validation
+                # checks against.
+                self.mutate -= 1
+                if not self.mutations:
+                    break
+                self.log.warning(
+                    f"DocLoader request failed creating mutation tasks for "
+                    f"cluster {cluster.id}: {e}; retrying in 60 s")
+                time.sleep(60)
+                continue
             if not self.loader_tasks:
                 # perform_load returns False here; keep loader_tasks a list so
                 # _stop_workload and tearDown can still iterate it.
