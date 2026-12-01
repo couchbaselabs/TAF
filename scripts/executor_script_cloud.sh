@@ -16,7 +16,7 @@ setup_test_infra_repo_for_installation() {
   cd test_infra_runner/
   git submodule update --init --force --remote
   pyenv local $PYENV_VERSION
-  python -m pip install `cat requirements.txt  | grep -v "#" | grep -v couchbase | xargs`
+  # python -m pip install `cat requirements.txt  | grep -v "#" | grep -v couchbase | xargs`
   cd ..
 }
 
@@ -79,7 +79,7 @@ eval "$(pyenv init -)"
 pyenv local $PYENV_VERSION
 
 # Install requirements for pip
-python -m pip install -r requirements.txt
+# python -m pip install -r requirements.txt
 
 # Export JAVA_HOME for delta_spark dependencies to work
 tem_java_home=`update-alternatives --list java | grep 'java-8' | sed  's|/bin/java||g'`
