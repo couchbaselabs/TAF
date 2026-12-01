@@ -29,7 +29,7 @@ setup_test_infra_repo_for_installation() {
   cd test_infra_runner/
   git submodule update --init --force --remote
   pyenv local $PYENV_VERSION
-  python -m pip install `cat requirements.txt  | grep -v "#" | grep -v couchbase | xargs`
+  # python -m pip install `cat requirements.txt  | grep -v "#" | grep -v couchbase | xargs`
   cd ..
 }
 
@@ -205,7 +205,7 @@ if [ "$cherrypick" != "None" ] && [ "$cherrypick" != "" ] ; then
 fi
 
 echo "Running pip install to fix Python packages"
-python -m pip install -r requirements.txt
+# python -m pip install -r requirements.txt
 
 setup_test_infra_repo_for_installation
 touch $WORKSPACE/testexec.$$.ini
@@ -251,8 +251,6 @@ if [ "$component" = "analytics" ]; then
 fi
 
 status=0
-# Adding this to install libraries
-$jython_pip install requests futures
 
 if [ "$server_type" != "CAPELLA_LOCAL" ]; then
   if [ "$os" = "windows" ] ; then
