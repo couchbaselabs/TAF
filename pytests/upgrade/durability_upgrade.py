@@ -1976,8 +1976,9 @@ class UpgradeTests(UpgradeBase):
 
     def _verify_continuous_backup_restore(self):
         """
-        Disable continuous backup, then restore each captured timestamp in
-        turn and verify the item counts recorded alongside it.
+        Wait until every captured timestamp is restorable, disable continuous
+        backup, then restore each timestamp in turn and verify the item
+        counts recorded alongside it.
 
         Every restore starts from empty buckets. Restoring on top of the
         previous restore leaves a bucket holding the union of both points,
@@ -1985,6 +1986,17 @@ class UpgradeTests(UpgradeBase):
         the buckets are flushed again ahead of each restore instead.
         """
         self.PrintStep("Continuous backup verification: disable, flush, and restore")
+
+        # Disabling cuts off data no closed activity interval holds yet
+        # (8.5.0-1525+), so first wait until the newest restore point is
+        # restorable. "end" sorts after every ISO timestamp and means
+        # everything written so far.
+        ContinuousBackupUtil.wait_for_activity_end(
+            self.cont_bk_mgr, self.continuous_backup_location,
+            [bucket.name for bucket in self.cluster.buckets
+             if ContinuousBackupUtil.supports_continuous_backup(bucket)],
+            self.continuous_backup_interval, since=max(self.pitr_timestamps),
+            log=self.log)
 
         # Disable continuous backup on all buckets
         self.log.info("Disabling continuous backup on all buckets")
