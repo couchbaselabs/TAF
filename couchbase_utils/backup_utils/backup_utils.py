@@ -1,5 +1,7 @@
+import re
 import time
 import traceback
+from datetime import datetime, timedelta, timezone
 
 from BucketLib.bucket import Bucket
 from TestInput import TestInputSingleton
@@ -322,8 +324,7 @@ class ContinuousBackupUtil(object):
         enabled_buckets = list()
 
         for bucket in buckets:
-            if bucket.bucketType == Bucket.Type.EPHEMERAL \
-                    or bucket.storageBackend != Bucket.StorageBackend.magma:
+            if not ContinuousBackupUtil.supports_continuous_backup(bucket):
                 log.info("Skipping continuous backup for bucket %s: "
                          "bucketType=%s, storageBackend=%s"
                          % (bucket.name, bucket.bucketType,
@@ -363,6 +364,109 @@ class ContinuousBackupUtil(object):
         time.sleep(10)
         return enabled_buckets
 
+    @staticmethod
+    def supports_continuous_backup(bucket):
+        """True for magma, non-ephemeral buckets: continuous backup rides on
+        magma's change history, which the others don't have."""
+        return bucket.bucketType != Bucket.Type.EPHEMERAL \
+            and bucket.storageBackend == Bucket.StorageBackend.magma
+
+    @staticmethod
+    def parse_cbcontbk_time(ts_str):
+        """
+        Parse a cbcontbk (Go) or `date -u` timestamp into an aware datetime.
+        Python < 3.11 fromisoformat rejects nanoseconds and a bare "Z", so
+        cut fractions to 6 digits and map "Z" to "+00:00". Go's zero time
+        ("0001-01-01T00:00:00Z": nothing backed up yet) parses to year 1,
+        older than any real target.
+        """
+        ts_str = re.sub(r"\.(\d+)",
+                        lambda m: "." + (m.group(1) + "000000")[:6], ts_str)
+        if ts_str.endswith("Z"):
+            ts_str = ts_str[:-1] + "+00:00"
+        return datetime.fromisoformat(ts_str)
+
+    @staticmethod
+    def wait_for_activity_end(cont_bk_mgr, location, bucket_names, interval,
+                              since=None, timeout=None, poll_interval=15,
+                              log=None):
+        """
+        Wait until data written at `since` is restorable from `location` for
+        every bucket in `bucket_names`. Returns {bucket: range.end}.
+
+        Since 8.5.0-1525 (MB-73316) cbcontbk restores only data in a closed
+        activity interval (interval + 2 min, closed once its generations are
+        processed), and `info` range.end is that activity end. Data written
+        at `since` reaches cbcontbk in the next generation, up to one
+        interval later, so wait for range.end >= since + interval with no
+        missing vBuckets (a restore fails while any vBucket has no data).
+        range.end advances every interval + 2 min even when idle, so never
+        wait for it to settle. Needs 1525+: before it, range.end stopped at
+        the last mutation and may never reach the target.
+
+        Call this before disabling continuous backup, flushing or deleting a
+        bucket that will be PITR-restored, and before restoring to a target:
+        data its interval hasn't covered by then is cut off for good.
+
+        :param cont_bk_mgr: CbContBk that runs `cbcontbk info`
+        :param interval: continuous backup interval in minutes (the largest,
+            if the buckets differ)
+        :param since: epoch seconds, datetime or ISO-8601 string. None or
+            "end" means the cluster's current time.
+        :param timeout: seconds. Default: three activity intervals plus
+            10 min of processing time.
+        """
+        log = log or logger.get("test")
+        if since is None or since == "end":
+            since = cont_bk_mgr.get_cluster_timestamp()
+            if since is None:
+                log.warning("Could not read the cluster time; "
+                            "using this host's clock")
+                since = time.time()
+        if isinstance(since, str):
+            since_dt = ContinuousBackupUtil.parse_cbcontbk_time(since)
+        elif isinstance(since, datetime):
+            since_dt = since if since.tzinfo \
+                else since.replace(tzinfo=timezone.utc)
+        else:
+            since_dt = datetime.fromtimestamp(since, tz=timezone.utc)
+        target = since_dt + timedelta(minutes=interval)
+        if timeout is None:
+            timeout = (3 * (interval + 2) + 10) * 60
+
+        log.info(f"Waiting for cbcontbk range.end >= {target.isoformat()} "
+                 f"(since {since_dt.isoformat()} + {interval} min) for "
+                 f"{sorted(bucket_names)} at {location}")
+        deadline = time.time() + timeout
+        pending = set(bucket_names)
+        ends = {}
+        status = {}
+        while True:
+            info = cont_bk_mgr.info(location) or {}
+            for name in sorted(pending):
+                bucket_info = info.get(name, {})
+                end = (bucket_info.get("range") or {}).get("end")
+                missing = bucket_info.get("missing_vbuckets", 0)
+                status[name] = f"range.end={end}, missing_vbuckets={missing}"
+                if end and not missing \
+                        and ContinuousBackupUtil.parse_cbcontbk_time(
+                            end) >= target:
+                    ends[name] = end
+                    pending.discard(name)
+            if not pending:
+                log.info(f"cbcontbk activity end covers "
+                         f"{target.isoformat()}: {ends}")
+                return ends
+            waiting = {name: status[name] for name in sorted(pending)}
+            if time.time() >= deadline:
+                break
+            log.info(f"Waiting {poll_interval}s for cbcontbk activity end: "
+                     f"{waiting}")
+            time.sleep(poll_interval)
+        raise AssertionError(
+            f"cbcontbk range.end did not reach {target.isoformat()} at "
+            f"{location} within {timeout}s: {waiting}")
+
     def verify_continuous_backup_params(self, bucket_util, cluster, buckets):
         """Verify continuous backup parameters are set correctly"""
         for bucket in buckets:
@@ -384,8 +488,9 @@ class ContinuousBackupUtil(object):
         restore_<bucket> and check it matches the source bucket's item count.
 
         Assumes the repo exists with a base backup (the base class sets this
-        up when cont_bkp_test is set). Fails on any cbcontbk restore error or
-        count mismatch. Restore buckets are kept for inspection.
+        up when cont_bkp_test is set) and that loads have finished. Waits for
+        the activity end to cover now, then restores "end". Fails on a
+        cbcontbk error or count mismatch. Restore buckets are kept.
 
         Args:
             bucket_util: BucketUtil instance for bucket operations
@@ -400,22 +505,6 @@ class ContinuousBackupUtil(object):
         self.log.info("Starting backup and restore verification")
         self.log.info("=" * 80)
 
-        # Poll until a backup appears in the repo, up to 2x the configured interval
-        self.log.info(f"Waiting for continuous backup to complete (interval={continuous_backup_interval} min)...")
-        deadline = time.time() + continuous_backup_interval * 120
-        backed_up = False
-        while time.time() < deadline:
-            output, _ = self.backup_mgr.info(
-                backup_archive_dir, backup_repo_name,
-                obj_staging_dir=obj_staging_dir)
-            if output and any(line.strip() for line in output):
-                self.log.info("Backup data detected in repository")
-                backed_up = True
-                break
-            time.sleep(15)
-        if not backed_up:
-            self.log.warning("No backup data detected within timeout; proceeding anyway")
-
         # Get document counts before any operations
         original_item_counts = {}
         for bucket in buckets:
@@ -423,14 +512,23 @@ class ContinuousBackupUtil(object):
                 bucket_util.get_buckets_item_count(cluster, bucket.name)
             self.log.info(f"Original item count for {bucket.name}: {original_item_counts[bucket.name]}")
 
-        # Iterate over a copy: creating restore buckets appends to
-        # cluster.buckets, which callers pass in as `buckets`
-        for bucket in list(buckets):
-            if (bucket.storageBackend != Bucket.StorageBackend.magma or bucket.bucketType == 'ephemeral' or
-                    bucket.name == "default"):
+        # A copy: creating restore buckets appends to cluster.buckets, which
+        # callers pass in as `buckets`
+        to_restore = [bucket for bucket in buckets
+                      if self.supports_continuous_backup(bucket)
+                      and bucket.name != "default"]
+        for bucket in buckets:
+            if bucket not in to_restore:
                 self.log.info(f"Skipping continuous restore verification for {bucket.name}: "
-                              f"storage backend is {bucket.storageBackend}, not magma")
-                continue
+                              f"{bucket.bucketType}/{bucket.storageBackend} or default")
+
+        # "end" reaches only closed activity intervals (8.5.0-1525+)
+        self.wait_for_activity_end(
+            self.cont_bk_mgr, continuous_backup_location,
+            [bucket.name for bucket in to_restore],
+            continuous_backup_interval, log=self.log)
+
+        for bucket in to_restore:
             restore_bucket_name = f"restore_{bucket.name}"
             self.log.info(f"Performing continuous restore (PITR) for bucket: {bucket.name}")
             self._create_restore_bucket(bucket_util, cluster, restore_bucket_name, bucket)
