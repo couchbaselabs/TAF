@@ -411,8 +411,8 @@ class ContinuousBackupUtil(object):
         :param cont_bk_mgr: CbContBk that runs `cbcontbk info`
         :param interval: continuous backup interval in minutes (the largest,
             if the buckets differ)
-        :param since: epoch seconds, datetime or ISO-8601 string. None or
-            "end" means the cluster's current time.
+        :param since: epoch seconds, datetime or ISO-8601 string (UTC if it
+            has no offset). None or "end" means the cluster's current time.
         :param timeout: seconds. Default: three activity intervals plus
             10 min of processing time.
         """
@@ -424,8 +424,9 @@ class ContinuousBackupUtil(object):
                             "using this host's clock")
                 since = time.time()
         if isinstance(since, str):
-            since_dt = ContinuousBackupUtil.parse_cbcontbk_time(since)
-        elif isinstance(since, datetime):
+            since = ContinuousBackupUtil.parse_cbcontbk_time(since)
+        if isinstance(since, datetime):
+            # No offset: cluster timestamps are UTC
             since_dt = since if since.tzinfo \
                 else since.replace(tzinfo=timezone.utc)
         else:
