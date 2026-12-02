@@ -1,11 +1,10 @@
-import re
 import time
 import uuid
-from datetime import datetime, timezone
 
 from BucketLib.bucket import Bucket
 from backup_restore.continuous_backup.encrypted_file_validator import (
     aggregate_status, scan_remote_directory)
+from couchbase_utils.backup_utils.backup_utils import ContinuousBackupUtil
 from pytests.bucket_collections.collections_base import CollectionBase
 from shell_util.remote_connection import RemoteMachineShellConnection
 
@@ -66,122 +65,32 @@ class ContinuousBackupBase(CollectionBase):
 
         super(ContinuousBackupBase, self).tearDown()
 
-    @staticmethod
-    def _parse_cbcontbk_timestamp(ts_str):
-        """cbcontbk emits Go-formatted timestamps that Python's
-        datetime.fromisoformat() (<3.11) can't parse as-is in two ways:
+    # cbcontbk / `date -u` timestamp -> aware datetime
+    _parse_cbcontbk_timestamp = staticmethod(
+        ContinuousBackupUtil.parse_cbcontbk_time)
 
-        1. Fractional seconds beyond 6 digits (e.g. nanoseconds:
-           "...T01:24:12.32134144-07:00") -- fromisoformat only accepts
-           exactly 0, 3, or 6 fractional digits. Normalize to 6 (truncate
-           or zero-pad).
-        2. A bare "Z" UTC suffix (e.g. Go's zero-time sentinel for "no data
-           yet": "0001-01-01T00:00:00Z") -- fromisoformat before 3.11 only
-           accepts an explicit "+00:00" offset, not "Z". Normalize "Z" to
-           "+00:00". The zero-time sentinel then parses to year 1, which
-           correctly compares as always-older-than-since, so callers don't
-           need to special-case it separately -- it just means "keep
-           polling" like any other range.end that hasn't reached since yet.
-        """
-        def _fix_frac(match):
-            return "." + (match.group(1) + "000000")[:6]
-        ts_str = re.sub(r'\.(\d+)', _fix_frac, ts_str)
-        if ts_str.endswith("Z"):
-            ts_str = ts_str[:-1] + "+00:00"
-        return datetime.fromisoformat(ts_str)
-
-    def _wait_for_continuous_backup_catchup(self, since_timestamp,
-                                            timeout=1200, poll_interval=15,
-                                            quiet_checkpoints=2,
-                                            bucket_name=None, location=None,
+    def _wait_for_continuous_backup_catchup(self, since_timestamp=None,
+                                            timeout=None, poll_interval=15,
+                                            bucket_names=None, location=None,
                                             interval=None):
         """
-        Wait for the continuous-backup log to actually cover
-        `since_timestamp` (unix epoch seconds) before attempting an
-        "end" (latest) restore. `bucket_name` selects which bucket's
-        range.end to track (default: self.bucket); `location` and
-        `interval` (minutes) are its continuous backup settings (default:
-        self.continuous_backup_location / _interval).
+        Wait until data written at `since_timestamp` (epoch seconds or a
+        cbcontbk/cluster timestamp) is restorable for `bucket_names` (default
+        self.bucket). None means the cluster's current time: use it after a
+        load, not a time taken before it. `location` and `interval`
+        (minutes, the largest if buckets differ) default to this test's
+        settings.
 
-        Polls `cbcontbk info -l <location> --json`, which reports
-        range.end -- cbcontbk's own authoritative bookkeeping of how far
-        the continuous log extends for a bucket -- rather than inferring
-        completeness from the log store's own object upload timestamps.
-        The latter was tried first and found unreliable: in a real CI run
-        (build 246480, test_pitr_timestamps_across_rebalance_in) object
-        uploads went quiet for 45s+ while `cbcontbk info` run retrospectively
-        against that same location showed the log was still ~8 minutes from
-        actually catching up -- a heuristic "quiet period" can't distinguish
-        a genuine mid-flush lull (128 vbuckets flushing independently) from
-        real completion, but cbcontbk's own range.end always can.
-
-        A single crossing of range.end >= since_timestamp is NOT enough,
-        though (see docs/agent-context/backup-restore/
-        BUG-contbk-info-range-end-lags-actual-data.md): two CI runs restored
-        ~3% short even after range.end first confirmed since_timestamp was
-        covered, because range.end itself kept climbing for ~11 more
-        minutes before settling -- inspecting the collect-logs bundle
-        showed every one of 128 vbuckets converges on the identical
-        checkpoint instant (not a per-vbucket straggler issue), i.e.
-        range.end is published on its own periodic cycle rather than
-        continuously. So this waits for range.end to both cover
-        since_timestamp AND stop changing for `quiet_checkpoints` full
-        continuous_backup_intervals in a row before trusting it -- the same
-        quiet-period principle as the discarded object-timestamp heuristic,
-        but applied to cbcontbk's own authoritative signal instead of raw
-        S3/NFS mtimes, so a genuine multi-cycle climb (as observed) can't
-        be mistaken for settling the way a single crossing can.
+        8.5.0-1525+ restores only closed activity intervals, so call this
+        before disabling continuous backup, flushing, or restoring. See
+        ContinuousBackupUtil.wait_for_activity_end.
         """
-        since_dt = datetime.fromtimestamp(since_timestamp, tz=timezone.utc)
-        location = location or self.continuous_backup_location
-        interval = interval or self.continuous_backup_interval
-        quiet_period = quiet_checkpoints * interval * 60
-        deadline = time.time() + timeout
-        last_range_end_str = None
-        last_range_end_dt = None
-        quiet_since = None
-        while time.time() < deadline:
-            info = self.cont_bk_mgr.info(location)
-            bucket_info = (info or {}).get(
-                bucket_name or self.bucket.name, {})
-            if info is not None and not bucket_info:
-                self.log.warning(
-                    f"cbcontbk info lists no entry for bucket "
-                    f"{bucket_name or self.bucket.name} at "
-                    f"{location} (buckets listed: {sorted(info)})")
-            range_end_str = bucket_info.get("range", {}).get("end")
-            if range_end_str:
-                range_end_dt = self._parse_cbcontbk_timestamp(range_end_str)
-                last_range_end_str = range_end_str
-                if range_end_dt >= since_dt:
-                    if range_end_dt != last_range_end_dt:
-                        last_range_end_dt = range_end_dt
-                        quiet_since = time.time()
-                    elif time.time() - quiet_since >= quiet_period:
-                        self.log.info(
-                            f"Continuous backup log confirmed caught up "
-                            f"via cbcontbk info: range.end={range_end_str} "
-                            f">= since={since_dt.isoformat()}, unchanged "
-                            f"for {quiet_period}s ({quiet_checkpoints} "
-                            f"checkpoint cycles)")
-                        # range.end settling isn't sufficient on its own --
-                        # a restore right after can still come back short
-                        # (observed: expected=20000, actual=19300). One more
-                        # interval gives the underlying data time to land.
-                        self.sleep(
-                            interval * 60,
-                            "Buffering one more backup interval after "
-                            "catch-up settled, before trusting it")
-                        return
-            self.sleep(
-                poll_interval,
-                f"Waiting for continuous backup log to catch up and "
-                f"settle (cbcontbk info range.end={last_range_end_str}, "
-                f"since={since_dt.isoformat()})")
-        self.fail(
-            f"Continuous backup log did not catch up to "
-            f"{since_dt.isoformat()} within {timeout}s (last cbcontbk info "
-            f"range.end: {last_range_end_str})")
+        ContinuousBackupUtil.wait_for_activity_end(
+            self.cont_bk_mgr, location or self.continuous_backup_location,
+            bucket_names or [self.bucket.name],
+            interval or self.continuous_backup_interval,
+            since=since_timestamp, timeout=timeout,
+            poll_interval=poll_interval, log=self.log)
 
     def _verify_doc_count(self, expected_count, bucket_name=None, timeout=300):
         if bucket_name is None:
@@ -197,13 +106,19 @@ class ContinuousBackupBase(CollectionBase):
             self.sleep(10)
         self.fail(f"Document count mismatch for bucket '{bucket_name}'. Expected: {expected_count}, Actual: {actual_items}")
 
+    @staticmethod
+    def _restore_failed(output, error):
+        """True if a cbcontbk restore's (output, error) shows a failure:
+        stderr, no stdout, or a stdout line starting with "error"."""
+        error_lines = [line for line in (output or [])
+                       if line.strip().lower().startswith("error")]
+        return bool(error or not output or error_lines)
+
     def _assert_restore_succeeded(self, output, error, timestamp):
         """CbContBk.restore only logs failures and returns (output, error),
         so unchecked calls let a failed/partial restore surface much later
         as a doc-count mismatch. Fail here with the cbcontbk output instead."""
-        error_lines = [line for line in (output or [])
-                       if line.strip().lower().startswith("error")]
-        if error or not output or error_lines:
+        if self._restore_failed(output, error):
             self.fail(f"cbcontbk restore to timestamp {timestamp} failed. "
                       f"stdout: {output}, stderr: {error}")
 
@@ -222,13 +137,15 @@ class ContinuousBackupBase(CollectionBase):
 
     def _restore_entire_bucket(self, timestamp, target_bucket_name,
                                include_data=None, map_data=None,
-                               assert_success=True, location=None):
+                               assert_success=True, location=None,
+                               skip_activity_validation=False):
         """Restore the whole bucket at `timestamp` into `target_bucket_name`.
 
         Always returns the raw (output, error) from cbcontbk. By default
         asserts the restore succeeded; pass assert_success=False to inspect an
         expected failure at the call site instead (e.g. retention deleted data).
-        `location` defaults to self.continuous_backup_location."""
+        `location` defaults to self.continuous_backup_location.
+        skip_activity_validation passes --skip-activity-validation."""
         self.log.info(f"Restoring entire bucket to {target_bucket_name} at timestamp {timestamp}")
         if map_data is None:
             map_data = f"{self.bucket.name}={target_bucket_name}"
@@ -239,7 +156,8 @@ class ContinuousBackupBase(CollectionBase):
             timestamp=timestamp,
             include_data=include_data,
             map_data=map_data,
-            obj_staging_dir=self.obj_staging_dir_cont_bkp
+            obj_staging_dir=self.obj_staging_dir_cont_bkp,
+            skip_activity_validation=skip_activity_validation
         )
         if assert_success:
             self._assert_restore_succeeded(output, error, timestamp)

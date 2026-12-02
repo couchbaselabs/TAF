@@ -4,6 +4,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from BucketLib.bucket import Bucket
+from BucketLib.BucketOperations import BucketHelper
 from backup_restore.continuous_backup.continuous_backup_base import ContinuousBackupBase
 from collections_helper.collections_spec_constants import MetaConstants, MetaCrudParams
 from pytests.bucket_collections.collections_base import CollectionBase
@@ -49,15 +50,14 @@ class ContinuousBackupTest(ContinuousBackupBase):
         self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
         return doc_loading_task
 
-    def _wait_for_history_upload(self, timestamp_desc="the captured timestamp"):
-        """Continuous backup uploads history every continuousBackupInterval.
-        A restore to a timestamp younger than one interval reads the backup
-        location before the covering upload completes, producing a partial
-        or empty restore. Wait one full interval (plus slack) so history up
-        to the timestamp is on the backup location before restoring."""
-        self.sleep(self.continuous_backup_interval * 60 + 30,
-                   f"Waiting one continuous backup interval so history up to "
-                   f"{timestamp_desc} is uploaded before restoring")
+    def _wait_for_history_upload(self, timestamp_desc="the captured timestamp",
+                                 bucket_names=None):
+        """Wait until everything written so far, including `timestamp_desc`,
+        is restorable for `bucket_names` (default self.bucket). 8.5.0-1525+
+        restores only closed activity intervals, which a fixed one-interval
+        sleep doesn't wait for."""
+        self.log.info(f"Waiting until {timestamp_desc} is restorable")
+        self._wait_for_continuous_backup_catchup(bucket_names=bucket_names)
 
     def _load_data_tolerating_stat_validation(self, data_spec_name=None):
         """Run CollectionBase.load_data_from_spec_file but tolerate a
@@ -109,20 +109,13 @@ class ContinuousBackupTest(ContinuousBackupBase):
             timestamp = self.cont_bk_mgr.get_cluster_timestamp()
             timestamps.append(timestamp)
             self.log.info(f"Timestamp after interval {i+1}: {timestamp}")
-        # The final interval's timestamp has no mutation after it, so it sits
-        # ~one continuous_backup_interval past the newest data the log backup
-        # captured (each timestamp is read after a trailing interval sleep).
-        # cbcontbk rejects a PITR target past its newest backed-up mutation
-        # ("target time does not appear in the backup"), which is why only the
-        # last interval used to fail while earlier ones -- followed by the next
-        # interval's load -- passed. Issue one count-preserving update so the
-        # log backup's covered range extends past the last captured timestamp,
-        # keeping it a valid PITR target. item_counts are update-invariant
-        # (these are updates, not creates).
+        # A count-preserving update after the last timestamp (item_counts are
+        # update-invariant). 1510 rejected a target past the newest mutation;
+        # 1525+ accepts any target the activity end covers, so this is kept
+        # only until the activity-end waits have a clean run.
         CollectionBase.mutate_history_retention_data(
             self, update_percent=10, update_itrs=1)
-        # Callers restore the last timestamp almost immediately; make sure
-        # the upload covering it has landed on the backup location first.
+        # Callers restore the last timestamp right away
         self._wait_for_history_upload(f"interval {num_intervals}'s timestamp")
         return timestamps, item_counts
 
@@ -139,6 +132,10 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # cbcontbk restore that reaches the flush point fails with "traditional
         # backup has the same or newer data than the log backup". Turning CB off
         # around the reset keeps the pre-flush log history intact and restorable.
+        #
+        # Disabling cuts off data no closed activity interval holds yet
+        # (8.5.0-1525+), so first wait until everything written is restorable.
+        self._wait_for_continuous_backup_catchup()
         self.log.info("Disabling continuous backup before flush: %s" % self.bucket.name)
         self.bucket_util.update_bucket_property(
             self.cluster.master, self.bucket,
@@ -312,12 +309,10 @@ class ContinuousBackupTest(ContinuousBackupBase):
         item_count = self.bucket_util.get_buckets_item_count(self.cluster, self.bucket.name)
         self._wait_for_history_upload("the latest loaded data")
 
-        # This test targets the latest state. A captured wall-clock timestamp is
-        # invalid here -- read after a trailing interval sleep, it lands one
-        # interval past the newest backed-up mutation, so cbcontbk rejects it.
-        # Restore "end" into a FRESH bucket instead: flushing the
-        # continuous-backup source bucket and restoring "end" into it
-        # breaks the log lineage (see the flush+everything bug report).
+        # This test targets the latest state: restore "end" into a FRESH
+        # bucket. Flushing the continuous-backup source bucket and restoring
+        # "end" into it breaks the log lineage (see the flush+everything bug
+        # report).
         restore_bucket_name = f"restore_bucket_after_second_{int(time.time())}"
         self._create_restore_bucket(restore_bucket_name)
         self._restore_entire_bucket(None, restore_bucket_name)
@@ -450,20 +445,15 @@ class ContinuousBackupTest(ContinuousBackupBase):
         self.sleep(self.continuous_backup_interval * 60, f"Waiting for {self.continuous_backup_interval} minutes...")
         timestamp_after_mutation = self.cont_bk_mgr.get_cluster_timestamp()
         self.log.info(f"Timestamp after mutation: {timestamp_after_mutation}")
-        # timestamp_after_mutation has no mutation after it, so (read after the
-        # trailing interval sleep) it lands past the newest backed-up mutation
-        # and cbcontbk rejects it. Issue a count-preserving update so the backup
-        # span extends past it -- this update is EXCLUDED from a PITR restore to
-        # timestamp_after_mutation, so the restored content still matches the 50%
-        # mutation validated below. (Restore is into the source bucket for
-        # validate_cruds, so a fresh-bucket "end" restore is not usable.)
-        # The span only passes it once every vBucket has an update. With
-        # initial_load=False collections hold 1000 docs: 10% (keys 0-99)
-        # reaches 84 of 128 vBuckets, all docs reach every vBucket.
+        # A count-preserving update after timestamp_after_mutation. A restore
+        # to that timestamp excludes it, so the content still matches the 50%
+        # mutation validated below (the restore goes into the source bucket
+        # for validate_cruds, so a fresh-bucket "end" restore won't do). 1510
+        # needed it on every vBucket (all docs; 10% reached 84 of 128) to
+        # accept the target; 1525+ only needs the activity end to cover it.
         CollectionBase.mutate_history_retention_data(self, update_percent=100, update_itrs=1)
-        self._wait_for_history_upload("the post-mutation timestamp")
 
-        # 3. Reset bucket and restore from backup
+        # 3. Reset bucket and restore from backup (waits until restorable)
         self._reset_bucket_and_restore_from_backup(initial_item_count)
 
         # 4. Restore to the point-in-time after the mutation
@@ -568,11 +558,8 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # 3. Merge the first two backups
         self.backup_mgr.merge(self.backup_archive_dir, self.backup_repo_name, start=1, end=2)
 
-        # 4. Restore and verify using timestamps. The final timestamp is the
-        # latest state with no mutation after it, so a captured wall-clock value
-        # lands past the newest backed-up mutation and cbcontbk rejects it.
-        # Restore "end" for that last point (fresh restore bucket, so no
-        # flush-lineage concern); earlier timestamps are valid PITR targets.
+        # 4. Restore and verify each timestamp, and "end" for the last one,
+        # the latest state (fresh restore bucket, so no flush-lineage concern).
         for i, (ts, count) in enumerate(zip(timestamps, item_counts)):
             if i > 0:
                 # Flush before each subsequent restore so cbcontbk starts from
@@ -611,10 +598,8 @@ class ContinuousBackupTest(ContinuousBackupBase):
         restore_bucket_name = f"restore_bucket_{int(time.time())}"
         self._create_restore_bucket(restore_bucket_name)
 
-        # 3. Verify restores from all valid PITR points. The final timestamp
-        # is the latest state with no mutation after it, so a captured
-        # wall-clock value lands past the newest backed-up mutation and
-        # cbcontbk rejects it. Restore "end" for that last point.
+        # 3. Verify restores from every PITR point, "end" for the last one
+        # (the latest state).
         for i, (ts, count) in enumerate(zip(timestamps, item_counts[1:])):
             restore_ts = None if i == len(timestamps) - 1 else ts
             self._restore_entire_bucket(restore_ts, restore_bucket_name)
@@ -651,6 +636,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
 
         restore_bucket_name = f"restore_bucket_{int(time.time())}"
         self._create_restore_bucket(restore_bucket_name)
+        self._wait_for_continuous_backup_catchup(timestamps[5])
 
         # 4. Verify restores from various timestamps
         for i in [2, 5]:  # Restore from after 3rd and 6th backups
@@ -687,6 +673,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         count = item_counts[3]
         restore_bucket_name = "restore_bucket_full_merge"
         self._create_restore_bucket(restore_bucket_name)
+        self._wait_for_continuous_backup_catchup(ts)
         self._restore_entire_bucket(ts, restore_bucket_name)
         self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
         self._verify_doc_count(count, bucket_name=restore_bucket_name)
@@ -714,10 +701,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         restore_bucket_name = f"restore_bucket_{int(time.time())}"
         self._create_restore_bucket(restore_bucket_name)
 
-        # The final timestamp is the latest state with no mutation after it,
-        # so a captured wall-clock value lands past the newest backed-up
-        # mutation and cbcontbk rejects it. Restore "end" for that
-        # last point instead.
+        # Restore "end" for the last point, the latest state
         for i, (ts, count) in enumerate(zip(timestamps, item_counts)):
             restore_ts = None if i == len(timestamps) - 1 else ts
             self._restore_entire_bucket(restore_ts, restore_bucket_name)
@@ -752,11 +736,8 @@ class ContinuousBackupTest(ContinuousBackupBase):
         self.log.info(f"Restore order: {restore_order}")
         max_restored_interval = -1
         for i in restore_order:
-            # The last interval's timestamp is the latest state with no
-            # mutation after it, so a captured wall-clock value lands past
-            # the newest backed-up mutation and cbcontbk rejects it.
-            # Restore "end" for that one regardless of where it
-            # lands in the shuffled order.
+            # Restore "end" for the last interval (the latest state),
+            # wherever it lands in the shuffled order
             ts = None if i == len(timestamps) - 1 else timestamps[i]
             if i > max_restored_interval:
                 max_restored_interval = i
@@ -795,6 +776,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         ts_valid = timestamps[3]
         count_valid = item_counts[3]
 
+        self._wait_for_continuous_backup_catchup(ts_valid)
         self._restore_entire_bucket(ts_valid, restore_bucket_name)
         self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
         self._verify_doc_count(count_valid, bucket_name=restore_bucket_name)
@@ -858,9 +840,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         self._flush_restore_bucket(restore_bucket_name)
 
         # 2. Restore to after deletions -> Should have final count. This is the
-        # latest state (no mutation follows ts_after_delete), so restore
-        # "end" rather than a wall-clock timestamp that lands one interval
-        # past the newest backed-up mutation. The fresh restore bucket avoids any
+        # latest state, so restore "end". The fresh restore bucket avoids any
         # flush-lineage concern.
         self._restore_entire_bucket(None, restore_bucket_name)
         self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
@@ -895,6 +875,8 @@ class ContinuousBackupTest(ContinuousBackupBase):
         if load_task.result is False:
             self.fail("Concurrent-load doc_loading scenario failed")
         self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
+        # ts_valid must be restorable before the race
+        self._wait_for_continuous_backup_catchup(ts_valid)
 
         # Execute backup and restore concurrently
         with ThreadPoolExecutor(max_workers=2) as executor:
@@ -949,13 +931,10 @@ class ContinuousBackupTest(ContinuousBackupBase):
         initial_count = self.bucket_util.get_expected_total_num_items(self.bucket)
         self.log.info(f"Pre-flush count of {self.bucket.name}: {initial_count}")
         self.sleep(self.continuous_backup_interval * 60)
-        # No mutation happens between this point and disabling continuous
-        # backup below, so the log's newest data at disable time is exactly
-        # this pre-flush state -- restoring "end" here (while CB is
-        # still disabled, before the flush's absence gets re-enabled into a
-        # new epoch) is equivalent to restoring to this instant, without
-        # relying on a captured wall-clock timestamp cbcontbk might reject
-        # as "target time does not appear in the backup".
+        # No mutation happens between here and disabling continuous backup
+        # below, so "end", restored while it is still disabled, is this
+        # pre-flush state. Disabling cuts off what no closed activity
+        # interval holds, so wait until it is restorable first.
         self._wait_for_history_upload("the pre-flush state")
 
         restore_bucket_name = f"restore_bucket_{int(time.time())}"
@@ -1022,7 +1001,6 @@ class ContinuousBackupTest(ContinuousBackupBase):
         self._flush_restore_bucket(restore_bucket_name)
 
         # Load some new data
-        mutation_time = time.time()
         self._load_data_tolerating_stat_validation()
         self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
         # get_buckets_item_count() (REST bucket stats) can still lag the
@@ -1032,21 +1010,15 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # instead of taking a single possibly-stale snapshot.
         final_count = self.bucket_util.get_expected_total_num_items(self.bucket)
         self.log.info(f"Post-flush load: expecting {final_count} docs in "
-                      f"{self.bucket.name}, loaded after {mutation_time}")
+                      f"{self.bucket.name}")
         if final_count == 0:
             self.fail(f"Post-flush load created no docs in {self.bucket.name}, "
                       f"so the continuous backup log has nothing after the "
                       f"flush to catch up to")
         self._verify_doc_count(final_count)
-        # This is the latest state with no mutation after it, so a captured
-        # wall-clock timestamp would land one interval past the newest
-        # backed-up mutation and cbcontbk would reject it. Restore
-        # "end" instead. A fixed one-interval sleep
-        # (_wait_for_history_upload) isn't reliably long enough for
-        # re-enabling continuous backup's fresh internal baseline (see
-        # comment above) to be cleared by this mutation -- poll the log's
-        # own range.end instead, same as the other "end" restores.
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        # This is the latest state: restore "end" once the load is
+        # restorable
+        self._wait_for_continuous_backup_catchup()
 
         # Flush the restore bucket so the next restore starts from an empty state
         self._flush_restore_bucket(restore_bucket_name)
@@ -1075,7 +1047,6 @@ class ContinuousBackupTest(ContinuousBackupBase):
            the source bucket (remaps can't cross buckets).
         """
         # Load data with multiple scopes/collections from spec
-        mutation_time = time.time()
         CollectionBase.load_data_from_spec_file(self, self.data_spec_name)
         self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
 
@@ -1090,15 +1061,9 @@ class ContinuousBackupTest(ContinuousBackupBase):
         expected_scope_count = num_scopes * num_collections * num_items
         self.log.info(f"Expected per-scope count (if evenly distributed): {expected_scope_count}")
 
-        # This is the latest state with no mutation after it, so a captured
-        # wall-clock timestamp would land one interval past the newest
-        # backed-up mutation and cbcontbk would reject it. Restore
-        # "end" (filtered per test case below) instead. A fixed
-        # one-interval sleep (_wait_for_history_upload) isn't reliably long
-        # enough for the collection being filtered to fully land -- poll the
-        # log's own range.end instead, same as continuous_backup_base's
-        # other "end" restores.
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        # This is the latest state: restore "end" (filtered per test case
+        # below) once the load is restorable
+        self._wait_for_continuous_backup_catchup()
 
         # Get first scope and first collection name from the bucket
         bucket_obj = self.cluster.buckets[0]
@@ -1189,18 +1154,15 @@ class ContinuousBackupTest(ContinuousBackupBase):
             # needs an empty bucket to produce the full expected count,
             # otherwise iteration 2+ lands on top of the prior cycle's docs.
             self._flush_restore_bucket(restore_bucket_name)
-            mutation_time = time.time()
             self._load_data_tolerating_stat_validation()
             self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
             count_before_disable = self.bucket_util.get_buckets_item_count(self.cluster, self.bucket.name)
             self.log.info(f"Toggle iteration {i + 1}: {count_before_disable} "
                           f"items before disabling continuous backup")
-            # Ensure all pre-disable data is uploaded to the backup location
-            # before disabling. Disabling stops further uploads, so any tail
-            # not yet uploaded when we disable is lost from the backup and the
-            # restore falls short of count_before_disable. Poll for catch-up
-            # rather than a fixed interval sleep, which can race the upload.
-            self._wait_for_continuous_backup_catchup(mutation_time)
+            # Disabling cuts off data no closed activity interval holds yet,
+            # and the restore would fall short of count_before_disable. Wait
+            # until the load is restorable first.
+            self._wait_for_continuous_backup_catchup()
 
             self.log.info("Disabling continuous backup")
             self.bucket_util.update_bucket_property(self.cluster.master, self.bucket, continuous_backup_enabled=False)
@@ -1242,7 +1204,6 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # expected stats for bucket restore_bucket_params_*" (8.5.0-1392).
         # Empty it first, as each toggle cycle does.
         self._flush_restore_bucket(restore_bucket_name)
-        mutation_time = time.time()
         self._load_data_tolerating_stat_validation()
         self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
         count_after_interval_change = self.bucket_util.get_buckets_item_count(self.cluster, self.bucket.name)
@@ -1251,11 +1212,9 @@ class ContinuousBackupTest(ContinuousBackupBase):
                       f"of them (cbcontbk_cmd_timeout="
                       f"{self.cont_bk_mgr.cmd_timeout}s)")
 
-        # This is the latest state with no mutation after it, so a captured
-        # wall-clock timestamp would land one interval past the newest
-        # backed-up mutation and cbcontbk would reject it. Restore
-        # "end" instead, once the log has actually caught up.
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        # This is the latest state: restore "end" once the load is
+        # restorable
+        self._wait_for_continuous_backup_catchup()
 
         self.log.info("Restoring with new interval setting")
         self._flush_restore_bucket(restore_bucket_name)
@@ -1333,10 +1292,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # slow node (Jenkins read 198486 for 198000).
         self._verify_doc_count(count_t2, timeout=600)
         self.log.info(f"T2 (post-drop) count: {count_t2}")
-        # T2 is the latest state with no mutation after it, so a captured
-        # wall-clock timestamp would land one interval past the newest
-        # backed-up mutation and cbcontbk would reject it. Restore
-        # "end" instead.
+        # T2 is the latest state: restore "end" for it.
         self._wait_for_history_upload("T2 (post-drop)")
 
         # Anchor the post-drop state in a traditional backup
@@ -1424,10 +1380,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # use the SDK-tracked total, which already excludes the dropped scope.
         count_t2 = self.bucket_util.get_expected_total_num_items(self.bucket)
         self.log.info(f"T2 (post-scope-drop) count: {count_t2}")
-        # T2 is the latest state with no mutation after it, so a captured
-        # wall-clock timestamp would land one interval past the newest
-        # backed-up mutation and cbcontbk would reject it. Restore
-        # "end" instead.
+        # T2 is the latest state: restore "end" for it.
         self._wait_for_history_upload("T2 (post-scope-drop)")
 
         self.backup_mgr.backup(self.backup_archive_dir, self.backup_repo_name,
@@ -1518,10 +1471,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
             self.cluster, self.bucket.name)
         self.log.info(
             f"T3 (post-recreate+load) count: {count_after_recreate}")
-        # T3 is the latest state with no mutation after it, so a captured
-        # wall-clock timestamp would land one interval past the newest
-        # backed-up mutation and cbcontbk would reject it. Restore
-        # "end" instead.
+        # T3 is the latest state: restore "end" for it.
         self._wait_for_history_upload("T3 (post-recreate+load)")
 
         self.backup_mgr.backup(self.backup_archive_dir, self.backup_repo_name,
@@ -1584,14 +1534,11 @@ class ContinuousBackupTest(ContinuousBackupBase):
         ts_t1 = self.cont_bk_mgr.get_cluster_timestamp()
         self.log.info(f"T1 (within retention window): {ts_t1}, count: {count_t1}")
         # ts_t1 is reused later (after shrinking retention) to test the
-        # expired-timestamp path, so it must stay a real point in time rather
-        # than switching to "end". It has no natural mutation after it,
-        # which would otherwise leave it one interval past the newest backed-up
-        # data and make cbcontbk reject it. Issue one count-preserving update so
-        # the backup span extends past ts_t1 (the update is excluded from a PITR
-        # restore to ts_t1, so count_t1 still holds).
+        # expired-timestamp path, so it stays a real point in time, not
+        # "end". The count-preserving update after it (excluded from a
+        # restore to ts_t1) kept 1510 from rejecting it; 1525+ only needs the
+        # wait below.
         CollectionBase.mutate_history_retention_data(self, update_percent=10, update_itrs=1)
-        # wait for the covering upload to land before restoring to ts_t1.
         self._wait_for_history_upload("ts_t1 (retention boundary)")
 
         # Verify PITR within the retention window succeeds
@@ -1689,10 +1636,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         self.sleep(self.continuous_backup_interval * 60,
                    "Waiting for backup interval after retention change")
         self.log.info(f"T2 (post-retention-change) count: {count_t2}")
-        # T2 is the latest state with no mutation after it, so a captured
-        # wall-clock timestamp would land one interval past the newest
-        # backed-up mutation and cbcontbk would reject it. Restore
-        # "end" instead.
+        # T2 is the latest state: restore "end" for it.
         self._wait_for_history_upload("T2 (post-retention-change)")
 
         self.backup_mgr.backup(self.backup_archive_dir, self.backup_repo_name,
@@ -1772,10 +1716,8 @@ class ContinuousBackupTest(ContinuousBackupBase):
                    "Waiting for backup interval (only bucket1 has new data)")
         self.log.info(
             f"T1: {bucket1.name}={count_b1_t1}, {bucket2.name}={count_b2_t1}")
-        # bucket1 gets no further mutations before its restore below, so a
-        # captured wall-clock timestamp would land one interval past the
-        # newest backed-up mutation and cbcontbk would reject it. Restore
-        # "end" (scoped to bucket1 via map_data) instead.
+        # bucket1 gets no further mutations before its restore below:
+        # restore "end" (scoped to bucket1 via map_data).
 
         # Load data into bucket2 only
         self.log.info(f"Loading data into {bucket2.name} only")
@@ -1802,7 +1744,8 @@ class ContinuousBackupTest(ContinuousBackupBase):
         self.log.info(
             f"T2: {bucket1.name}={count_b1_t2}, {bucket2.name}={count_b2_t2}")
         # Same reasoning as T1 above, for bucket2's restore.
-        self._wait_for_history_upload("T2")
+        self._wait_for_history_upload(
+            "T2", bucket_names=[bucket1.name, bucket2.name])
 
         self.backup_mgr.backup(self.backup_archive_dir, self.backup_repo_name,
                                obj_staging_dir=self.obj_staging_dir_cbbackup)
@@ -1835,7 +1778,9 @@ class ContinuousBackupTest(ContinuousBackupBase):
                 load_using=self.load_docs_using, validate_task=True)
             self.assertTrue(sentinel_task.result,
                             f"Hist retention sentinel load failed for {b.name}")
-        self._wait_for_history_upload("the post-backup sentinel update")
+        self._wait_for_history_upload(
+            "the post-backup sentinel update",
+            bucket_names=[bucket1.name, bucket2.name])
 
         # Restore buckets sequentially to avoid RAM exhaustion on small clusters.
         # Creating both at once alongside the two source buckets exceeds quota.
@@ -1915,10 +1860,8 @@ class ContinuousBackupTest(ContinuousBackupBase):
         self.sleep(self.continuous_backup_interval * 60,
                    "Waiting for bucket1 backup interval")
         self.log.info(f"{bucket1.name} count: {count_b1}")
-        # bucket1 gets no further mutations before its restore below, so a
-        # captured wall-clock timestamp would land one interval past the
-        # newest backed-up mutation and cbcontbk would reject it. Restore
-        # "end" (scoped to bucket1 via map_data) instead.
+        # bucket1 gets no further mutations before its restore below:
+        # restore "end" (scoped to bucket1 via map_data).
 
         # Load data into bucket2, wait one (shorter) bucket2 interval
         doc_spec2 = self.bucket_util.get_crud_template_from_package(self.data_spec_name)
@@ -1936,14 +1879,12 @@ class ContinuousBackupTest(ContinuousBackupBase):
         self.sleep(short_interval * 60,
                    "Waiting for bucket2 (shorter) backup interval")
         self.log.info(f"{bucket2.name} count: {count_b2}")
-        # Both buckets get no further mutations before their restores below,
-        # so captured wall-clock timestamps would land past the newest
-        # backed-up mutation and cbcontbk would reject them. Restore
-        # "end" for both instead. Also wait one full interval so both
-        # buckets' continuous-backup history is fully uploaded before we
-        # restore -- without this, bucket2 (shorter interval) restores a
-        # partial archive whose count plateaus below count_b2.
-        self._wait_for_history_upload("both buckets")
+        # Both buckets get no further mutations before their restores below:
+        # restore "end" for both, once both are restorable (bucket2 came back
+        # short of count_b2 when this was a fixed one-interval sleep). The
+        # wait uses bucket1's interval, the longer one.
+        self._wait_for_history_upload(
+            "both buckets", bucket_names=[bucket1.name, bucket2.name])
 
         self.backup_mgr.backup(self.backup_archive_dir, self.backup_repo_name,
                                obj_staging_dir=self.obj_staging_dir_cbbackup)
@@ -1963,10 +1904,8 @@ class ContinuousBackupTest(ContinuousBackupBase):
         # falls back to "default_loader", which issued no mutations here (build
         # 8.5.0-1392: sentinel returned in ~0s), leaving the log with nothing
         # newer than the traditional backup.
-        # range.end is the oldest per-vBucket log end, so it passes the
-        # sentinel only once every vBucket has one. 10% (keys 0-99) reached
-        # 84 of 128 vBuckets; all keys (0-999) reach all 128.
-        sentinel_time = time.time()
+        # 1510 needed the sentinel on every vBucket: 10% (keys 0-99) reached
+        # 84 of 128, all keys (0-999) reach all 128.
         sentinel_spec = CollectionBase.get_history_retention_load_spec(
             self, update_percent=100, update_itrs=1)
         CollectionBase.over_ride_doc_loading_template_params(self, sentinel_spec)
@@ -1978,13 +1917,11 @@ class ContinuousBackupTest(ContinuousBackupBase):
                 load_using=self.load_docs_using, validate_task=True)
             self.assertTrue(sentinel_task.result,
                             f"Hist retention sentinel load failed for {b.name}")
-        # A fixed one-interval sleep is not enough here: cbcontbk's range.end
-        # lags the data and was still short of the sentinel when the restore
-        # ran, so "end" failed with "traditional backup has the same or
-        # newer data than the log backup". Wait on cbcontbk info per bucket.
-        for b in (bucket1, bucket2):
-            self._wait_for_continuous_backup_catchup(
-                sentinel_time, bucket_name=b.name)
+        # A fixed one-interval sleep restored too early ("traditional backup
+        # has the same or newer data than the log backup"): wait until both
+        # sentinels are restorable.
+        self._wait_for_continuous_backup_catchup(
+            bucket_names=[bucket1.name, bucket2.name])
 
         restore_b1_name = f"restore_b1_intv_{int(time.time())}"
         # Restore buckets sequentially to avoid RAM exhaustion on small clusters.
@@ -2057,10 +1994,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
             self.sleep(self.continuous_backup_interval * 60,
                        "Waiting for second backup interval")
             self.log.info(f"T2 (second MAJORITY load) count: {count_t2}")
-            # T2 is the latest state with no mutation after it, so a captured
-            # wall-clock timestamp would land one interval past the newest
-            # backed-up mutation and cbcontbk would reject it. Restore
-            # "end" instead.
+            # T2 is the latest state: restore "end" for it.
             self._wait_for_history_upload("T2 (second MAJORITY load)")
 
             self.backup_mgr.backup(self.backup_archive_dir, self.backup_repo_name,
@@ -2144,10 +2078,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
             count_t2 = self.bucket_util.get_buckets_item_count(
                 self.cluster, self.bucket.name)
             self.log.info(f"T2 count: {count_t2}")
-            # T2 is the latest state with no mutation after it, so a captured
-            # wall-clock timestamp would land one interval past the newest
-            # backed-up mutation and cbcontbk would reject it. Restore
-            # "end" instead.
+            # T2 is the latest state: restore "end" for it.
             self._wait_for_history_upload("T2")
 
             self.backup_mgr.backup(self.backup_archive_dir, self.backup_repo_name,
@@ -2281,11 +2212,9 @@ class ContinuousBackupTest(ContinuousBackupBase):
                 f"(some target keys may already be gone from the earlier "
                 f"20% delete — first: {subdoc_errors[0]})")
         if len(subdoc_errors) == num_subdoc_ops:
-            # T1 below relies on at least one of these mutations landing after
-            # it so the continuous-backup span extends past T1; if every op
-            # failed that assumption is silently false and T1 would sit right
-            # at the newest backed-up mutation, one interval from being
-            # rejected by cbcontbk. Surface it here instead of downstream.
+            # T1 relies on at least one of these mutations landing after it
+            # (the subdoc events are what this test checks). Surface a total
+            # failure here instead of downstream.
             self.fail(
                 f"All {num_subdoc_ops} subdoc mutations failed -- T1 has no "
                 f"mutation after it. First error: {subdoc_errors[0]}")
@@ -2335,6 +2264,166 @@ class ContinuousBackupTest(ContinuousBackupBase):
         self.log.info("Test completed successfully")
 
     # =========================================================================
+    # P1 — Activity intervals (MB-73316, 8.5.0-1525+): only data inside a
+    # closed activity interval (interval + 2 min) is restorable
+    # =========================================================================
+
+    def _bucket_contbk_info(self, bucket_name=None):
+        """cbcontbk info entry for `bucket_name` (default self.bucket)."""
+        bucket_name = bucket_name or self.bucket.name
+        info = self.cont_bk_mgr.info(self.continuous_backup_location) or {}
+        if bucket_name not in info:
+            self.fail(f"cbcontbk info lists no {bucket_name} at "
+                      f"{self.continuous_backup_location}: {sorted(info)}")
+        return info[bucket_name]
+
+    def test_pitr_disable_cuts_off_uncovered_data(self):
+        """
+        Disabling continuous backup cuts off data no closed activity
+        interval holds yet.
+
+        setUp loads before enabling continuous backup and backs up after,
+        so the test loads its own data.
+
+        1. Load and wait until it is restorable (count C_A).
+        2. Create a few docs in seconds (B), then disable continuous backup
+           at once: B's activity interval can never close.
+        3. "-T end" restores C_A: B is outside every closed interval.
+        4. A target after the disable is rejected: no activity interval
+           covers it ("target time does not appear in the backup" or
+           "unbounded gap").
+        5. --skip-activity-validation restores the newest max CAS with no
+           activity checks: at least C_A, and B only if its generation
+           reached the location before the disable.
+        """
+        from sdk_client3 import SDKClient
+
+        num_cut_docs = self.input.param("num_cut_docs", 100)
+        self._load_data_tolerating_stat_validation()
+        self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
+        count_a = self.bucket_util.get_expected_total_num_items(self.bucket)
+        self._verify_doc_count(count_a)
+        self._wait_for_continuous_backup_catchup()
+
+        scope, collection = self._get_first_non_system_scope_and_collection()
+        sdk_client = SDKClient(self.cluster, self.bucket,
+                               scope=scope, collection=collection)
+        try:
+            failed = [key for key in (f"pitr_cutoff_{i}"
+                                      for i in range(num_cut_docs))
+                      if not sdk_client.insert(key, {"pitr_cutoff": True})["status"]]
+        finally:
+            sdk_client.close()
+        if failed:
+            self.fail(f"{len(failed)} of {num_cut_docs} cut-off docs not "
+                      f"created, first: {failed[0]}")
+        self.log.info(f"Disabling continuous backup right after creating "
+                      f"{num_cut_docs} docs in {scope}.{collection}")
+        self.bucket_util.update_bucket_property(
+            self.cluster.master, self.bucket,
+            continuous_backup_enabled=False)
+        self.bucket.scopes[scope].collections[collection].num_items += \
+            num_cut_docs
+        count_b = count_a + num_cut_docs
+        self.sleep(30, "Letting the continuous backup daemon stop")
+        disabled_at = self.cont_bk_mgr.get_cluster_timestamp()
+        self.log.info(f"After the disable at {disabled_at}: "
+                      f"{self._bucket_contbk_info()}")
+
+        restore_bucket_name = f"restore_cutoff_{int(time.time())}"
+        self._create_restore_bucket(restore_bucket_name)
+        self._restore_entire_bucket(None, restore_bucket_name)
+        self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
+        self._verify_doc_count(count_a, bucket_name=restore_bucket_name)
+        self.log.info(f'"-T end" restored {count_a}: the {num_cut_docs} '
+                      f"uncovered docs were cut off")
+
+        self._flush_restore_bucket(restore_bucket_name)
+        output, error = self._restore_entire_bucket(
+            disabled_at, restore_bucket_name, assert_success=False)
+        if not self._restore_failed(output, error):
+            self.fail(f"Restore to {disabled_at}, after the disable, "
+                      f"succeeded; no activity interval covers it. "
+                      f"stdout: {output}")
+        self.log.info(f"Restore to {disabled_at} rejected as expected: "
+                      f"{output} {error}")
+
+        self._flush_restore_bucket(restore_bucket_name)
+        self._restore_entire_bucket(None, restore_bucket_name,
+                                    skip_activity_validation=True)
+        self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
+        self.sleep(10, "Waiting for item count to stabilize after ep_queue drain")
+        restored = self.bucket_util.get_buckets_item_count(
+            self.cluster, restore_bucket_name)
+        self.log.info(f"--skip-activity-validation restored {restored} "
+                      f"(covered {count_a}, with every cut-off doc {count_b})")
+        if not count_a <= restored <= count_b:
+            self.fail(f"--skip-activity-validation restored {restored}, "
+                      f"expected {count_a} to {count_b}")
+
+    def test_pitr_idle_restore_point(self):
+        """
+        A restore point with no mutation near it is valid once the activity
+        end covers it (1510 rejected a target past the newest mutation).
+
+        1. Load (setUp's load precedes continuous backup) and wait until it
+           is restorable (count C).
+        2. Stay idle for an activity interval, take T, stay idle for
+           another: no mutation within one interval of T.
+        3. Wait until T is restorable and restore to it: count C.
+        """
+        activity_interval = (self.continuous_backup_interval + 2) * 60
+        self._load_data_tolerating_stat_validation()
+        self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
+        count_t = self.bucket_util.get_expected_total_num_items(self.bucket)
+        self._verify_doc_count(count_t)
+        self._wait_for_continuous_backup_catchup()
+
+        self.sleep(activity_interval, "Idle for one activity interval before T")
+        ts_idle = self.cont_bk_mgr.get_cluster_timestamp()
+        self.log.info(f"Idle restore point T: {ts_idle}, count: {count_t}")
+        self.sleep(activity_interval, "Idle for one activity interval after T")
+        self._wait_for_continuous_backup_catchup(ts_idle)
+
+        restore_bucket_name = f"restore_idle_{int(time.time())}"
+        self._create_restore_bucket(restore_bucket_name)
+        self._restore_entire_bucket(ts_idle, restore_bucket_name)
+        self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
+        self._verify_doc_count(count_t, bucket_name=restore_bucket_name)
+
+    def test_pitr_info_activity_fields(self):
+        """
+        cbcontbk info on 8.5.0-1525+, after a load that reaches every
+        vBucket (setUp's load precedes continuous backup):
+        - vbuckets equals the bucket's vBucket count; missing_vbuckets is 0.
+        - range.end is the activity end, so it advances with no writes.
+        """
+        self._load_data_tolerating_stat_validation()
+        self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
+        self._wait_for_continuous_backup_catchup()
+        info = self._bucket_contbk_info()
+        vb_map = BucketHelper(self.cluster.master).get_buckets_json(
+            self.bucket.name)["vBucketServerMap"]["vBucketMap"]
+        self.log.info(f"{self.bucket.name}: {len(vb_map)} vBuckets, "
+                      f"cbcontbk info: {info}")
+        self.assertEqual(info.get("vbuckets"), len(vb_map),
+                         f"info vbuckets: {info.get('vbuckets')}, "
+                         f"bucket has {len(vb_map)}")
+        self.assertEqual(info.get("missing_vbuckets"), 0,
+                         f"info missing_vbuckets: {info.get('missing_vbuckets')}")
+
+        end_before = info["range"]["end"]
+        self.sleep(2 * (self.continuous_backup_interval + 2) * 60 + 60,
+                   "Idle for two activity intervals: no writes")
+        end_after = self._bucket_contbk_info()["range"]["end"]
+        self.log.info(f"range.end while idle: {end_before} -> {end_after}")
+        self.assertGreater(
+            self._parse_cbcontbk_timestamp(end_after),
+            self._parse_cbcontbk_timestamp(end_before),
+            f"range.end did not advance while idle: {end_before} -> "
+            f"{end_after}")
+
+    # =========================================================================
     # P2 — Edge-case and defensive PITR tests
     # =========================================================================
 
@@ -2346,6 +2435,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         Scenarios:
           A) Timestamp far in the past (before any backup) — expect error.
           B) Timestamp far in the future — expect error or latest-available restore.
+          C) "everything", renamed to "end" in 8.5.0-1525 (MB-73316) — must fail.
 
         Note: PITR is supported only on Magma buckets.
         """
@@ -2381,6 +2471,15 @@ class ContinuousBackupTest(ContinuousBackupBase):
 
         _attempt_restore("ancient (2015-01-01)", "2015-01-01T00:00:00Z")
         _attempt_restore("future (2035-01-01)",  "2035-01-01T00:00:00Z")
+
+        # The rename commit says "everything" may later mean "ignore activity
+        # intervals", so assert only that it fails, not on the message
+        output, error = self._restore_entire_bucket(
+            "everything", restore_bucket_name, assert_success=False)
+        if not self._restore_failed(output, error):
+            self.fail(f'"-T everything" restore succeeded; 8.5.0-1525+ '
+                      f'accepts only "end" or RFC3339. stdout: {output}')
+        self.log.info(f'"-T everything" rejected as expected: {output} {error}')
 
         # Cluster and bucket must remain healthy after invalid restore attempts
         self.log.info("Verifying cluster and bucket health after invalid restore attempts")
@@ -2425,10 +2524,7 @@ class ContinuousBackupTest(ContinuousBackupBase):
         count_recent = self.bucket_util.get_buckets_item_count(
             self.cluster, self.bucket.name)
         self.log.info(f"Recent count: {count_recent}")
-        # This is the latest state with no mutation after it, so a captured
-        # wall-clock timestamp would land one interval past the newest
-        # backed-up mutation and cbcontbk would reject it. Restore
-        # "end" into a fresh bucket instead.
+        # This is the latest state: restore "end" into a fresh bucket
         self._wait_for_history_upload("the latest loaded data")
 
         self.backup_mgr.backup(self.backup_archive_dir, self.backup_repo_name,
@@ -2499,30 +2595,21 @@ class ContinuousBackupTest(ContinuousBackupBase):
         self.sleep(self.continuous_backup_interval * 60,
                    "Waiting for second backup interval")
         self.log.info(f"T2 (ACTIVE compression) count: {count_t2}")
-        # T2 is the latest state with no mutation after it, so a captured
-        # wall-clock timestamp would land one interval past the newest
-        # backed-up mutation and cbcontbk would reject it. Restore
-        # "end" instead.
+        # T2 is the latest state: restore "end" for it.
         self._wait_for_history_upload("T2 (ACTIVE compression)")
 
         self.backup_mgr.backup(self.backup_archive_dir, self.backup_repo_name,
                                obj_staging_dir=self.obj_staging_dir_cbbackup)
 
-        # cbcontbk's "-T end" (latest) restore requires the continuous
-        # log to have data newer than this traditional backup snapshot, or it
-        # fails with "traditional backup has the same or newer data than the
-        # log backup" (confirmed expected/documented behavior, not a bug --
-        # see docs/agent-context/backup-restore/
-        # BUG-contbk-everything-restore-fails-without-newer-log-data.md).
-        # Mutate again and wait for the log to catch up before restoring
-        # "end", same workaround already used in
-        # continuous_backup_cluster_ops_test.py.
-        mutation_time = time.time()
+        # "-T end" needs log data newer than the traditional backup
+        # ("traditional backup has the same or newer data than the log
+        # backup" otherwise, as designed) and reaches only closed activity
+        # intervals. Mutate, then wait until it is restorable.
         CollectionBase.load_data_from_spec_file(self, self.data_spec_name)
         self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
         count_latest = self.bucket_util.get_buckets_item_count(
             self.cluster, self.bucket.name)
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        self._wait_for_continuous_backup_catchup()
 
         restore_bucket_name = f"restore_active_comp_{int(time.time())}"
         self._create_restore_bucket(restore_bucket_name)

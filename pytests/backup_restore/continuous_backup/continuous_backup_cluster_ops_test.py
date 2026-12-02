@@ -365,17 +365,12 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
             obj_staging_dir=self.obj_staging_dir_cbbackup)
         self._assert_cbbackupmgr_succeeded(output, error, "backup")
 
-        # cbcontbk's "-T end" (latest) restore requires the continuous
-        # log to have data newer than this traditional backup snapshot, or it
-        # fails with "traditional backup has the same or newer data than the
-        # log backup" (confirmed expected/documented behavior, not a bug, by
-        # the backup team). Mutate, then poll the log store until it has
-        # caught up (rather than a fixed interval sleep -- operations that
-        # force a DCP reconnect, like failover, can make the flush take far
-        # longer than one interval) before restoring "end".
-        mutation_time = time.time()
+        # "-T end" needs log data newer than the traditional backup
+        # ("traditional backup has the same or newer data than the log
+        # backup" otherwise) and reaches only closed activity intervals.
+        # Mutate, then wait for the activity end to cover the mutation.
         self._load_data_and_get_count()
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        self._wait_for_continuous_backup_catchup()
         count_c3 = self.bucket_util.get_buckets_item_count(self.cluster, self.bucket.name)
 
         restore_name = f"restore_rbl_in_{int(time.time())}"
@@ -432,17 +427,12 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
             obj_staging_dir=self.obj_staging_dir_cbbackup)
         self._assert_cbbackupmgr_succeeded(output, error, "backup")
 
-        # cbcontbk's "-T end" (latest) restore requires the continuous
-        # log to have data newer than this traditional backup snapshot, or it
-        # fails with "traditional backup has the same or newer data than the
-        # log backup" (confirmed expected/documented behavior, not a bug, by
-        # the backup team). Mutate, then poll the log store until it has
-        # caught up (rather than a fixed interval sleep -- operations that
-        # force a DCP reconnect, like failover, can make the flush take far
-        # longer than one interval) before restoring "end".
-        mutation_time = time.time()
+        # "-T end" needs log data newer than the traditional backup
+        # ("traditional backup has the same or newer data than the log
+        # backup" otherwise) and reaches only closed activity intervals.
+        # Mutate, then wait for the activity end to cover the mutation.
         self._load_data_and_get_count()
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        self._wait_for_continuous_backup_catchup()
         count_c3 = self.bucket_util.get_buckets_item_count(self.cluster, self.bucket.name)
 
         restore_name = f"restore_rbl_out_{int(time.time())}"
@@ -499,17 +489,12 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
             obj_staging_dir=self.obj_staging_dir_cbbackup)
         self._assert_cbbackupmgr_succeeded(output, error, "backup")
 
-        # cbcontbk's "-T end" (latest) restore requires the continuous
-        # log to have data newer than this traditional backup snapshot, or it
-        # fails with "traditional backup has the same or newer data than the
-        # log backup" (confirmed expected/documented behavior, not a bug, by
-        # the backup team). Mutate, then poll the log store until it has
-        # caught up (rather than a fixed interval sleep -- operations that
-        # force a DCP reconnect, like failover, can make the flush take far
-        # longer than one interval) before restoring "end".
-        mutation_time = time.time()
+        # "-T end" needs log data newer than the traditional backup
+        # ("traditional backup has the same or newer data than the log
+        # backup" otherwise) and reaches only closed activity intervals.
+        # Mutate, then wait for the activity end to cover the mutation.
         self._load_data_and_get_count()
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        self._wait_for_continuous_backup_catchup()
         count_c3 = self.bucket_util.get_buckets_item_count(self.cluster, self.bucket.name)
 
         restore_name = f"restore_swap_{int(time.time())}"
@@ -540,16 +525,11 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
 
         Note: PITR is supported only on Magma buckets.
         """
-        # A fixed one-interval sleep isn't reliably long enough here: the
-        # failover right after this disrupts the DCP stream continuous
-        # backup relies on, so a mutation that's merely "old enough" by
-        # wall-clock time can still not be durably captured yet when the
-        # failover hits. Poll the log's own range.end instead (see
-        # test_pitr_timestamps_across_quorum_loss for the same fix and the
-        # observed short-restore failure this prevents).
-        mutation_time = time.time()
+        # The failover disrupts continuous backup's DCP stream, so wait
+        # for the activity end to cover the load first (see
+        # test_pitr_timestamps_across_quorum_loss).
         self._load_data_and_get_count()
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        self._wait_for_continuous_backup_catchup()
         ts_t1 = self.cont_bk_mgr.get_cluster_timestamp()
         count_c1 = self.bucket_util.get_buckets_item_count(self.cluster, self.bucket.name)
         self.log.info(f"T1 (pre-failover): {ts_t1}, count: {count_c1}")
@@ -573,17 +553,12 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
             obj_staging_dir=self.obj_staging_dir_cbbackup)
         self._assert_cbbackupmgr_succeeded(output, error, "backup")
 
-        # cbcontbk's "-T end" (latest) restore requires the continuous
-        # log to have data newer than this traditional backup snapshot, or it
-        # fails with "traditional backup has the same or newer data than the
-        # log backup" (confirmed expected/documented behavior, not a bug, by
-        # the backup team). Mutate, then poll the log store until it has
-        # caught up (rather than a fixed interval sleep -- operations that
-        # force a DCP reconnect, like failover, can make the flush take far
-        # longer than one interval) before restoring "end".
-        mutation_time = time.time()
+        # "-T end" needs log data newer than the traditional backup
+        # ("traditional backup has the same or newer data than the log
+        # backup" otherwise) and reaches only closed activity intervals.
+        # Mutate, then wait for the activity end to cover the mutation.
         self._load_data_and_get_count()
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        self._wait_for_continuous_backup_catchup()
         count_c3 = self.bucket_util.get_buckets_item_count(self.cluster, self.bucket.name)
 
         restore_name = f"restore_graceful_fo_{int(time.time())}"
@@ -615,16 +590,11 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
 
         Note: PITR is supported only on Magma buckets.
         """
-        # A fixed one-interval sleep isn't reliably long enough here: the
-        # hard failover right after this disrupts the DCP stream continuous
-        # backup relies on, so a mutation that's merely "old enough" by
-        # wall-clock time can still not be durably captured yet when the
-        # failover hits. Poll the log's own range.end instead (see
-        # test_pitr_timestamps_across_quorum_loss for the same fix and the
-        # observed short-restore failure this prevents).
-        mutation_time = time.time()
+        # The hard failover disrupts continuous backup's DCP stream, so wait
+        # for the activity end to cover the load first (see
+        # test_pitr_timestamps_across_quorum_loss).
         self._load_data_and_get_count()
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        self._wait_for_continuous_backup_catchup()
         ts_t1 = self.cont_bk_mgr.get_cluster_timestamp()
         count_c1 = self.bucket_util.get_buckets_item_count(self.cluster, self.bucket.name)
         self.log.info(f"T1 (pre-hard-failover): {ts_t1}, count: {count_c1}")
@@ -648,17 +618,12 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
             obj_staging_dir=self.obj_staging_dir_cbbackup)
         self._assert_cbbackupmgr_succeeded(output, error, "backup")
 
-        # cbcontbk's "-T end" (latest) restore requires the continuous
-        # log to have data newer than this traditional backup snapshot, or it
-        # fails with "traditional backup has the same or newer data than the
-        # log backup" (confirmed expected/documented behavior, not a bug, by
-        # the backup team). Mutate, then poll the log store until it has
-        # caught up (rather than a fixed interval sleep -- operations that
-        # force a DCP reconnect, like failover, can make the flush take far
-        # longer than one interval) before restoring "end".
-        mutation_time = time.time()
+        # "-T end" needs log data newer than the traditional backup
+        # ("traditional backup has the same or newer data than the log
+        # backup" otherwise) and reaches only closed activity intervals.
+        # Mutate, then wait for the activity end to cover the mutation.
         self._load_data_and_get_count()
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        self._wait_for_continuous_backup_catchup()
         count_c3 = self.bucket_util.get_buckets_item_count(self.cluster, self.bucket.name)
 
         restore_name = f"restore_hard_fo_{int(time.time())}"
@@ -698,19 +663,12 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
                 "Quorum loss test requires at least 4 KV nodes; "
                 f"cluster has {len(self.cluster.kv_nodes)}")
 
-        # A fixed one-interval sleep isn't reliably long enough here: the
-        # unsafe failover right after this is far more disruptive to the DCP
-        # stream continuous backup relies on than the gentler operations in
-        # the sibling tests (rebalance, graceful failover), so a mutation
-        # that's merely "old enough" by wall-clock time can still not be
-        # durably captured yet when the failover severs the connection.
-        # Poll the log's own range.end instead of assuming one interval was
-        # enough, so ts_t1/count_c1 only get captured once the log has
-        # actually caught up -- otherwise the later restore-to-T1 comes back
-        # short (observed: expected=200000, actual as low as ~191000).
-        mutation_time = time.time()
+        # The unsafe failover severs continuous backup's DCP stream, so wait
+        # for the activity end to cover the load before taking ts_t1 /
+        # count_c1. Otherwise the restore to T1 comes back short (observed:
+        # expected=200000, actual ~191000).
         self._load_data_and_get_count()
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        self._wait_for_continuous_backup_catchup()
         ts_t1 = self.cont_bk_mgr.get_cluster_timestamp()
         count_c1 = self.bucket_util.get_buckets_item_count(self.cluster, self.bucket.name)
         self.log.info(f"T1 (pre-quorum-loss): {ts_t1}, count: {count_c1}")
@@ -760,17 +718,12 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
             obj_staging_dir=self.obj_staging_dir_cbbackup)
         self._assert_cbbackupmgr_succeeded(output, error, "backup")
 
-        # cbcontbk's "-T end" (latest) restore requires the continuous
-        # log to have data newer than this traditional backup snapshot, or it
-        # fails with "traditional backup has the same or newer data than the
-        # log backup" (confirmed expected/documented behavior, not a bug, by
-        # the backup team). Mutate, then poll the log store until it has
-        # caught up (rather than a fixed interval sleep -- operations that
-        # force a DCP reconnect, like failover, can make the flush take far
-        # longer than one interval) before restoring "end".
-        mutation_time = time.time()
+        # "-T end" needs log data newer than the traditional backup
+        # ("traditional backup has the same or newer data than the log
+        # backup" otherwise) and reaches only closed activity intervals.
+        # Mutate, then wait for the activity end to cover the mutation.
         self._load_data_and_get_count()
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        self._wait_for_continuous_backup_catchup()
         count_c3 = self.bucket_util.get_buckets_item_count(self.cluster, self.bucket.name)
 
         restore_name = f"restore_quorum_loss_{int(time.time())}"
@@ -851,17 +804,12 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
             obj_staging_dir=self.obj_staging_dir_cbbackup)
         self._assert_cbbackupmgr_succeeded(output, error, "backup")
 
-        # cbcontbk's "-T end" (latest) restore requires the continuous
-        # log to have data newer than this traditional backup snapshot, or it
-        # fails with "traditional backup has the same or newer data than the
-        # log backup" (confirmed expected/documented behavior, not a bug, by
-        # the backup team). Mutate, then poll the log store until it has
-        # caught up (rather than a fixed interval sleep -- operations that
-        # force a DCP reconnect, like failover, can make the flush take far
-        # longer than one interval) before restoring "end".
-        mutation_time = time.time()
+        # "-T end" needs log data newer than the traditional backup
+        # ("traditional backup has the same or newer data than the log
+        # backup" otherwise) and reaches only closed activity intervals.
+        # Mutate, then wait for the activity end to cover the mutation.
         self._load_data_and_get_count()
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        self._wait_for_continuous_backup_catchup()
         count_c3 = self.bucket_util.get_buckets_item_count(self.cluster, self.bucket.name)
 
         restore_name = f"restore_kv_restart_{int(time.time())}"
@@ -1444,15 +1392,14 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
                     f"after {label}: {dek_files}, expected unchanged "
                     f"{backup_dek_files}")
 
-        # cbcontbk rejects a target past its newest backed-up mutation, and
-        # nothing was written after the last timestamp. A count-preserving
-        # update extends the log; the catch-up wait covers "end".
-        mutation_time = time.time()
+        # A count-preserving update after the last timestamp, then wait for
+        # the activity end to cover it: disabling continuous backup cuts off
+        # whatever no closed activity interval holds yet.
         self._update_docs(10)
         restore_points.append(
             ("end", None,
              self.bucket_util.get_expected_total_num_items(self.bucket)))
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        self._wait_for_continuous_backup_catchup()
 
         # Continuous backup off from here: flushing with it on breaks the log
         # lineage; restoring with it on writes the restored data back into
@@ -1876,12 +1823,11 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
                             f"+ {rotation}s rotation interval + 900s")
 
         def restore_cycle(cycle, restore_points):
-            # cbcontbk rejects a target past its newest backed-up mutation,
-            # and nothing was written after the last timestamp. A
-            # count-preserving update extends each log; the catch-up waits
-            # cover "end".
-            mutation_time = time.time()
+            # A count-preserving update after the last timestamp, then wait
+            # for each activity end to cover it before disabling continuous
+            # backup.
             self._update_docs(10)
+            updated_at = self.cont_bk_mgr.get_cluster_timestamp()
             restore_points.append(
                 (f"cycle {cycle} end", None,
                  {bucket.name:
@@ -1891,7 +1837,7 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
                 settings = backup[bucket.name]
                 with self._cbcontbk_kms(settings["kms"]):
                     self._wait_for_continuous_backup_catchup(
-                        mutation_time, bucket_name=bucket.name,
+                        updated_at, bucket_names=[bucket.name],
                         location=settings["location"],
                         interval=settings["interval"])
                 dek_files = self._backup_dek_files(

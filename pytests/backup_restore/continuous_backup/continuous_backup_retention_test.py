@@ -399,7 +399,6 @@ class ContinuousBackupRetentionTest(ContinuousBackupBase):
         self.log.info(f"Timestamp before adding docs: {t_before_add}")
 
         # 2. Load additional docs
-        mutation_time = time.time()
         self._load_data_and_get_task(self.data_spec_name)
         # get_buckets_item_count() (REST bucket stats) can still lag the
         # SDK-tracked total right after a load -- get_expected_total_num_items
@@ -412,10 +411,8 @@ class ContinuousBackupRetentionTest(ContinuousBackupBase):
         self.assertGreater(count_with_new_docs - original_count, 0,
                            "No new docs were added; check the data spec")
 
-        # 3. Wait for continuous backup to catch up to the new docs. Poll
-        # rather than a fixed sleep -- see _wait_for_continuous_backup_catchup
-        # for why a fixed interval isn't always enough.
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        # 3. Wait until the new docs are restorable
+        self._wait_for_continuous_backup_catchup()
 
         # 4. Wait for retention while the bucket exists: deleting it stops
         # retention, and the recreated bucket has no continuous backup.

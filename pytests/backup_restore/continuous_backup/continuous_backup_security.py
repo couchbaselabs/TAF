@@ -235,16 +235,12 @@ class ContinuousBackupSecurityTest(ContinuousBackupBase, BackupSecurityHelpers):
         self._assert_cbbackupmgr_succeeded(output, error, "backup")
 
     def _mutate_and_catch_up(self):
-        """Load after the base backup so the continuous log has data to restore."""
-        # Before the load: range.end only reaches the last mutation, so a
-        # later timestamp would never be covered
-        mutation_time = time.time()
+        """Load after the base backup, then wait until the load is restorable."""
         self._load(self.num_value_docs, self.num_mutation_docs, self.key_prefix + "m")
         self.expected_items += self.num_mutation_docs + 3 * self.num_value_docs
         self._wait_items(self.bkt, self.expected_items)
         self._wait_for_continuous_backup_catchup(
-            mutation_time,
-            bucket_name=self.bkt,
+            bucket_names=[self.bkt],
             location=self.continuous_backup_location,
             interval=self.continuous_backup_interval,
         )
