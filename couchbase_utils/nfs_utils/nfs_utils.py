@@ -1,3 +1,5 @@
+import time
+
 from global_vars import logger
 from platform_utils.ssh_util.install_util.test_input import TestInputServer
 from shell_util.remote_connection import RemoteMachineShellConnection
@@ -339,13 +341,37 @@ class NfsUtil(object):
         try:
             self.log.info("Installing NFS client packages on %s"
                           % client_node.ip)
-            output, error = shell.execute_command("apt-get update -qq")
-            if error:
-                self.log.warning("apt-get update warnings: %s" % error)
-            output, error = shell.execute_command(
-                "apt-get install -y nfs-common")
-            if error:
-                self.log.warning("nfs-common install warnings: %s" % error)
+            # Another apt-get on the VM (e.g. unattended-upgrades) can hold
+            # the apt lock: 'apt-get update' then fails, and the install
+            # reports "Package 'nfs-common' has no installation candidate"
+            # (build 296870). Wait for the lock, and retry a few times.
+            apt_opts = "-o DPkg::Lock::Timeout=300"
+            for attempt in range(1, 4):
+                output, error = shell.execute_command(
+                    "apt-get %s update -qq" % apt_opts, timeout=600)
+                if error:
+                    self.log.warning("apt-get update warnings: %s" % error)
+                output, error = shell.execute_command(
+                    "apt-get %s install -y nfs-common" % apt_opts,
+                    timeout=600)
+                if error:
+                    self.log.warning("nfs-common install warnings: %s"
+                                     % error)
+                installed, _ = shell.execute_command(
+                    "dpkg -s nfs-common 2>/dev/null | grep -c "
+                    "'Status: install ok installed'")
+                if installed and installed[0].strip() == "1":
+                    break
+                self.log.warning("nfs-common not installed on %s "
+                                 "(attempt %s/3)" % (client_node.ip, attempt))
+                time.sleep(30)
+            else:
+                # Without this the next step fails as "Cannot reach NFS
+                # server ... showmount: command not found"
+                raise Exception("nfs-common could not be installed on %s "
+                                "after 3 attempts (apt lock held or no "
+                                "package candidate). Last apt error: %s"
+                                % (client_node.ip, error))
 
             self.log.info("Verifying NFS exports from %s" % self.nfs_server_node.ip)
             output, error = shell.execute_command(

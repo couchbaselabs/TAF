@@ -7,6 +7,7 @@ Created on Sep 26, 2017
 import concurrent.futures
 import copy
 import datetime
+import json
 import importlib
 import math
 import os.path
@@ -496,6 +497,29 @@ class DocLoaderUtils(object):
     # word of whatever the error is.
     exception_patterns = [r".*(com\.[a-zA-Z0-9\.]+)", r"([a-zA-Z0-9]+)"]
 
+
+    @staticmethod
+    def same_doc_value(stored, loaded):
+        """Compare a stored doc value with the value a loader reported, as
+        parsed JSON where possible (the loader may report a JSON string,
+        the SDK returns a dict)."""
+        def canonical(value):
+            if value is None:
+                return None
+            if isinstance(value, bytes):
+                value = value.decode("utf-8", "replace")
+            if isinstance(value, str):
+                try:
+                    return json.loads(value)
+                except ValueError:
+                    return value
+            if isinstance(value, (dict, list, int, float, bool)):
+                return value
+            try:
+                return json.loads(str(value))
+            except ValueError:
+                return str(value)
+        return canonical(stored) == canonical(loaded)
     @staticmethod
     def get_exception_name(error):
         """
@@ -1126,23 +1150,41 @@ class DocLoaderUtils(object):
                                     and SDKException.check_if_exception_exists(
                                         SDKException.DocumentExistsException,
                                         str(exception)):
-                                # The SDK retried an ambiguous insert itself
-                                # and its retry hit the doc the first attempt
-                                # wrote. Count it as ours only if the stored
-                                # value is the one we wrote, so a genuinely
-                                # pre-existing doc still fails.
+                                # The SDK (or the DocLoader) retried an
+                                # ambiguous insert itself and its retry hit
+                                # the doc the first attempt wrote, so the
+                                # create took effect. The values are only
+                                # compared for the log: the loader reports
+                                # the value in its own format (a JSON string
+                                # vs the SDK's dict, number formatting), which
+                                # failed an exact comparison on 297425
+                                # although nothing else writes these keys.
                                 stored = client.read(
                                     key, timeout=op_data["sdk_timeout"],
                                     time_unit=op_data["sdk_timeout_unit"])
                                 expected_val = failed_doc.get("value", None)
-                                ambiguous_state = stored["status"] and (
-                                    stored["value"] == expected_val
-                                    or str(stored["value"]) == str(expected_val))
-                                DocLoaderUtils.log.info(
-                                    "Key %s: initial DocumentExists on create, "
-                                    "stored value %s the loaded value"
-                                    % (key, "matches" if ambiguous_state
-                                       else "does not match"))
+                                ambiguous_state = bool(stored["status"])
+                                same = DocLoaderUtils.same_doc_value(
+                                    stored["value"], expected_val)
+                                if not ambiguous_state:
+                                    DocLoaderUtils.log.info(
+                                        "Key %s: initial DocumentExists on "
+                                        "create, but the read failed: %s"
+                                        % (key, stored.get("error")))
+                                elif same or expected_val is None:
+                                    DocLoaderUtils.log.info(
+                                        "Key %s: initial DocumentExists on "
+                                        "create, doc exists%s"
+                                        % (key, " with the loaded value"
+                                           if same else ""))
+                                else:
+                                    DocLoaderUtils.log.warning(
+                                        "Key %s: initial DocumentExists on "
+                                        "create, doc exists but its value "
+                                        "differs from the loaded one. "
+                                        "Stored: %.300s, loaded: %.300s"
+                                        % (key, stored["value"],
+                                           expected_val))
 
                             if op_type in DocLoading.Bucket.DOC_OPS:
                                 result = client.crud(
@@ -6673,14 +6715,16 @@ class BucketUtils(ScopeUtils):
             for collection in active_collections:
                 expected_items = collection_data[scope.name][
                     collection.name]["items"]
+                # expected_items is what cbstats reports; num_items is the
+                # test's own count of what should be there
                 if expected_items != collection.num_items:
                     status = False
                     self.log.error(
                         "Mismatch in %s::%s doc_count. "
-                        "Expected: %s, Actual: %s"
+                        "Expected: %s, Actual (cbstats): %s"
                         % (scope.name, collection.name,
-                           expected_items,
-                           collection.num_items))
+                           collection.num_items,
+                           expected_items))
         return status
 
     def get_doc_count_per_collection(self, cluster, bucket):

@@ -2,6 +2,7 @@ import random
 import threading
 import time
 import uuid
+import zlib
 from random import choice
 from threading import Thread
 
@@ -66,6 +67,12 @@ class UpgradeTests(UpgradeBase):
         # collection's count was right.
         self.drop_collections_in_mixed_mode = self.input.param(
             "drop_collections_in_mixed_mode", False)
+        # How long to wait for a bucket flush to finish (vbuckets deleted
+        # and recreated, bucket empty) before restoring into it. On
+        # 8.5.0-1510 a magma flush of a ~20M doc bucket took ~19 min on one
+        # node (297366), while the flush REST call returned in seconds.
+        self.flush_completion_timeout = int(self.input.param(
+            "flush_completion_timeout", 3600))
 
     def tearDown(self):
         # First, ahead of the range-scan assert below: a failing assert would
@@ -93,9 +100,83 @@ class UpgradeTests(UpgradeBase):
             timeout=60)
         # stall_timeout fails early when the count stops moving, so a stuck
         # count doesn't burn the whole timeout.
-        self.bucket_util.validate_docs_per_collections_all_buckets(
-            self.cluster, timeout=self.doc_count_timeout,
-            stall_timeout=self.doc_count_stall_timeout)
+        try:
+            self.bucket_util.validate_docs_per_collections_all_buckets(
+                self.cluster, timeout=self.doc_count_timeout,
+                stall_timeout=self.doc_count_stall_timeout)
+        except Exception:
+            self._log_missing_keys()
+            raise
+
+    def _log_missing_keys(self, max_report=20, batch_size=2000):
+        """
+        For every collection holding fewer docs than the test expects, read
+        its expected keys back and log the ones that are missing, with their
+        vBucket. The upgrade loads only create and update docs before the
+        final count check, so a collection's keys are the contiguous range
+        [0, num_items).
+
+        8.5.0-1510 runs (297287, 297353, 297376, 297410, 297469, 297534)
+        ended exactly one doc short in one collection after MAJORITY creates
+        during the upgrade; the key tells a lost acknowledged write (MB)
+        apart from a bookkeeping error.
+        """
+        for bucket in self.cluster.buckets:
+            try:
+                collection_data = self.bucket_util.get_doc_count_per_collection(
+                    self.cluster, bucket)
+            except Exception as e:
+                self.log.warning(f"Missing-key check: could not read "
+                                 f"collection counts of {bucket.name}: {e}")
+                continue
+            for scope in self.bucket_util.get_active_scopes(bucket):
+                if scope.name == CbServer.system_scope:
+                    continue
+                for collection in CollectionUtils.get_active_collections(
+                        bucket, scope.name):
+                    stored = collection_data.get(scope.name, {}).get(
+                        collection.name, {}).get("items")
+                    if stored is None or stored >= collection.num_items:
+                        continue
+                    self._find_missing_keys_in_collection(
+                        bucket, scope.name, collection.name,
+                        collection.num_items, stored, max_report, batch_size)
+
+    def _find_missing_keys_in_collection(self, bucket, scope_name,
+                                         collection_name, expected, stored,
+                                         max_report, batch_size):
+        label = f"{bucket.name}:{scope_name}:{collection_name}"
+        self.log.error(f"Missing-key check: {label} holds {stored} docs, "
+                       f"expected {expected}. Reading keys "
+                       f"[0, {expected}) back")
+        client = self.cluster.sdk_client_pool.get_client_for_bucket(
+            bucket, scope_name, collection_name)
+        if client is None:
+            self.log.warning(f"Missing-key check: no SDK client for {label}")
+            return
+        # The spec loads' COMMON_DOC_KEY, not self.key ("update_docs")
+        key_prefix = self.input.param("spec_doc_key", "test_collections")
+        missing = list()
+        try:
+            for start in range(0, expected, batch_size):
+                keys = ["%s-%07d" % (key_prefix, i)
+                        for i in range(start, min(start + batch_size,
+                                                  expected))]
+                _, fail = client.get_multi(keys, timeout=30)
+                missing.extend(sorted(fail.keys()))
+                if start == 0 and len(fail) == len(keys):
+                    self.log.warning(f"Missing-key check: none of the first "
+                                     f"{len(keys)} keys of {label} exist "
+                                     f"(e.g. {keys[0]}); the key format "
+                                     f"guess is wrong, stopping")
+                    return
+        finally:
+            self.cluster.sdk_client_pool.release_client(client)
+        vbs = bucket.numVBuckets or 1024
+        report =[(key, (zlib.crc32(key.encode()) >> 16 & 0x7fff) % vbs)
+                  for key in missing[:max_report]]
+        self.log.error(f"Missing-key check: {label} is missing "
+                       f"{len(missing)} key(s), (key, vbucket): {report}")
 
     def __trigger_cbcollect(self, log_path):
         self.log.info("Triggering cb_collect_info")
@@ -122,6 +203,70 @@ class UpgradeTests(UpgradeBase):
         if error or not output or error_lines:
             self.log_failure(f"cbcontbk restore to timestamp {timestamp} failed. "
                              f"stdout: {output}, stderr: {error}")
+            return False
+        return True
+
+    def _bucket_vb_state(self, bucket):
+        """Per node {curr_items_tot, vb_active_num, vb_replica_num} of a
+        bucket, plus the totals over its KV nodes (None when a node can't
+        be read)."""
+        state = dict()
+        for node in self.cluster_util.get_bucket_kv_nodes(self.cluster,
+                                                          bucket):
+            cbstats = Cbstats(node)
+            try:
+                stats = cbstats.all_stats(bucket.name)
+                state[node.ip] = {
+                    stat: int(stats.get(stat, -1))
+                    for stat in ("curr_items_tot", "vb_active_num",
+                                 "vb_replica_num")}
+            except Exception as e:
+                state[node.ip] = f"error: {e}"
+            finally:
+                cbstats.disconnect()
+        readings = [v for v in state.values() if isinstance(v, dict)]
+        totals = None
+        if readings and len(readings) == len(state):
+            totals = {stat: sum(v[stat] for v in readings)
+                      for stat in readings[0]}
+        return {"nodes": state, "totals": totals}
+
+    def _wait_for_flush_to_complete(self, bucket, before_flush):
+        """
+        Wait until a flushed bucket is empty and has as many active and
+        replica vbuckets as it had before the flush. During the flush the
+        nodes delete and recreate every vbucket; writes in between get
+        NOT_MY_VBUCKET.
+        """
+        before = before_flush["totals"]
+        if before is None:
+            self.fail(f"Could not read the vbucket counts of {bucket.name} "
+                      f"before the flush: {before_flush['nodes']}")
+        expected_active = before["vb_active_num"]
+        expected_replica = before["vb_replica_num"]
+        start = time.time()
+        end_time = start + self.flush_completion_timeout
+        next_log = start
+        while True:
+            current = self._bucket_vb_state(bucket)
+            state, totals = current["nodes"], current["totals"]
+            if totals is not None and totals["curr_items_tot"] == 0 \
+                    and totals["vb_active_num"] == expected_active \
+                    and totals["vb_replica_num"] == expected_replica:
+                self.log.info(f"Flush of {bucket.name} complete after "
+                              f"{int(time.time() - start)}s: {state}")
+                return
+            if time.time() > end_time:
+                self.fail(f"Flush of {bucket.name} did not complete within "
+                          f"{self.flush_completion_timeout}s (expected 0 "
+                          f"items, {expected_active} active and "
+                          f"{expected_replica} replica vbuckets). Per node: "
+                          f"{state}")
+            if time.time() >= next_log:
+                self.log.info(f"Waiting for the flush of {bucket.name} "
+                              f"({int(time.time() - start)}s): {state}")
+                next_log = time.time() + 300
+            time.sleep(30)
 
     def _assert_backup_succeeded(self, output, error, operation):
         """CbBackupMgr.create_repo/backup only log failures and return
@@ -2018,6 +2163,9 @@ class UpgradeTests(UpgradeBase):
 
             # Flush all buckets
             self.log.info("Flushing all buckets before restore verification")
+            # The vbucket counts the flushed buckets must come back to
+            vbs_before_flush = {bucket.name: self._bucket_vb_state(bucket)
+                                for bucket in self.cluster.buckets}
             for bucket in self.cluster.buckets:
                 # A flush right after a heavy restore can be refused while
                 # the bucket is still busy, so retry before failing.
@@ -2031,8 +2179,13 @@ class UpgradeTests(UpgradeBase):
                                      f"(attempt {attempt}/3)")
                     self.sleep(30, "Wait before retrying bucket flush")
                 self.assertTrue(flush_status, f"Failed to flush bucket {bucket.name}")
-            self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
-            self.sleep(30, "Waiting after bucket flush")
+            # The flush REST call returns long before the flush is done: on
+            # 297366 one node was still deleting vbuckets 19 min later, the
+            # restore started 30s after the call and every write got
+            # NOT_MY_VBUCKET until cbcontbk timed out. Wait for the flush.
+            for bucket in self.cluster.buckets:
+                self._wait_for_flush_to_complete(
+                    bucket, vbs_before_flush[bucket.name])
 
             # One cbcontbk call restores every bucket held in the backup:
             # with no --map-data each is restored under its own name, so
@@ -2051,7 +2204,13 @@ class UpgradeTests(UpgradeBase):
                 obj_staging_dir=self.cont_bkp_location.obj_staging_dir
                 or self.backup_location.obj_staging_dir)
 
-            self._assert_restore_succeeded(output, error, timestamp)
+            if not self._assert_restore_succeeded(output, error, timestamp):
+                # Later timestamps would only add flush/count noise on top
+                # of the failure already recorded
+                self.log.error("Restore to %s failed, skipping the remaining "
+                               "%d timestamp(s)"
+                               % (timestamp, len(self.pitr_timestamps) - i - 1))
+                break
 
             # Wait for stats and verify the item count of every collection
             self.bucket_util._wait_for_stats_all_buckets(self.cluster, self.cluster.buckets)
