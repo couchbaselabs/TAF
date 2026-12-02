@@ -1531,6 +1531,18 @@ class OPD:
                              "skipping PITR restore")
             return
 
+        # Disabling cuts off data no closed activity interval holds yet
+        # (8.5.0-1525+), so first wait until the newest restore point is
+        # restorable ("end": everything written so far). Allow an hour on top
+        # of three activity intervals: a loaded cluster can lag far behind.
+        ContinuousBackupUtil.wait_for_activity_end(
+            self.drContBackup.cont_bk_mgr, self.continuous_backup_location,
+            [bucket.name for bucket in self.cluster.buckets
+             if ContinuousBackupUtil.supports_continuous_backup(bucket)],
+            self.continuous_backup_interval, since=timestamps[-1][0],
+            timeout=60 * (60 + 3 * (self.continuous_backup_interval + 2)),
+            log=self.log)
+
         # Disable continuous backup on every bucket before the flush, so
         # neither the deletes the flush generates nor the writes the restores
         # replay end up in the backup location.

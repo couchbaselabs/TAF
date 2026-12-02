@@ -369,6 +369,7 @@ In GleamBookUsers1 the `(sparse)` index pairs with the unfiltered query, and
   - `opd.py` sets `cbcontbk_cmd_timeout = 86400`.
   - That only reaches the SSH read when the checkout includes the `CbContBk` timeout propagation (commit `cef174441`: `cbcontbk.py` passes `timeout=self.cmd_timeout` to `CbCmdBase._execute_cmd`). Without it, `execute_command` falls back to its default of **600s**.
   - A user reached over sudo takes the channel branch of `execute_command_raw`, which hard-codes 900s.
+  - `_restore_using_continuous_backup` waits (`ContinuousBackupUtil.wait_for_activity_end`, up to 1 h + 3 activity intervals) until the newest restore point is restorable before disabling continuous backup. On 8.5.0-1525+ data outside a closed activity interval is cut off by the disable.
 
 ---
 
