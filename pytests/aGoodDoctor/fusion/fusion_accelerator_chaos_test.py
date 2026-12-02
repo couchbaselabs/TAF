@@ -1553,8 +1553,14 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
 
         The name predates the Fusion devs' position (Slack, 2026-12-01) that a DCP fallback
         is always a support call and the expected reaction is a loud failure: if the CP
-        does fall back, RL3 now records it through _flag_dcp_fallback (ERROR by default,
-        AV-154062) instead of as an informational outcome.
+        does fall back (a shard never reaches a KV node — see _resolve_fleet_teardown),
+        RL3 records it through _flag_dcp_fallback (ERROR by default) instead of as an
+        informational outcome.
+
+        `fusion_lease_seconds` must match the lease the CP actually requests. Since
+        AV-139239 the CP asks for 8h on prepareRebalance, so a 1 MiB/s throttle no longer
+        outlasts the lease within a practical run: on those builds expect RL4 to fail
+        because every shard completes — that is the lease length, not a CP bug.
 
         Boundary B (phase 5, "Download Shards"), and the only fault in this file injected
         purely through configuration rather than AWS or CBS. The knob is
@@ -1745,15 +1751,13 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
             #                       finished downloading and were handed to a KV node
             # Migration is frozen, so a transferred volume stays attached to be seen.
             all_volumes = {v.get("VolumeId") for v in volumes if v.get("VolumeId")}
-            transferred = dict()
+            transferred = {}
             outcome = None
             abandoned = False
             with self._stage("Chaos RL3: fusion is abandoned once the lease expires"):
                 deadline = download_start + recovery_timeout
-                # _cluster_instance_ids() matches on the cluster-id tag, which accelerators
-                # carry too, so every accelerator ever seen has to come back out of it — an
-                # accelerator holding its own download volume is not a transfer to a KV
-                # node.
+                # Every accelerator ever seen is kept out of the KV set — see
+                # _track_shard_handoffs.
                 accel_seen = set(accel_ids_before)
                 while time.time() < deadline:
                     elapsed = time.time() - download_start
@@ -1762,29 +1766,20 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                                    f"({rebalance_task.state})")
                         break
 
-                    accel_now = {i.get("InstanceId") for i in
-                                 self._list_accelerator_instances_by_tag(log="LeaseWatch")}
-                    accel_seen |= accel_now
-                    kv_instances = self._cluster_instance_ids() - accel_seen
-                    placement = self._guest_volumes_by_instance()
-                    for inst, vols in placement.items():
-                        all_volumes.update(v for v in vols if v)
-                        if inst not in kv_instances:
-                            continue
-                        for vol in vols:
-                            if vol in transferred:
-                                continue
-                            transferred[vol] = (inst, elapsed)
-                            self.log.warning(
-                                f"Guest volume {vol} is attached to KV node {inst} at "
-                                f"{elapsed:.0f}s — that shard finished downloading and "
-                                f"was handed off")
+                    accel_now = self._track_shard_handoffs(
+                        accel_seen, all_volumes, transferred, elapsed, log="LeaseWatch")
 
                     if not accel_now and rebalance_task.state != "healthy":
-                        outcome = (f"accelerator fleet torn down after {elapsed:.0f}s with "
-                                   f"the rebalance still running — the CP abandoned the "
-                                   f"fusion path")
-                        abandoned = True
+                        # Fleet gone is also how a fusion finish looks; only a shard
+                        # that never reached a KV node makes it a fallback. A fusion
+                        # finish still fails RL4 below (no shard may complete past an
+                        # expired lease).
+                        result = self._resolve_fleet_teardown(
+                            rebalance_task, accel_seen, all_volumes, transferred,
+                            download_start, deadline, "Chaos RL3")
+                        if result is not None:
+                            kind, outcome = result
+                            abandoned = kind == "abandoned"
                         break
                     if rebalance_task.state == "healthy":
                         outcome = (f"rebalance completed after {elapsed:.0f}s "
@@ -2341,9 +2336,11 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
             elif injected:
                 with self._stage(f"{tag}3: CP reacts — recovers, falls back or fails "
                                  f"cleanly"):
-                    # 7200 by default: the CP kept the accelerators up for ~66-68 min
-                    # after S3 returned before abandoning the fusion path, so 3600
-                    # misread that as a hang.
+                    # 7200 by default. Observed (builds 34/36/39): the accelerator CLI
+                    # keeps retrying for ~23 min after S3 returns, gives up, and the
+                    # agent re-downloads the shard from scratch (~43 min at 5 MiB/s)
+                    # before handing it to a KV node — ~66-68 min in all, so 3600
+                    # misread a fusion finish as a hang.
                     recovery_timeout = int(self.input.param(
                         "s3_outage_recovery_timeout", 7200))
                     result = self._wait_for_rebalance_outcome(
@@ -2387,7 +2384,11 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
         fusion plan that cannot complete is a loud failure plus support intervention,
         not a silent fallback. A fallback that ends "healthy" is therefore not a normal
         pass. ERROR (fails the test) by default; dcp_fallback_severity=WARNING records it
-        without failing, e.g. to keep a run green while AV-154062 is open.
+        without failing.
+
+        Only call this with a verdict from _resolve_fleet_teardown: the accelerators
+        going away while the rebalance is still running is ALSO how a normal fusion
+        rebalance ends, and is not evidence of a fallback on its own.
         """
         severity = str(self.input.param("dcp_fallback_severity", "ERROR")).upper()
         if severity not in ("ERROR", "WARNING", "INFO"):
@@ -2395,21 +2396,111 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
         self._record_issue(
             f"{stage}: CP fell back from fusion",
             f"{outcome}. Per the Fusion devs a DCP fallback is always a support-call "
-            f"situation, not a normal outcome; the expected reaction is a loud failure "
-            f"(see AV-154062). Pass dcp_fallback_severity=WARNING to record this "
-            f"without failing.",
+            f"situation, not a normal outcome; the expected reaction is a loud failure. "
+            f"Pass dcp_fallback_severity=WARNING to record this without failing.",
             severity=severity)
+
+    def _track_shard_handoffs(self, accel_seen, all_volumes, handed_off, elapsed,
+                              log="HandoffWatch"):
+        """Fold the current guest-volume placement into the shard inventories.
+
+        :param accel_seen: every accelerator instance id seen so far (updated in place).
+            _cluster_instance_ids() matches on the cluster-id tag, which accelerators
+            carry too, so every accelerator ever seen has to come back out of the KV set
+            — an accelerator holding its own download volume is not a hand-off.
+        :param all_volumes: every guest volume (shard) the plan produced (updated)
+        :param handed_off: {volume_id: (kv_instance, elapsed)} for shards that finished
+            downloading and were attached to a KV node (updated)
+        :return: the accelerator instance ids up right now
+        """
+        accel_now = {i.get("InstanceId") for i in
+                     self._list_accelerator_instances_by_tag(log=log)}
+        accel_seen |= accel_now
+        kv_instances = self._cluster_instance_ids() - accel_seen
+        for inst, vols in self._guest_volumes_by_instance().items():
+            vols = {v for v in vols if v}
+            all_volumes |= vols
+            if inst not in kv_instances:
+                continue
+            for vol in sorted(vols - set(handed_off)):
+                handed_off[vol] = (inst, elapsed)
+                self.log.info(f"Guest volume {vol} is attached to KV node {inst} at "
+                              f"{elapsed:.0f}s — that shard finished downloading and "
+                              f"was handed off")
+        return accel_now
+
+    def _resolve_fleet_teardown(self, rebalance_task, accel_seen, all_volumes,
+                                handed_off, start, deadline, label):
+        """The accelerator fleet is gone and the rebalance is still running: fusion
+        finish or fallback?
+
+        Both look the same from outside at first. A normal fusion rebalance ends with
+        the download completing, the accelerators being torn down, the guest volumes
+        moving to KV nodes and THEN the rebalance completing — in builds 34/36/39 of
+        the S3 lease test the KV mounts came ~10s after the fleet disappeared and the
+        rebalance went healthy ~1.5 min later, which the old "fleet gone = abandoned"
+        check misread as a DCP fallback. The difference is whether every shard's guest
+        volume reaches a KV node. Migration is frozen in these tests, so a handed-off
+        volume stays attached long enough to be seen.
+
+        Waits up to `fleet_teardown_grace_secs` (default 900) for the missing shards to
+        show up on KV nodes; once all of them have, waits (up to `deadline`) for the
+        rebalance to finish hydrating.
+
+        :return: (kind, description), kind one of "completed", "failed", "abandoned";
+            None if `deadline` passed with every shard on a KV node and the rebalance
+            still running (the caller treats it as a hang).
+        """
+        grace = int(self.input.param("fleet_teardown_grace_secs", 900))
+        torn_down_at = time.time() - start
+        grace_deadline = time.time() + grace
+        self.log.info(f"[{label}] accelerator fleet gone at {torn_down_at:.0f}s with the "
+                      f"rebalance still running; checking whether every shard reached a "
+                      f"KV node (fusion finish) or not (fallback)")
+        while True:
+            elapsed = time.time() - start
+            self._track_shard_handoffs(accel_seen, all_volumes, handed_off, elapsed,
+                                       log=f"{label}Teardown")
+            missing = sorted(all_volumes - set(handed_off))
+            shards = (f"{len(all_volumes) - len(missing)} of {len(all_volumes)} shard "
+                      f"volume(s) reached a KV node")
+            if rebalance_task.state in self._FAILED_STATES:
+                return ("failed", f"clean failure after {elapsed:.0f}s "
+                                  f"({rebalance_task.state}); {shards}")
+            if rebalance_task.state == "healthy":
+                if all_volumes and not missing:
+                    return ("completed",
+                            f"completed on the fusion path: {shards}, accelerators torn "
+                            f"down at {torn_down_at:.0f}s, rebalance completed at "
+                            f"{elapsed:.0f}s")
+                return ("abandoned",
+                        f"accelerator fleet torn down at {torn_down_at:.0f}s and the "
+                        f"rebalance completed at {elapsed:.0f}s, but only {shards} "
+                        f"(never handed off: {missing or 'no shard volume was ever seen'})"
+                        f" — the CP abandoned the fusion path and the data moved over DCP")
+            now = time.time()
+            if (missing or not all_volumes) and now >= grace_deadline:
+                return ("abandoned",
+                        f"accelerator fleet torn down at {torn_down_at:.0f}s and {grace}s "
+                        f"later only {shards} (never handed off: "
+                        f"{missing or 'no shard volume was ever seen'}) with the rebalance "
+                        f"still running — the CP abandoned the fusion path")
+            if now >= deadline or self._budget_exhausted(f"{label} teardown watch"):
+                return None
+            time.sleep(15)
 
     def _wait_for_rebalance_outcome(self, rebalance_task, timeout, label):
         """Poll for the first terminal-ish outcome.
 
         :return: (kind, description) with kind one of "failed", "completed",
-            "abandoned" (accelerators torn down while the rebalance is still running,
-            i.e. the CP gave up on the fusion path), or None if nothing happened within
-            `timeout` (self._hung is set).
+            "abandoned" (the accelerators went away and at least one shard never
+            reached a KV node, i.e. the CP gave up on the fusion path — see
+            _resolve_fleet_teardown), or None if nothing happened within `timeout`
+            (self._hung is set).
         """
         deadline = time.time() + timeout
         start = time.time()
+        accel_seen, all_volumes, handed_off = set(), set(), {}
         while time.time() < deadline:
             elapsed = time.time() - start
             if rebalance_task.state in self._FAILED_STATES:
@@ -2417,11 +2508,15 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                         f"clean failure after {elapsed:.0f}s ({rebalance_task.state})")
             if rebalance_task.state == "healthy":
                 return ("completed", f"rebalance completed after {elapsed:.0f}s")
-            accel = self._list_accelerator_instances_by_tag(log=f"{label}Outcome")
+            accel = self._track_shard_handoffs(accel_seen, all_volumes, handed_off,
+                                               elapsed, log=f"{label}Outcome")
             if not accel:
-                return ("abandoned",
-                        f"accelerator fleet torn down after {elapsed:.0f}s with the "
-                        f"rebalance still running — the CP abandoned the fusion path")
+                result = self._resolve_fleet_teardown(
+                    rebalance_task, accel_seen, all_volumes, handed_off, start,
+                    deadline, label)
+                if result is not None:
+                    return result
+                break
             if self._budget_exhausted(f"{label} outcome watch"):
                 break
             time.sleep(60)
@@ -2491,13 +2586,22 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
         Recovery (the plan is still usable) and a clean failure are accepted. A DCP
         fallback is NOT a normal pass: the Fusion devs treat any fallback as a support-call
         situation and expect a loud failure instead, so it is recorded through
-        _flag_dcp_fallback (ERROR by default, see AV-154062). Also not accepted: the CP
-        sitting forever on a plan it cannot finish (no outcome within
-        `s3_outage_recovery_timeout`), leftover accelerators / ASGs / guest volumes, or
-        unreadable data afterwards.
+        _flag_dcp_fallback (ERROR by default). A fallback means a shard's guest volume
+        never reached a KV node; the accelerators going away is not enough on its own —
+        see _resolve_fleet_teardown. Also not accepted: the CP sitting forever on a plan
+        it cannot finish (no outcome within `s3_outage_recovery_timeout`), leftover
+        accelerators / ASGs / guest volumes, or unreadable data afterwards.
+
+        `fusion_lease_seconds` is this test's assumption, not something it sets or
+        reads: the CP chooses the lease and sends it on prepareRebalance. Since
+        AV-139239 (couchbase-cloud `defaultFusionSnapshotLifetimeSec`) the CP asks for
+        8h, so on those builds the 70-minute outage does NOT outlast the lease and this
+        runs as a long-outage test. Observed there (builds 34/36/39): the accelerator CLI
+        gives up ~23 min after S3 returns, the agent re-downloads the shard from scratch,
+        and the rebalance completes on the fusion path.
 
         The conf sizes s3_disrupt_duration_minutes to lease + 10 minutes; the guard below
-        refuses to run a window that could not outlast the lease.
+        refuses to run a window that could not outlast the assumed lease.
         """
         lease_secs = int(self.input.param("fusion_lease_seconds", 3600))
         minutes = int(self.input.param("s3_disrupt_duration_minutes",
