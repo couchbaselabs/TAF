@@ -34,6 +34,10 @@ ABORT_CLIENT_CONFIG = Config(connect_timeout=2, read_timeout=3,
                              retries={"max_attempts": 1})
 
 FLEET_TAG_KEY = "taf-docloader-fleet"
+# On the ASG of a launch-template fleet: the CIDRs it opened on the shared SG.
+# Fleets from the same host share one ingress rule, so teardown revokes it
+# only when no other live fleet carries the same value.
+INGRESS_TAG_KEY = "taf-docloader-fleet-ingress"
 # Value of FLEET_TAG_KEY on resources shared across runs (baked AMI, named
 # launch template and its security group) - per-run resources carry run_id.
 BAKED_AMI_TAG_VALUE = "ami"
@@ -145,6 +149,8 @@ class DocLoaderFleet(object):
         # AMIs report the SERVER_NAME from their /etc/docloader/env.
         self.server_name = self.run_id
         self.ingress_rule_ids = list()
+        # CIDRs opened on the launch template's shared SG (template mode)
+        self.ingress_shared_cidrs = None
         # (LaunchTemplateId|LaunchTemplateName key, version) created per run
         self.lt_run_version = None
         self.ingress_sg_id = None
@@ -431,6 +437,8 @@ class DocLoaderFleet(object):
             raise Exception("Launch template %s has no security group"
                             % self.launch_template)
         cidrs = self._ingress_cidrs()
+        self.ingress_sg_id = sg_ids[0]
+        self.ingress_shared_cidrs = cidrs
         try:
             rules = self.ec2.authorize_security_group_ingress(
                 GroupId=sg_ids[0], IpPermissions=[{
@@ -439,12 +447,15 @@ class DocLoaderFleet(object):
                     "IpRanges": [{"CidrIp": cidr, "Description": self.run_id}
                                  for cidr in cidrs]}])["SecurityGroupRules"]
             self.ingress_rule_ids = [r["SecurityGroupRuleId"] for r in rules]
-            self.ingress_sg_id = sg_ids[0]
         except ClientError as e:
-            # Another run from this host already opened it; that run owns
-            # (and will revoke) the rule.
+            # Another fleet from this host already opened it. Share the rule:
+            # whichever fleet tears down last revokes it (_revoke_shared_ingress).
             if "InvalidPermission.Duplicate" not in str(e):
                 raise
+            self.ingress_rule_ids = self._existing_ingress_rule_ids(
+                sg_ids[0], cidrs)
+            self.log.info(f"SG {sg_ids[0]} already open to {cidrs} "
+                          f"(rules {self.ingress_rule_ids}); sharing it")
         # The baked AMI starts its own set of JVMs; a per-run version of the
         # template carries user-data that reshapes them to this run's JVM
         # count/heap and stamps the run id as the /check-online name.
@@ -467,11 +478,29 @@ class DocLoaderFleet(object):
                          self.jvms_per_instance, self.ports, sg_ids[0], cidrs))
         return {key: self.launch_template, "Version": str(new_version)}
 
+    def _existing_ingress_rule_ids(self, sg_id, cidrs):
+        rules = self.ec2.describe_security_group_rules(Filters=[
+            {"Name": "group-id", "Values": [sg_id]}])["SecurityGroupRules"]
+        return [r["SecurityGroupRuleId"] for r in rules
+                if not r["IsEgress"] and r.get("IpProtocol") == "tcp"
+                and r.get("FromPort") == self.ports[0]
+                and r.get("ToPort") == self.ports[-1]
+                and r.get("CidrIpv4") in cidrs]
+
+    def _ingress_tag_value(self):
+        return ",".join(sorted(self.ingress_shared_cidrs))
+
     def _create_asg(self, subnets, lt_spec):
         if self.aborted:
             raise Exception("DocLoader fleet %s aborted before its ASG was "
                             "created" % self.run_id)
         self.asg_name = self.run_id
+        tags = [dict(tag, PropagateAtLaunch=True)
+                for tag in self._tags(self.run_id)]
+        if self.ingress_shared_cidrs:
+            tags.append({"Key": INGRESS_TAG_KEY,
+                         "Value": self._ingress_tag_value(),
+                         "PropagateAtLaunch": False})
         self.asg.create_auto_scaling_group(
             AutoScalingGroupName=self.asg_name,
             LaunchTemplate=lt_spec,
@@ -479,8 +508,7 @@ class DocLoaderFleet(object):
             DesiredCapacity=self.size,
             VPCZoneIdentifier=",".join(subnets),
             HealthCheckType="EC2",
-            Tags=[dict(tag, PropagateAtLaunch=True)
-                  for tag in self._tags(self.run_id)])
+            Tags=tags)
         if self.aborted:
             # abort_teardown() ran while the create call was in flight and
             # found no ASG name yet
@@ -557,9 +585,7 @@ class DocLoaderFleet(object):
                          AutoScalingGroupName=self.asg_name, ForceDelete=True)
             self._wait_for_asg_deleted()
         if self.ingress_rule_ids:
-            self._ignore(self.ec2.revoke_security_group_ingress,
-                         GroupId=self.ingress_sg_id,
-                         SecurityGroupRuleIds=self.ingress_rule_ids)
+            self._revoke_shared_ingress()
         if self.lt_run_version:
             key, version = self.lt_run_version
             self._ignore(self.ec2.delete_launch_template_versions,
@@ -608,10 +634,10 @@ class DocLoaderFleet(object):
                           dict(AutoScalingGroupName=self.asg_name,
                                ForceDelete=True)))
         if self.ingress_rule_ids:
+            # After the ASG delete, so this fleet no longer counts as live
             steps.append(("revoke ingress %s" % self.ingress_rule_ids,
-                          ec2.revoke_security_group_ingress,
-                          dict(GroupId=self.ingress_sg_id,
-                               SecurityGroupRuleIds=self.ingress_rule_ids)))
+                          self._revoke_shared_ingress,
+                          dict(asg_client=asg, ec2_client=ec2)))
         if self.lt_run_version:
             key, version = self.lt_run_version
             steps.append(("delete launch template version %s"
@@ -632,6 +658,51 @@ class DocLoaderFleet(object):
             % (self.run_id, self.asg_name or "(not created yet)",
                "; left behind (tagged %s=%s): %s"
                % (FLEET_TAG_KEY, self.run_id, leftovers) if leftovers else ""))
+
+    def _revoke_shared_ingress(self, asg_client=None, ec2_client=None):
+        """Revoke the SG rule unless another live fleet still uses it.
+
+        Every fleet from the same host shares one rule. Revoking it while
+        another fleet is still loading cuts that fleet off (fusion_volume_subhra
+        #40 lost its loader when an aborted #38 tore down). If the other-fleet
+        check itself fails, keep the rule: a leaked /32 rule is harmless, a
+        revoked one breaks a running test. abort_teardown() passes its
+        fail-fast clients."""
+        asg_client = asg_client or self.asg
+        ec2_client = ec2_client or self.ec2
+        try:
+            others = self._other_fleets_sharing_ingress(asg_client)
+        except Exception as e:
+            self.log.warning(f"Could not check for other fleets sharing SG "
+                             f"{self.ingress_sg_id} rule {self.ingress_rule_ids}; "
+                             f"leaving it in place: {e}")
+            return
+        if others:
+            self.log.info(f"Leaving SG {self.ingress_sg_id} rule "
+                          f"{self.ingress_rule_ids} for fleet(s) still using "
+                          f"it: {others}")
+            return
+        self._ignore(ec2_client.revoke_security_group_ingress,
+                     GroupId=self.ingress_sg_id,
+                     SecurityGroupRuleIds=self.ingress_rule_ids)
+
+    def _other_fleets_sharing_ingress(self, asg_client):
+        """Names of live fleet ASGs, other than this one, that opened the same
+        CIDRs. A fleet ASG without the ingress tag (older code) counts too."""
+        wanted = self._ingress_tag_value()
+        others = []
+        paginator = asg_client.get_paginator("describe_auto_scaling_groups")
+        for page in paginator.paginate(Filters=[
+                {"Name": "tag-key", "Values": [FLEET_TAG_KEY]}]):
+            for group in page["AutoScalingGroups"]:
+                name = group["AutoScalingGroupName"]
+                if name == self.asg_name or group.get("Status"):
+                    # Status is only set while the group is being deleted
+                    continue
+                tags = {t["Key"]: t["Value"] for t in group.get("Tags", [])}
+                if tags.get(INGRESS_TAG_KEY, wanted) == wanted:
+                    others.append(name)
+        return others
 
     def _wait_for_asg_deleted(self, timeout=900):
         end_time = time.time() + timeout
