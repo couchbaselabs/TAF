@@ -200,7 +200,8 @@ class CbContBk(CbCmdBase):
 
     def restore(self, archive_path, repo_name,
                 location, temp_dir, cluster_host=None, threads=8, timestamp=None,
-                include_data=None, map_data=None, obj_staging_dir=None):
+                include_data=None, map_data=None, obj_staging_dir=None,
+                skip_activity_validation=False):
         """
         Restores a continuous backup to a specified point in time.
         :param archive_path: Path to the traditional backup location
@@ -215,16 +216,21 @@ class CbContBk(CbCmdBase):
         :param cluster_host: Cluster address (e.g., "localhost:8091")
         :param threads: Number of threads to use for the restore (default: 8)
         :param timestamp: Timestamp in UTC for the point-in-time recovery.
-                          If not provided, defaults to "end" (restores up to
-                          the latest data cbcontbk has backed up).
-                          cbcontbk rejects a restore whose target timestamp
-                          is not contained within the backup, so callers
-                          must not pass the current cluster time as a stand-in
-                          for "latest" -- use "end" for that instead.
+                          Defaults to "end": the backup end, which since
+                          8.5.0-1525 is the end of the last closed activity
+                          interval (`info` range.end). cbcontbk rejects a
+                          target past that end, so wait for range.end to
+                          cover a target before restoring to it
+                          (ContinuousBackupUtil.wait_for_activity_end).
         :param include_data: Specific collection to include
         :param map_data: Mapping for the data restore
         :param obj_staging_dir: Object staging dir, appended as
                                 --obj-staging-dir
+        :param skip_activity_validation: Append --skip-activity-validation
+                          (8.5.0-1525+): restore to the newest max CAS with no
+                          activity-interval or missing-vBucket checks, the
+                          pre-1525 behaviour. Only for tests of that flag:
+                          using it elsewhere hides the validation.
         """
         if cluster_host is None:
             if CbServer.use_https:
@@ -245,6 +251,8 @@ class CbContBk(CbCmdBase):
             cmd += f" --include-data {include_data}"
         if map_data:
             cmd += f" --map-data {map_data}"
+        if skip_activity_validation:
+            cmd += " --skip-activity-validation"
 
         cmd += self.cli_flags
 
@@ -265,17 +273,13 @@ class CbContBk(CbCmdBase):
 
     def info(self, location):
         """
-        Returns cbcontbk's own authoritative view of what has been captured
-        at `location`, as {bucket_name: bucket_info_dict}, where
-        bucket_info_dict["range"]["end"] (ISO-8601) is how far the
-        continuous log actually extends for that bucket.
+        cbcontbk's view of `location` as {bucket_name: bucket_info_dict}.
 
-        This is real bookkeeping from cbcontbk itself, not an inference
-        from the log store's own object timestamps -- the latter can
-        plateau for minutes while cbcontbk is still catching up (confirmed
-        against a real CI failure: object uploads went quiet for 45s+ while
-        cbcontbk's own `info` showed the log was still ~8 minutes from
-        actually catching up).
+        bucket_info_dict["range"]["end"] (ISO-8601) is the backup end: what a
+        "-T end" restore reaches. Since 8.5.0-1525 it is the end of the last
+        closed activity interval, so it steps forward every interval + 2 min
+        even without writes. 1525+ also reports "vbuckets" and
+        "missing_vbuckets"; a restore fails while missing_vbuckets > 0.
 
         Returns None if the command fails or the output isn't valid JSON.
         """

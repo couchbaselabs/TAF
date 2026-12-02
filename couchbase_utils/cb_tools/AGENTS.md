@@ -46,7 +46,9 @@ backup_mgr.restore(archive_dir, repo_name, cluster_host)
 
 ## CbContBk
 
-- Continuous backup (PITR) restore + log collection via cbcontbk CLI. Covers `restore`, `collect_logs`, `get_cluster_timestamp`.
+- Continuous backup (PITR) restore + log collection via cbcontbk CLI. Covers `restore`, `info`, `collect_logs`, `get_cluster_timestamp`.
+- `restore(timestamp=None)` means `-T end` (`everything` is rejected on 8.5.0-1525+). `skip_activity_validation=True` appends `--skip-activity-validation`; use it only to test that flag.
+- `info()` `range.end` is the end of the last closed activity interval (1525+): it advances every interval + 2 min even when idle. Wait on it with `ContinuousBackupUtil.wait_for_activity_end`, not on it settling.
 - Same `cloud_provider` injection pattern as `CbBackupMgr`: `restore()`/`collect_logs()` append `cloud_provider.get_cbconbk_flags(self.shellConn)` plus optional per-call `obj_staging_dir` (added only when both provider + `obj_staging_dir` given).
 
 ```python
