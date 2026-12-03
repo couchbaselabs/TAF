@@ -473,7 +473,7 @@ class APIBase(CouchbaseBaseTest):
 
         # Submit API call tasks to the executor
         for i in range(len(api_key_list) * len(apis_to_call)):
-            batches = num_of_calls_per_api / batch_size
+            batches = num_of_calls_per_api // batch_size
             last_batch = num_of_calls_per_api % batch_size
             for batch in range(batches):
                 threads.append(threading.Thread(

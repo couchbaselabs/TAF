@@ -1,10 +1,10 @@
 import os
+import re
 import shutil
 import socket
 import stat
 import time
 from subprocess import PIPE, Popen
-from typing import re
 
 from shell_util.remote_machine import RemoteMachineProcess
 from testconstants import NR_INSTALL_LOCATION_FILE
@@ -663,7 +663,7 @@ class CommonShellAPIs(object):
             f.close()
         if not(queries == ""):
             if source:
-                main_command = main_command + " -s=\"\SOURCE " + filename + '"'
+                main_command = main_command + " -s=\"\\SOURCE " + filename + '"'
             else:
                 main_command = main_command + " -f=" + filename
 
@@ -703,7 +703,7 @@ class CommonShellAPIs(object):
         elif not(queries == ""):
             os.remove(filename)
 
-        output = re.sub('\s+', '', output)
+        output = re.sub(r'\s+', '', output)
         return output
 
     def execute_command(self, command, info=None, debug=True,
@@ -882,11 +882,11 @@ class CommonShellAPIs(object):
             return o
 
     def get_ip_address(self):
-        ip_type = "inet \K[\d.]"
+        ip_type = r"inet \K[\d.]"
         ipv6_server = False
         if "ip6" in self.ip or self.ip.startswith("["):
             ipv6_server = True
-            ip_type = "inet6 \K[0-9a-zA-Z:]"
+            ip_type = r"inet6 \K[0-9a-zA-Z:]"
         cmd = "ifconfig | grep -Po '{0}+'".format(ip_type)
         o, r = self.execute_command_raw(cmd)
         if ipv6_server:

@@ -437,7 +437,7 @@ class SubdocXattrSdkTest(SubdocBaseTest):
                 self.log.error("xattr %s value: %s" % (key, rv[key]))
                 self.fail("key shouldn't start from " + ch)
             except Exception as e:
-                self.assertEquals("Operational Error", e.message)
+                self.assertEqual("Operational Error", e.message)
 
     def test_key_inside_characters_negative(self):
         self.__upsert_document_and_validate("update", {})
@@ -479,7 +479,7 @@ class SubdocXattrSdkTest(SubdocBaseTest):
             rv = self.client.collection.lookup_in(key,
                                                   SD.get(key, xattr=True))
             self.assertTrue(rv.exists(key))
-            self.assertEquals(key, rv[key])
+            self.assertEqual(key, rv[key])
 
     def test_deep_nested(self):
         self.__upsert_document_and_validate("update", {})
@@ -491,7 +491,7 @@ class SubdocXattrSdkTest(SubdocBaseTest):
         rv = self.client.collection.lookup_in(key, SD.get(key, xattr=True))
         self.log.info("xattr %s exists? %s" % (key, rv.exists(key)))
         self.log.info("xattr %s value: %s" % (key, rv[key]))
-        self.assertEquals(key, rv[key])
+        self.assertEqual(key, rv[key])
 
     def test_delete_doc_with_xattr(self):
         self.__upsert_document_and_validate("update", {})
@@ -538,7 +538,7 @@ class SubdocXattrSdkTest(SubdocBaseTest):
                              xattr=True, create_parents=True),
                 _access_deleted=True)
         except CouchbaseError as e:
-            self.assertEquals("couldn't parse arguments", e.message)
+            self.assertEqual("couldn't parse arguments", e.message)
 
     def test_delete_doc_without_xattr(self):
         k = 'xattrs'
@@ -556,14 +556,14 @@ class SubdocXattrSdkTest(SubdocBaseTest):
         # trying get before delete
         rv = self.client.collection.get(k)
         self.assertTrue(rv.success)
-        self.assertEquals({u'my_attr': u'value'}, rv.value)
-        self.assertEquals(0, rv.rc)
+        self.assertEqual({u'my_attr': u'value'}, rv.value)
+        self.assertEqual(0, rv.rc)
         self.assertTrue(rv.cas != 0)
         self.assertTrue(rv.flags != 0)
 
         # delete
         body = self.client.delete(k)
-        self.assertEquals(None, body.value)
+        self.assertEqual(None, body.value)
 
         # trying get after delete
         try:
@@ -777,7 +777,7 @@ class SubdocXattrSdkTest(SubdocBaseTest):
 
         rv = self.client.collection.lookup_in(k, SD.get('my', xattr=True))
         self.assertTrue(rv.exists('my'))
-        self.assertEquals({}, rv['my'])
+        self.assertEqual({}, rv['my'])
 
     def test_delete_xattr_key_from_parent(self):
         k = 'xattrs'
@@ -837,7 +837,7 @@ class SubdocXattrSdkTest(SubdocBaseTest):
         self.assertTrue(rv.success)
 
         body = self.client.collection.get(k)
-        self.assertEquals(None, body.value)
+        self.assertEqual(None, body.value)
 
         rv = self.client.collection.lookup_in(k, SD.get('my_attr', xattr=True))
         self.assertTrue(rv.exists('my_attr'))
@@ -1090,9 +1090,9 @@ class SubdocXattrSdkTest(SubdocBaseTest):
         try:
             self.client.collection.mutate_in(k, SD.upsert('my', '${Mutation.CAS}', _expand_macros=False))
         except Exception as e:
-            self.assertEquals(e.all_results['xattrs'].errstr,
+            self.assertEqual(e.all_results['xattrs'].errstr,
                               'Could not execute one or more multi lookups or mutations')
-            self.assertEquals(e.rc, 64)
+            self.assertEqual(e.rc, 64)
 
         rv1 = self.client.collection.get(k)
         self.assertTrue(rv1.success)
@@ -1110,9 +1110,9 @@ class SubdocXattrSdkTest(SubdocBaseTest):
         try:
             self.client.collection.lookup_in(k, SD.exists('$document', xattr=False))
         except Exception as e:
-            self.assertEquals(e.all_results['xattrs'].errstr,
+            self.assertEqual(e.all_results['xattrs'].errstr,
                               'Could not execute one or more multi lookups or mutations')
-            self.assertEquals(e.rc, 64)
+            self.assertEqual(e.rc, 64)
         else:
             self.fail("was able to lookup_in $document with xattr=False")
 
