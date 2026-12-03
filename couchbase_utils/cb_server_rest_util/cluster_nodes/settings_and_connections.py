@@ -193,6 +193,8 @@ class SettingsAndConnectionsAPI(CBRestConnection):
                                         fusion_sync_rate_limit=None, fusion_migration_rate_limit=None,
                                         fusion_max_pending_upload_bytes=None,
                                         fusion_max_pending_upload_bytes_lwm_percentage=None,
+                                        fusion_num_uploader_threads=None,
+                                        fusion_num_migrator_threads=None,
                                         subdoc_multi_max_paths=None,
                                         subdoc_offload_size_threshold=None,
                                         subdoc_offload_paths_threshold=None,
@@ -232,6 +234,10 @@ class SettingsAndConnectionsAPI(CBRestConnection):
             params["fusion_max_pending_upload_bytes"] = fusion_max_pending_upload_bytes
         if fusion_max_pending_upload_bytes_lwm_percentage is not None:
             params["fusion_max_pending_upload_bytes_lwm_percentage"] = fusion_max_pending_upload_bytes_lwm_percentage
+        if fusion_num_uploader_threads is not None:
+            params["fusion_num_uploader_threads"] = fusion_num_uploader_threads
+        if fusion_num_migrator_threads is not None:
+            params["fusion_num_migrator_threads"] = fusion_num_migrator_threads
         if subdoc_multi_max_paths is not None:
             params["subdoc_multi_max_paths"] = subdoc_multi_max_paths
         if subdoc_offload_size_threshold is not None:

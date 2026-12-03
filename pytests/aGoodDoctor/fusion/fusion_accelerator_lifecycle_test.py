@@ -125,8 +125,10 @@ class FusionAcceleratorLifecycleTest(_FusionTestBase):
         self._restore_fusion_config()
         # Restore the original topology on the shared cluster. A swap changes compute
         # without changing the count, so check both; one rebalance_config call fixes both.
-        needs_restore = (self.num_nodes["data"] != self.initial_kv_nodes) or \
-            (self.compute["data"] != self.initial_kv_compute)
+        # setUp can fail (e.g. cluster deploy rejected) before these are recorded.
+        needs_restore = hasattr(self, "initial_kv_nodes") and (
+            (self.num_nodes["data"] != self.initial_kv_nodes) or
+            (self.compute["data"] != self.initial_kv_compute))
         if needs_restore:
             delta = self.initial_kv_nodes - self.num_nodes["data"]
             self.compute["data"] = self.initial_kv_compute
@@ -160,12 +162,13 @@ class FusionAcceleratorLifecycleTest(_FusionTestBase):
                 self.log.error(
                     f"Failed to reset topology to {self.initial_kv_nodes} nodes / "
                     f"{self.initial_kv_compute} compute: {e}")
-        for bucket in list(self.cluster.buckets):
-            try:
-                self._delete_bucket_with_s3_cleanup(bucket)
-            except Exception:
-                pass
-        self.cluster.buckets = []
+        if hasattr(self, "cluster"):
+            for bucket in list(self.cluster.buckets):
+                try:
+                    self._delete_bucket_with_s3_cleanup(bucket)
+                except Exception:
+                    pass
+            self.cluster.buckets = []
         super().tearDown()
 
     # ------------------------------------------------------------------
