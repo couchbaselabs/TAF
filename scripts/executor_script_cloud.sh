@@ -11,6 +11,12 @@ cleanup_dir_before_exit() {
   rm -rf .git b build conf pytests DocLoader lib couchbase_utils test_infra_runner
 }
 
+print_cluster_info() {
+  # cluster_info carries the Capella password and keys. Mask them, since
+  # the build console is readable by everyone with Jenkins access.
+  echo "$cluster_info" | sed -E 's/"(capella_pwd|override_token|override_key|access_key|secret_key)": "[^"]*"/"\1": "****"/g'
+}
+
 setup_test_infra_repo_for_installation() {
   git clone https://${GITHUB_USER}:${GITHUB_TOKEN}@github.com/couchbaselabs/test_infra_runner --depth 1
   cd test_infra_runner/
@@ -83,11 +89,11 @@ pyenv local $PYENV_VERSION
 # Install requirements for pip
 # python -m pip install -r requirements.txt
 
-# Export JAVA_HOME for delta_spark dependencies to work
-tem_java_home=`update-alternatives --list java | grep 'java-8' | sed  's|/bin/java||g'`
-export JAVA_HOME=`echo $tem_java_home | sed  's|/jre||g'`
+# Leave JAVA_HOME unset so Spark (spark-class) and mvn use the slave's
+# default java, same as executor_script.sh. Spark 4.1 (pyspark on
+# Python 3.14) needs Java 17+.
 export MAVEN_OPTS=""
-echo "JAVA_HOME is $JAVA_HOME"
+echo "Default java: $(java -version 2>&1 | head -1)"
 # Fetch rerun job to run
 echo "" > rerun_props_file
 if [ ${fresh_run} == false ]; then
@@ -127,7 +133,7 @@ if [ "$server_type" = "SERVERLESS_COLUMNAR" ]; then
   cluster_info="{\"pod\": \"$capella_api_url\", \"tenant_id\": \"$tenant_id\", \"capella_user\": \"$capella_user\", \"capella_pwd\": \"$capella_password\", \"region\": \"$capella_region\", \"project\": \"$project_id\", \"override_token\": \"$override_token\", \"columnar_image\": \"$cbs_image\", \"columnar_image_hash\": \"$columnar_image_hash\", \"override_key\": \"$override_key\"}"
   #echo python signup_user.py -e ${capella_email_prefix} -a $capella_api_url -x $capella_signup_token -r $capella_region
   #cluster_info=`python signup_user.py -e ${capella_email_prefix} -a $capella_api_url -x $capella_signup_token -r $capella_region`
-  echo $cluster_info
+  print_cluster_info
   servers="None"
 fi
 
@@ -155,14 +161,14 @@ if [ "$server_type" = "PROVISIONED_ONCLOUD" ]; then
   if [ -n "$override_token" ]; then
     cluster_info=`echo $cluster_info | sed s/}/,\ \"override_token\":\ \"$override_token\"}/`
   fi
-  echo $cluster_info
+  print_cluster_info
   servers="None"
 fi
 
 # For Capella, signup new user to be use for this test execution
 if [ "$server_type" = "SERVERLESS_ONCLOUD" ]; then
 #if [ "$server_type" = "SERVERLESS_ONCLOUD" -o "$server_type" = "PROVISIONED_ONCLOUD" ]; then - commented by Shaazin
-  echo python signup_user.py -e ${capella_email_prefix} -a $capella_api_url -x $capella_signup_token -r $capella_region
+  echo python signup_user.py -e ${capella_email_prefix} -a $capella_api_url -x '****' -r $capella_region
   cluster_info=`python signup_user.py -e ${capella_email_prefix} -a $capella_api_url -x $capella_signup_token -r $capella_region`
   if [ -n "$capella_dataplane_id" ]; then
     cluster_info=`echo $cluster_info | sed s/}/,\ \"dataplane_id\":\ \"$capella_dataplane_id\"}/`
@@ -176,7 +182,7 @@ if [ "$server_type" = "SERVERLESS_ONCLOUD" ]; then
   if [ -n "$secret_key" ]; then
     cluster_info=`echo $cluster_info | sed s/}/,\ \"secret_key\":\ \"$secret_key\"}/`
   fi
-  echo $cluster_info
+  print_cluster_info
   servers="None"
 fi
 
@@ -346,7 +352,6 @@ if [ "$?" -eq 0 ]; then
   sed -i 's/pod\:api/pod:cloudapi/g' $WORKSPACE/testexec.$$.ini
 
   pyenv local $PYENV_VERSION
-  cat 3.10.14/testexec.$$.ini
 
   echo "Building Java doc-loader using mvn"
   mkdir -p logs
