@@ -7,7 +7,7 @@ import traceback
 import random
 import yaml
 from datetime import datetime
-from imp import reload
+from importlib import reload
 
 import global_vars
 import cb_constants

@@ -652,7 +652,7 @@ class basic_ops(ClusterSetup):
         shell = RemoteMachineShellConnection(self.cluster.master)
         for command in cmd:
             output, error = shell.execute_command(command)
-            self.assertNotEquals("API is accessible from localhost only",
+            self.assertNotEqual("API is accessible from localhost only",
                                  output[0])
 
         # Disable allow_nonlocal_eval
@@ -679,10 +679,10 @@ class basic_ops(ClusterSetup):
         for command in cmd:
             output, error = shell.execute_command(command)
             if self.disable_diag_eval_on_non_local_host:
-                self.assertEquals("API is accessible from localhost only",
+                self.assertEqual("API is accessible from localhost only",
                                   output[0])
             else:
-                self.assertNotEquals("API is accessible from localhost only",
+                self.assertNotEqual("API is accessible from localhost only",
                                      output[0])
 
     def test_bucket_ops_with_bucket_reader_user(self):
@@ -2217,10 +2217,10 @@ class basic_ops(ClusterSetup):
                            self.cluster.master.rest_password)
         mc.bucket_select('default')
         stats = mc.stats()
-        self.assertEquals(stats['ep_compression_mode'], value)
-        self.assertEquals(int(stats['ep_item_compressor_num_compressed']),
+        self.assertEqual(stats['ep_compression_mode'], value)
+        self.assertEqual(int(stats['ep_item_compressor_num_compressed']),
                           items)
-        self.assertNotEquals(int(stats['vb_active_itm_memory']),
+        self.assertNotEqual(int(stats['vb_active_itm_memory']),
                              int(stats['vb_active_itm_memory_uncompressed']))
 
     def test_compression_active_and_off(self):

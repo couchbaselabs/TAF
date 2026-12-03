@@ -324,7 +324,7 @@ class CBASBucketOperations(CBASBaseTest):
 
     def test_delete_kv_collection_before_dataset_disconnect(self):
         datasets = self.cbas_util.list_all_dataset_objs()
-        ds_to_be_deleted = random.sample(datasets, len(datasets)/2)
+        ds_to_be_deleted = random.sample(datasets, len(datasets)//2)
         for ds in ds_to_be_deleted:
             if not self.bucket_util.drop_collection(
                     self.cluster.master, ds.kv_bucket,
@@ -343,7 +343,7 @@ class CBASBucketOperations(CBASBaseTest):
             self):
         self.connect_disconnect_all_local_links(disconnect=True)
         datasets = self.cbas_util.list_all_dataset_objs()
-        ds_to_be_deleted = random.sample(datasets, len(datasets) / 2)
+        ds_to_be_deleted = random.sample(datasets, len(datasets) // 2)
         for ds in ds_to_be_deleted:
             if not self.bucket_util.drop_collection(
                     self.cluster.master, ds.kv_bucket,

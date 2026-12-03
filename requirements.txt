@@ -1,20 +1,38 @@
+# Python 3.14 only (validated on 3.14.10). Changes vs the Python 3.10 requirements.txt:
+#   - couchbase 4.4.0 -> 4.6.4: first release line with cp314 wheels. Without it, pip compiles
+#     4.4.0 from C++ source on the slave.
+#   - pandas 2.2.3 -> 2.3.3: 2.2.3 has no cp314 wheel; built from source on 3.14 it segfaults
+#     in pd.to_datetime().
+#   - pyspark 3.5.3 -> 4.1.4, delta-spark 3.2.1 -> 4.4.1: pyspark 3.5.x cannot serialize Python
+#     functions on 3.14 (createDataFrame / rdd.map fail with PicklingError). Spark 4.1 needs:
+#       * Java 17 for the Spark JVM (default java or JAVA_HOME)
+#       * PYSPARK_PYTHON set to the test interpreter
+#       * Spark-4.1 jar coordinates in TAF: hadoop-aws 3.4.2 in delta_lake_util (the 3.3.4 jars
+#         fail on Spark 4.1)
+#   - futures removed: Python 2 backport of concurrent.futures (stdlib on Python 3)
 beautifulsoup4
 paramiko
 requests
 PyYAML
 six
-futures
 certifi==2023.5.7
-couchbase==4.4.0
+couchbase==4.6.4
 boto3
 confluent-kafka
 urllib3
 setuptools
 pytz
-delta-spark==3.2.1
-pyspark==3.5.3
+delta-spark==4.4.1
+pyspark==4.1.4
 google-cloud-storage
 deepdiff
-pandas==2.2.3
+pandas==2.3.3
 protobuf
 azure-core
+# Needed by test_infra_runner (server install via scripts/new_install.py and
+# populateIni.py), which the executor scripts run with the same pyenv
+# interpreter. Listed here so one `pip install -r requirements.txt` sets up
+# a slave for both TAF and the installer.
+decorator
+python-jenkins
+dnspython

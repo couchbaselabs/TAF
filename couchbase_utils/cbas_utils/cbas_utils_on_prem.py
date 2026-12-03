@@ -236,7 +236,7 @@ class BaseUtil(object):
                 generated_name = ".".join(name_key for i in range(
                     name_cardinality))
             else:
-                max_name_len = max_length / name_cardinality
+                max_name_len = max_length // name_cardinality
                 if fixed_length:
                     generated_name = '.'.join(''.join(random.choice(
                         string.ascii_letters + string.digits)

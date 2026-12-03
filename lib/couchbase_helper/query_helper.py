@@ -916,7 +916,7 @@ class QueryHelper(object):
         uppercase = sorted(string.ascii_uppercase)
         lowercase = sorted(string.ascii_lowercase)
         value = []
-        for _ in range(0, limit/2):
+        for _ in range(0, limit // 2):
             value.append(random.choice(uppercase))
             value.append(random.choice(lowercase))
         random.shuffle(value)

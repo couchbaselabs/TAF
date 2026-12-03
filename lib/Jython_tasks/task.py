@@ -1485,7 +1485,7 @@ class LoadDocumentsTask(GenericLoadingTask):
         doc_gen = override_generator or self.generator
         key_value = doc_gen.next_batch(self.skip_doc_gen_value)
         if self.random_exp:
-            self.exp = random.randint(self.abs_exp / 2, self.abs_exp)
+            self.exp = random.randint(self.abs_exp // 2, self.abs_exp)
         if self.cluster.sdk_client_pool is not None:
             self.client = self.cluster.sdk_client_pool.get_client_for_bucket(
                 self.bucket, self.scope, self.collection)

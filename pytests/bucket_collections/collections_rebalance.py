@@ -1349,7 +1349,7 @@ class CollectionsRebalance(CollectionBase):
 
         bucket_name = self.cluster.buckets[0]
         status, content = self.rest.fail_bucket_rebalance_at_bucket(bucket_name)
-        self.assertEquals("ok", content, msg="Error occurred while adding the test condition")
+        self.assertEqual("ok", content, msg="Error occurred while adding the test condition")
 
         add_nodes = self.cluster.servers[self.nodes_init:self.nodes_init + 1]
         operation = self.task.rebalance(self.cluster, add_nodes, [],
@@ -1360,7 +1360,7 @@ class CollectionsRebalance(CollectionBase):
             self.log.info("Rebalance failed as expected")
 
         status, content = self.rest.remove_fail_bucket_rebalance_at_bucket()
-        self.assertEquals("ok", content, msg="Error occurred while removing the test condition")
+        self.assertEqual("ok", content, msg="Error occurred while removing the test condition")
 
         operation = self.task.rebalance(self.cluster, [], [],
                                         retry_get_process_num=self.retry_get_process_num)

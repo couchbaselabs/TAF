@@ -2,10 +2,12 @@ from datetime import timedelta
 from global_vars import logger
 from couchbase.options import AnalyticsOptions
 from couchbase.analytics import AnalyticsScanConsistency, AnalyticsMetrics
-from couchbase.management.logic.analytics_logic import (CouchbaseRemoteAnalyticsLink, S3ExternalAnalyticsLink,
-                                                        AnalyticsEncryptionLevel, CouchbaseAnalyticsEncryptionSettings,
-                                                        AnalyticsLinkType)
-from couchbase.management.analytics import AnalyticsIndexManager
+# Public module: couchbase 4.6 renamed the private
+# management/logic/analytics_logic.py to analytics_mgmt_types.py, but
+# couchbase.management.analytics exports these names on both 4.5 and 4.6.
+from couchbase.management.analytics import (AnalyticsIndexManager, CouchbaseRemoteAnalyticsLink,
+                                            S3ExternalAnalyticsLink, AnalyticsEncryptionLevel,
+                                            CouchbaseAnalyticsEncryptionSettings, AnalyticsLinkType)
 from couchbase.management.options import CreateLinkAnalyticsOptions, GetLinksAnalyticsOptions
 from couchbase.logic.analytics import AnalyticsStatus
 from couchbase.exceptions import (CouchbaseException, InvalidArgumentException, AnalyticsLinkExistsException,

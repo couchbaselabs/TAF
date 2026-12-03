@@ -127,11 +127,11 @@ class MemcachedHelper:
                 client.vbucketId = vbucketId
                 flag, keyx, value = client.get(key=key)
                 if value_equal_to_key:
-                    test.assertEquals(value, key, msg='values dont match')
+                    test.assertEqual(value, key, msg='values dont match')
                 if verify_flags:
                     actual_flag = socket.ntohl(flag)
                     expected_flag = ctypes.c_uint32(zlib.adler32(value)).value
-                    test.assertEquals(actual_flag, expected_flag, msg='flags dont match')
+                    test.assertEqual(actual_flag, expected_flag, msg='flags dont match')
                 if debug:
                     log.info("verified key #{0} : {1}".format(index, key))
             except mc_bin_client.MemcachedError as error:
