@@ -57,7 +57,7 @@ class GCSLinksDatasets(ColumnarBaseTest):
                               stage=self.tearDown.__name__)
         if not self.cbas_util.delete_cbas_infra_created_from_spec(
                 self.columnar_cluster, self.columnar_spec):
-            self.fail("Error while deleting cbas entities")
+            self.addCleanup(self.fail, "Error while deleting cbas entities")
         super(GCSLinksDatasets, self).tearDown()
         self.log_setup_status(self.__class__.__name__, "Finished",
                               stage="Teardown")

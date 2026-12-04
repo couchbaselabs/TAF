@@ -73,7 +73,7 @@ class SingleMessageTransformationTest(ColumnarBaseTest):
 
         if not self.cbas_util.delete_cbas_infra_created_from_spec(
                 self.columnar_cluster):
-            self.fail("Error while deleting cbas entities")
+            self.addCleanup(self.fail, "Error while deleting cbas entities")
 
         if runtype == "columnar":
             if hasattr(self, "remote_cluster") and self.remote_cluster:

@@ -131,15 +131,19 @@ class DeployColumnarInstance(Task):
         self.tenant = tenant
         self.timeout = timeout
         self.retries = retries
+        self.instance_id = None
 
     def call(self):
         try:
             instance_id = ColumnarUtils(self.log).create_instance(
-                self.pod, self.tenant, self.config, retries=self.retries)
+                self.pod, self.tenant, self.config, timeout=self.timeout,
+                retries=self.retries)
             self.instance_id = instance_id
             self.result = True
         except Exception as e:
             self.log.error(e)
+            # Set when the failed instance could not be deleted
+            self.instance_id = getattr(e, "instance_id", None)
             self.result = False
         return self.result
 

@@ -77,6 +77,13 @@ class ColumnarBaseTest(ProvisionedBaseTestCase):
                 instance_name=instance_name,
                 instance_id=instance_id)
 
+            # No instance_config means an existing instance is being reused
+            if (instance_config is None
+                    and not self.columnar_utils.wait_for_instance_to_be_healthy(
+                        self.pod, tenant, instance_obj)):
+                raise Exception("Columnar instance {0} is not healthy, cannot "
+                                "reuse it".format(instance_id))
+
             instance_obj.username, instance_obj.password = \
                 self.columnar_utils.create_couchbase_cloud_qe_user(
                     self.pod, tenant, instance_obj)
@@ -152,19 +159,28 @@ class ColumnarBaseTest(ProvisionedBaseTestCase):
 
                 deploy_task = DeployColumnarInstance(
                     self.pod, self.tenant, instance_config["name"],
-                    instance_config, timeout=self.deploy_timeout)
+                    instance_config,
+                    timeout=self.input.param("deploy_timeout", 7200),
+                    retries=self.input.param("deploy_retries", 2))
                 self.task_manager.add_new_task(deploy_task)
                 tasks.append(deploy_task)
 
+        # Record every ID before asserting, so that none is leaked
         for task in tasks:
             self.task_manager.get_task_result(task)
-            self.assertTrue(task.result, "Cluster deployment failed!")
-            # So that columnar cluster isn't deployed for current test in case
-            # previous test failed in setup and a cluster was already deployed.
-            if self.capella["instance_id"]:
-                self.capella["instance_id"] += f",{task.instance_id}"
+            if not task.instance_id:
+                continue
+            # A failed instance is only kept for deletion, never for reuse.
+            # Else, so that columnar cluster isn't deployed for current test in
+            # case previous test failed in setup after deploying a cluster.
+            key = "instance_id" if task.result else "failed_instance_id"
+            if self.capella.get(key):
+                self.capella[key] += f",{task.instance_id}"
             else:
-                self.capella["instance_id"] = task.instance_id
+                self.capella[key] = task.instance_id
+
+        for task in tasks:
+            self.assertTrue(task.result, "Cluster deployment failed!")
             populate_columnar_instance_obj(self.tenant, task.instance_id,
                                            task.name, instance_config)
 
@@ -231,8 +247,15 @@ class ColumnarBaseTest(ProvisionedBaseTestCase):
 
     def tearDown(self):
         self._cloud_teardown_ran = True
-        if self.has_test_failed():
-            self.collect_logs()
+        # addCleanup(self.fail) failures are only reported after tearDown
+        test_failed = self.has_test_failed() or any(
+            cleanup[0] == self.fail for cleanup in self._cleanups)
+        if test_failed:
+            try:
+                self.collect_logs()
+            except Exception as e:
+                # Must not stop the cleanup below
+                self.log.error("Log collection failed: {}".format(e))
 
         self.shutdown_task_manager()
 
@@ -272,6 +295,17 @@ class ColumnarBaseTest(ProvisionedBaseTestCase):
                               f"successfully deleted")
 
         def delete_cloud_infra():
+            # Add instances which a failed setUp never added to the tenant
+            tenant = self.tenants[0]
+            known = [i.instance_id for i in tenant.columnar_instances]
+            instance_ids = "{0},{1}".format(
+                self.capella.get("instance_id") or "",
+                self.capella.get("failed_instance_id") or "")
+            for instance_id in instance_ids.split(","):
+                if instance_id and instance_id not in known:
+                    tenant.columnar_instances.append(ColumnarInstance(
+                        tenant.id, tenant.project_id,
+                        instance_id=instance_id))
             for tenant in self.tenants:
                 for instance in tenant.columnar_instances:
                     delete_instance_threads.append(Thread(
@@ -287,16 +321,17 @@ class ColumnarBaseTest(ProvisionedBaseTestCase):
                               wait_for_instance_delete_results,)
                     ))
 
+            # Raised at the end, so that the rest of the teardown still runs
+            error = None
             self.start_threads(delete_instance_threads)
             if delete_instance_results:
-                raise Exception("Following Columnar Instance deletion APIs "
-                                f"failed - {delete_instance_results}")
-
-            self.start_threads(wait_for_instance_delete_threads)
-            if wait_for_instance_delete_results:
-                raise Exception(
-                    f"Failure while waiting for Columnar Instance "
-                    f"to be deleted - {wait_for_instance_delete_results}")
+                error = ("Following Columnar Instance deletion APIs "
+                         f"failed - {delete_instance_results}")
+            else:
+                self.start_threads(wait_for_instance_delete_threads)
+                if wait_for_instance_delete_results:
+                    error = (f"Failure while waiting for Columnar Instance "
+                             f"to be deleted - {wait_for_instance_delete_results}")
 
             # So that the capella cluster get's destroyed in
             # ProvisionedBaseTestCase teardown
@@ -312,9 +347,15 @@ class ColumnarBaseTest(ProvisionedBaseTestCase):
                 CapellaUtils.revoke_access_secret_key(
                     self.pod, tenant, tenant.api_key_id)
 
+            if error:
+                raise Exception(error)
+
         if self.skip_redeploy:
+            # With stop-on-failure a failed test is the last one to run
             if (TestInputSingleton.input.test_params["case_number"] ==
-                    TestInputSingleton.input.test_params["no_of_test_identified"]):
+                    TestInputSingleton.input.test_params["no_of_test_identified"]
+                    or (test_failed
+                        and self.input.param("stop-on-failure", False))):
                 delete_cloud_infra()
                 # This is required to delete project in
                 # dedicatedbasetestcase.py teardown method.
@@ -324,8 +365,13 @@ class ColumnarBaseTest(ProvisionedBaseTestCase):
                     CapellaUtils.revoke_access_secret_key(
                         self.pod, tenant, tenant.api_key_id)
         else:
-            self.capella["project"] = self.capella["instance_id"] = ""
-            delete_cloud_infra()
+            self.capella["project"] = ""
+            try:
+                delete_cloud_infra()
+            finally:
+                # The next test must not reuse an instance being deleted
+                self.capella["instance_id"] = ""
+                self.capella["failed_instance_id"] = ""
 
     def start_threads(self, thread_list, async_run=False):
         for thread in thread_list:

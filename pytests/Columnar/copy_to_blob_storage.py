@@ -294,7 +294,7 @@ class CopyToBlobStorage(ColumnarBaseTest):
         if hasattr(self, "columnar_spec"):
             if not self.cbas_util.delete_cbas_infra_created_from_spec(
                     self.columnar_cluster, self.columnar_spec):
-                self.fail("Error while deleting cbas entities")
+                self.addCleanup(self.fail, "Error while deleting cbas entities")
 
         if hasattr(self, "remote_cluster") and self.remote_cluster:
             if runtype == "columnar":

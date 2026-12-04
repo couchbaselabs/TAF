@@ -142,8 +142,8 @@ class ColumnarRBACOwnerConcept(ColumnarBaseTest):
         if not all([confluent_cleanup_for_non_cdc,
                     confluent_cleanup_for_cdc, delete_confluent_dlq_topic,
                     mongo_collections_deleted]):
-            self.fail(f"Unable to either cleanup "
-                      f"Confluent Kafka resources or delete mongo collections")
+            self.addCleanup(self.fail, f"Unable to either cleanup "
+                            f"Confluent Kafka resources or delete mongo collections")
 
         super(ColumnarBaseTest, self).tearDown()
         self.log_setup_status(

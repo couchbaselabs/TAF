@@ -110,8 +110,8 @@ class OnOff(ColumnarBaseTest):
         if not all([confluent_cleanup_for_non_cdc,
                     confluent_cleanup_for_cdc, delete_confluent_dlq_topic,
                     mongo_collections_deleted]):
-            self.fail(f"Unable to either cleanup AWS Kafka resources or "
-                      f"Confluent Kafka resources or delete mongo collections")
+            self.addCleanup(self.fail, f"Unable to either cleanup AWS Kafka resources or "
+                            f"Confluent Kafka resources or delete mongo collections")
 
         if hasattr(self, "mini_volume"):
             self.mini_volume.stop_crud_on_data_sources()
@@ -122,7 +122,7 @@ class OnOff(ColumnarBaseTest):
 
         if not self.cbas_util.delete_cbas_infra_created_from_spec(
                 self.columnar_cluster, self.columnar_spec):
-            self.fail("Error while deleting cbas entities")
+            self.addCleanup(self.fail, "Error while deleting cbas entities")
 
         super(OnOff, self).tearDown()
         self.log_setup_status(

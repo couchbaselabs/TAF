@@ -60,7 +60,7 @@ class S3LinksDatasets(ColumnarBaseTest):
                               stage=self.tearDown.__name__)
         if not self.cbas_util.delete_cbas_infra_created_from_spec(
                 self.columnar_cluster, self.columnar_spec):
-            self.fail("Error while deleting cbas entities")
+            self.addCleanup(self.fail, "Error while deleting cbas entities")
 
         # destroy cross account
         if runtype == "columnar" and hasattr(self, "cross_account_setup") and self.cross_account_setup:

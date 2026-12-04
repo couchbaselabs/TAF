@@ -124,8 +124,8 @@ class ConfluentKafka(ColumnarBaseTest):
 
         if not all([delete_confluent_dlq_topic, confluent_cleanup_for_cdc,
                     confluent_cleanup_for_non_cdc, mongo_collections_deleted]):
-            self.fail("Unable to cleanup Confluent Kafka resources or delete "
-                      "mongo collections")
+            self.addCleanup(self.fail, "Unable to cleanup Confluent Kafka resources or delete "
+                            "mongo collections")
 
         super(ConfluentKafka, self).tearDown()
         self.log_setup_status(self.__class__.__name__, "Finished", stage="Teardown")

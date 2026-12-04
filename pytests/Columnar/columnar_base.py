@@ -163,9 +163,14 @@ class ColumnarBaseTest(BaseTestCase):
             self._bootstrap_v2_key = self._bootstrap_v4_key = None
 
     def tearDown(self):
+        # An error here must not skip the instance deletion done by the parent
         if self.perform_columnar_instance_cleanup:
             for instance in self.tenant.columnar_instances:
-                self.cbas_util.cleanup_cbas(instance)
+                try:
+                    self.cbas_util.cleanup_cbas(instance)
+                except Exception as e:
+                    self.log.error("Cleanup failed for instance {0}: {1}"
+                                   .format(instance.instance_id, e))
 
         super(ColumnarBaseTest, self).tearDown()
 

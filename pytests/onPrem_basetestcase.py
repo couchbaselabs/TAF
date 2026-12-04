@@ -834,6 +834,9 @@ class OnPremBaseTest(CouchbaseBaseTest):
                 if not self.columnar_aws_bucket_created:
                     self.fail("Unable to create S3 bucket.")
 
+            # Registered now, so a failure later in setUp also deletes it
+            self.addCleanup(self._delete_columnar_storage_bucket_if_left)
+
             self.log.info("Setup compute storage separation for analytics")
             status = self.configure_compute_storage_separation_for_analytics(
                 server=cluster.master, aws_access_key=self.columnar_aws_access_key,
@@ -1171,6 +1174,32 @@ class OnPremBaseTest(CouchbaseBaseTest):
                         self.node_utils.reset_cluster_nodes(
                             self.cluster_util, cluster)
 
+        self._delete_columnar_storage_bucket()
+
+        # Deleting all backups from test runs in the backup location
+        for server in self.servers:
+            shell = RemoteMachineShellConnection(server)
+            shell.execute_command(f"rm -rf {self.continuous_backup_location}/*")
+            shell.execute_command(f"rm -rf {self.backup_archive_dir}/*")
+            shell.disconnect()
+
+        self.infra_log.info("========== tasks in thread pool ==========")
+        self.task_manager.print_tasks_in_pool()
+        self.infra_log.info("==========================================")
+
+    def _delete_columnar_storage_bucket_if_left(self):
+        """
+        Deletes the columnar-build-sanity-* bucket when tearDown failed before
+        deleting it. With skip_teardown_cleanup the cluster is reused and
+        still stores its data there, so the bucket is kept.
+        """
+        if self.skip_teardown_cleanup or not any(
+                getattr(self, "columnar_%s_bucket_created" % kind, False)
+                for kind in ["aws", "azure", "gs"]):
+            return
+        self._delete_columnar_storage_bucket()
+
+    def _delete_columnar_storage_bucket(self):
         # Stop the analytics service on columnar nodes before deleting the
         # cloud storage bucket.
         #
@@ -1208,17 +1237,23 @@ class OnPremBaseTest(CouchbaseBaseTest):
             if not self.columnar_s3_obj.delete_bucket(self.columnar_aws_bucket_name):
                 self.log.error("AWS bucket failed to delete - {}".format(
                     self.columnar_aws_bucket_name))
+            else:
+                self.columnar_aws_bucket_created = False
         elif self.analytics_compute_storage_separation and getattr(self, "columnar_azure_bucket_created", False):
             self.log.info("Deleting Azure container - {}".format(
                 self.columnar_azure_bucket_name))
             if not self.azure_client.delete_container(self.columnar_azure_bucket_name):
                 self.log.error("Azure container {} failed to delete.".format(self.columnar_azure_bucket_name))
+            else:
+                self.columnar_azure_bucket_created = False
         elif self.analytics_compute_storage_separation and getattr(self, "columnar_gs_bucket_created", False):
             self.log.info("Deleting GCS bucket - {}".format(
                 self.columnar_gs_bucket_name))
             if not self.gcs_client.delete_bucket(self.columnar_gs_bucket_name):
                 self.log.error("GCS bucket {} failed to delete.".format(
                     self.columnar_gs_bucket_name))
+            else:
+                self.columnar_gs_bucket_created = False
 
         # Restart operational-insights after bucket deletion so that the
         # analytics node is reachable for the rest of tearDown
@@ -1237,17 +1272,6 @@ class OnPremBaseTest(CouchbaseBaseTest):
                             self.log.warning(
                                 "Failed to restart operational-insights on "
                                 "{}: {}".format(server.ip, e))
-
-        # Deleting all backups from test runs in the backup location
-        for server in self.servers:
-            shell = RemoteMachineShellConnection(server)
-            shell.execute_command(f"rm -rf {self.continuous_backup_location}/*")
-            shell.execute_command(f"rm -rf {self.backup_archive_dir}/*")
-            shell.disconnect()
-
-        self.infra_log.info("========== tasks in thread pool ==========")
-        self.task_manager.print_tasks_in_pool()
-        self.infra_log.info("==========================================")
 
     def __log(self, status):
         try:

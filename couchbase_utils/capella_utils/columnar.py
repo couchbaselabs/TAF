@@ -448,63 +448,85 @@ class ColumnarUtils:
 
     def create_instance(self, pod, tenant, instance_config=None, timeout=7200,
                         retries = 1):
+        """
+        Deploys an instance, retrying the whole deployment on failure.
+        """
+        for attempt in range(1, retries + 1):
+            created = list()
+            try:
+                return self._deploy_instance(
+                    pod, tenant, instance_config, timeout, created)
+            except Exception as e:
+                self.log.error("Deployment attempt {0}/{1} failed: {2}"
+                               .format(attempt, retries, e))
+                if created and not self._delete_failed_instance(
+                        pod, tenant, created[0]):
+                    # No retry. The caller gets the ID to delete it later
+                    e.instance_id = created[0]
+                    raise
+                if attempt == retries:
+                    raise
+                time.sleep(20)
+
+    def _delete_failed_instance(self, pod, tenant, instance_id):
+        """
+        Deletes an instance left by a failed deployment.
+        Returns True only if the instance is confirmed to be gone.
+        """
+        failed = ColumnarInstance(tenant.id, tenant.project_id,
+                                  instance_id=instance_id)
+        try:
+            return (self.delete_instance(
+                        pod, tenant, tenant.project_id, failed)
+                    and self.wait_for_instance_to_be_destroyed(
+                        pod, tenant, tenant.project_id, failed))
+        except Exception as e:
+            self.log.error("Unable to delete columnar instance {0}: {1}"
+                           .format(instance_id, e))
+            return False
+
+    def _deploy_instance(self, pod, tenant, instance_config=None,
+                         timeout=7200, created=None):
+        """
+        Single deployment attempt. Retries are done by create_instance.
+        """
         columnar_api = ColumnarAPI(
             pod.url_public, tenant.api_secret_key, tenant.api_access_key,
             tenant.user, tenant.pwd, TOKEN_FOR_INTERNAL_SUPPORT=pod.TOKEN)
 
-        attempt = 0
-        while attempt < retries:
-            try:
-                if not instance_config:
-                    instance_config = self.generate_instance_configuration()
+        if not instance_config:
+            instance_config = self.generate_instance_configuration()
 
-                resp = columnar_api.get_deployment_options(
-                    tenant.id, None)
-                if resp.status_code != 200:
-                    raise Exception(str(resp.content))
-                deployment_options = resp.json()
-                instance_config["cidr"] = deployment_options["cidr"]["suggestedBlock"]
-                print(instance_config)
-                resp = columnar_api.create_columnar_instance(
-                    tenant.id, tenant.project_id, instance_config)
-                instance_id = None
-                if resp.status_code == 201:
-                    instance_id = json.loads(resp.content).get("id")
-                    break
-                elif resp.status_code == 500:
-                    self.log.critical(str(resp.content))
-                    raise Exception(str(resp.content))
-                elif resp.status_code == 422:
-                    if resp.content.decode("utf-8").find(
-                            "not allowed based on your activation status") != -1:
-                        self.log.critical("Tenant is not activated yet...retrying")
-                    else:
-                        self.log.critical(resp.content)
-                        raise Exception("Cluster deployment failed. Reason: {}".format(resp.content))
-                else:
-                    self.log.error("Unable to create goldfish cluster {0} in project "
-                                   "{1}".format(instance_config["name"],
-                                                tenant.project_id))
-                    self.log.critical("Capella API returned " + str(
-                        resp.status_code))
-                    self.log.critical(resp.json()["message"])
-                    raise Exception("Cluster deployment failed. Reason: {}".format(resp.json()["message"]))
-            except Exception as e:
-                self.log.error("Attempt {} to deploy columnar cluster failed: {}".
-                               format(attempt + 1, e))
-                attempt += 1
-                if attempt < retries:
-                    self.log.info("Retrying in 20 seconds...")
-                    time.sleep(20)
-                else:
-                    self.log.critical("All retry attempts failed.")
-                    raise
+        resp = columnar_api.get_deployment_options(tenant.id, None)
+        if resp.status_code != 200:
+            raise Exception(str(resp.content))
+        deployment_options = resp.json()
+        instance_config["cidr"] = deployment_options["cidr"]["suggestedBlock"]
+        print(instance_config)
+        resp = columnar_api.create_columnar_instance(
+            tenant.id, tenant.project_id, instance_config)
+        if resp.status_code == 201:
+            instance_id = json.loads(resp.content).get("id")
+            if created is not None:
+                created.append(instance_id)
+        elif (resp.status_code == 422 and resp.content.decode("utf-8").find(
+                "not allowed based on your activation status") != -1):
+            self.log.critical("Tenant is not activated yet")
+            raise Exception("Tenant is not activated yet")
+        else:
+            self.log.error("Unable to create columnar instance {0} in project "
+                           "{1}, Capella API returned {2}: {3}".format(
+                               instance_config["name"], tenant.project_id,
+                               resp.status_code, resp.content))
+            raise Exception("Cluster deployment failed. Reason: {}".format(
+                resp.content))
 
         time.sleep(5)
         self.log.info("Cluster created with cluster ID: {}" \
                       .format(instance_id))
 
         start_time = time.time()
+        state = None
         while time.time() < start_time + timeout:
             resp = columnar_api.get_specific_columnar_instance(
                 tenant.id, tenant.project_id, instance_id)
@@ -512,6 +534,7 @@ class ColumnarUtils:
                 self.log.error(
                     "Unable to fetch details for goldfish cluster {0} with ID "
                     "{1}".format(instance_config["name"], instance_id))
+                time.sleep(10)
                 continue
             state = json.loads(resp.content)["data"]["state"]
             self.log.info("Cluster %s state: %s" % (instance_id, state))
@@ -527,6 +550,8 @@ class ColumnarUtils:
             self.log.error("Cluster {0} failed to deploy even after {"
                            "1} seconds. Current cluster state - {2}".format(
                 instance_config["name"], str(time.time() - start_time), state))
+            raise Exception("Columnar instance {0} is not healthy, state: {1}"
+                            .format(instance_id, state))
 
         return instance_id
 
@@ -534,14 +559,19 @@ class ColumnarUtils:
         columnar_api = ColumnarAPI(
             pod.url_public, tenant.api_secret_key, tenant.api_access_key,
             tenant.user, tenant.pwd)
-        resp = columnar_api.delete_columnar_instance(
-            tenant.id, project_id, instance.instance_id)
-        if resp.status_code != 202:
+        # Retried, as it is rejected while another operation is running
+        for attempt in range(5):
+            resp = columnar_api.delete_columnar_instance(
+                tenant.id, project_id, instance.instance_id)
+            # 404: already deleted
+            if resp.status_code in [202, 404]:
+                return True
             self.log.error("Unable to delete columnar instance {0}/{1}: {2}"
                            .format(instance.name, instance.instance_id,
                                    resp.content))
-            return False
-        return True
+            if attempt < 4:
+                time.sleep(60)
+        return False
 
     def get_instance_info(self, pod, tenant, project_id, instance_id,
                           columnar_api=None):
@@ -581,33 +611,18 @@ class ColumnarUtils:
             pod.url_public, tenant.api_secret_key, tenant.api_access_key,
             tenant.user, tenant.pwd)
         end_time = time.time() + timeout
-        state = None
         while time.time() < end_time:
-            resp = self.get_instance_info(
-                pod, tenant, project_id, instance.instance_id, columnar_api)
-            if not resp:
-                state = None
-                break
-            state = resp["state"]
-            if state == "destroying":
-                self.log.info("instance is still deleting. Waiting for 10s.")
-                time.sleep(10)
-            elif state == "healthy":
-                self.log.info("instance is queued for deletion. Waiting for "
-                              "10s.")
-                time.sleep(10)
-            else:
-                break
-        if state == "destroying":
-            self.log.error("instance {0} deletion failed even after {1} "
-                           "seconds".format(instance.name, timeout))
-            return False
-        elif state == "healthy":
-            self.log.error("instance {0} still in deletion queue even after "
-                           "{1} seconds".format(instance.name, timeout))
-            return False
-        elif not state:
-            return True
+            resp = columnar_api.get_specific_columnar_instance(
+                tenant.id, project_id, instance.instance_id)
+            # Only 404 means deleted, other errors are retried
+            if resp.status_code == 404:
+                return True
+            self.log.info("Waiting for instance to be deleted, status code: "
+                          "{0}".format(resp.status_code))
+            time.sleep(10)
+        self.log.error("instance {0} deletion failed even after {1} "
+                       "seconds".format(instance.name, timeout))
+        return False
 
     def wait_for_instance_scaling_operation(
             self, pod, tenant, project_id, instance, timeout=3600,
@@ -1100,6 +1115,7 @@ class ColumnarUtils:
                 self.log.error(
                     "Unable to fetch details for Columnar cluster {0} with ID "
                     "{1}".format(instance.name, instance.instance_id))
+                time.sleep(10)
                 continue
             state = json.loads(resp.content)["data"]["state"]
             self.log.info("Cluster %s state: %s" % (

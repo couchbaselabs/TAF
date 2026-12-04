@@ -45,7 +45,7 @@ class Columns100Collections100(ColumnarBaseTest):
             self.delete_all_buckets_from_capella_cluster(self.tenant, self.remote_cluster)
         if not self.cbas_util.delete_cbas_infra_created_from_spec(
                 self.cluster, self.columnar_spec):
-            self.fail("Error while deleting cbas entities")
+            self.addCleanup(self.fail, "Error while deleting cbas entities")
 
         super(ColumnarBaseTest, self).tearDown()
         self.log_setup_status(self.__class__.__name__, "Finished", stage="Teardown")

@@ -260,8 +260,8 @@ class ColumnarCloudUpgrade(ColumnarBaseTest):
                     delete_msk_dlq_topic, confluent_cleanup_for_non_cdc,
                     confluent_cleanup_for_cdc, delete_confluent_dlq_topic,
                     mongo_collections_deleted]):
-            self.fail(f"Unable to either cleanup AWS Kafka resources or "
-                      f"Confluent Kafka resources or delete mongo collections")
+            self.addCleanup(self.fail, f"Unable to either cleanup AWS Kafka resources or "
+                            f"Confluent Kafka resources or delete mongo collections")
 
         self.delete_all_buckets_from_capella_cluster(
             self.tenant, self.remote_cluster)

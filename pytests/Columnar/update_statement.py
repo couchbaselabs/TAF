@@ -42,7 +42,7 @@ class UpdateStatementTest(ColumnarBaseTest):
         if hasattr(self, "columnar_spec"):
             if not self.cbas_util.delete_cbas_infra_created_from_spec(
                     self.columnar_cluster):
-                self.fail("Error while deleting cbas entities")
+                self.addCleanup(self.fail, "Error while deleting cbas entities")
 
         super(UpdateStatementTest, self).tearDown()
 

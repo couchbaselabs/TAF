@@ -212,13 +212,14 @@ class ColumnarDeployments(ColumnarBaseTest):
             status = False
             instance_obj = None
             while not status and retry_count < max_retries:
+                instance_id = None
                 try:
                     # Columnar deployment
                     self.log_deployment_state(
                         comb_id, comb, f'Deploying({retry_count + 1})')
 
                     instance_id = self.columnar_utils.create_instance(
-                        self.pod, self.tenant, instance_config, timeout=self.wait_timeout, retries=10)
+                        self.pod, self.tenant, instance_config, timeout=self.wait_timeout)
 
                     if instance_id:
                         instance_info = self.columnar_utils.get_instance_info(
