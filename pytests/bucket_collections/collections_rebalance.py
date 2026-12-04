@@ -1332,16 +1332,10 @@ class CollectionsRebalance(CollectionBase):
                     CollectionBase.wait_for_cont_doc_load_to_complete(
                         self, tasks[1])
             self.data_validation_collection()
-        # Verify backup and restore after rebalance completes
-        if self.continuous_backup_enabled:
-            self.log.info("Verifying backup and restore after rebalance")
-            self.cont_backup_util.verify_backup_and_restore(
-                self.bucket_util, self.cluster, self.cluster.buckets,
-                backup_archive_dir=self.backup_archive_dir,
-                backup_repo_name=self.backup_repo_name,
-                continuous_backup_location=self.continuous_backup_location,
-                continuous_backup_interval=self.continuous_backup_interval,
-                obj_staging_dir=self.obj_staging_dir_cont_bkp)
+        # "after" verifies once its load is done (below): setUp loads before
+        # enabling continuous backup, so till then nothing is logged
+        if self.continuous_backup_enabled and self.data_load_stage != "after":
+            self._verify_continuous_backup_restore()
         if self.num_zone > 1:
             self.check_balanced_attribute()
             if self.add_zone > 0:
@@ -1363,6 +1357,8 @@ class CollectionsRebalance(CollectionBase):
         if self.data_load_stage == "after":
             self.sync_data_load()
             self.data_validation_collection()
+            if self.continuous_backup_enabled:
+                self._verify_continuous_backup_restore()
         if self.N1ql_txn:
             self.validate_N1qltxn_data()
         if self.continous_update_replica:
@@ -1372,6 +1368,21 @@ class CollectionsRebalance(CollectionBase):
 
         # Validate rate limiting after rebalance
         self.validate_rate_limiting_after_rebalance()
+
+    def _verify_continuous_backup_restore(self):
+        """PITR-restore every bucket after the rebalance and check counts.
+
+        Needs a write since continuous backup was enabled: with none, cbcontbk
+        has no log (info: missing_vbuckets = all vBuckets) and nothing to
+        restore past the base backup."""
+        self.log.info("Verifying backup and restore after rebalance")
+        self.cont_backup_util.verify_backup_and_restore(
+            self.bucket_util, self.cluster, self.cluster.buckets,
+            backup_archive_dir=self.backup_archive_dir,
+            backup_repo_name=self.backup_repo_name,
+            continuous_backup_location=self.continuous_backup_location,
+            continuous_backup_interval=self.continuous_backup_interval,
+            obj_staging_dir=self.obj_staging_dir_cont_bkp)
 
     def test_data_load_collections_with_rebalance_in(self):
         self.load_collections_with_rebalance(rebalance_operation="rebalance_in")
