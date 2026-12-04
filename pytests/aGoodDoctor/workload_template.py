@@ -201,6 +201,10 @@ def template_errors(template, process_concurrency):
         path_key = "baseFilePath" if val_type in SIFT_VAL_TYPES else "vecFilePath"
         if not isinstance(workload.get(path_key), str):
             errors.append(f"{where}: {val_type} needs {path_key}")
+        # Its dense `embedding` comes from the SIFT base file. DocLoader
+        # refuses the load without it.
+        if val_type == "MSMARCOSiftEmbeddingProduct" and not isinstance(workload.get("baseFilePath"), str):
+            errors.append(f"{where}: {val_type} needs baseFilePath, the SIFT .bvecs file its embedding comes from")
         if val_type in SIFT_VAL_TYPES:
             sift_base_paths.add(workload.get("baseFilePath"))
         qps = workload.get("2iQPS", 0)
@@ -277,6 +281,10 @@ def template_errors(template, process_concurrency):
                 not isinstance(query_params, list) or not all(isinstance(p, dict) for p in query_params)
             ):
                 errors.append(f"{c_where}: queryParams must be a list of dicts")
+            elif num_queries and val_type not in SIFT_VAL_TYPES and not query_params:
+                # QueryLoad._run_query reads each query's queryParams. A
+                # KeyError there ends every query thread of the bucket.
+                errors.append(f"{c_where}: a collection with queries needs a non-empty queryParams list")
 
             for pc_key in (INITIAL_PC, MUTATION_PC):
                 if defn.get(pc_key) is not None and (not _is_int(defn[pc_key]) or defn[pc_key] < 1):
@@ -557,9 +565,10 @@ class WorkloadTemplateMixin:
           - ops and pc are this collection's own rate and process concurrency;
           - the definition was found by collection name;
           - the credentials come from the cluster;
-          - a task may stay queued in DocLoader for as long as it takes.
-            siftBigANN's stall_timeout=-1, as in load_sift_data, turns stall
-            detection off altogether.
+          - a task may stay queued in DocLoader for as long as it takes;
+          - siftBigANN keeps stall detection on. load_sift_data's
+            stall_timeout=-1 counts a load as done after one 600s
+            get_task_result timeout per task, while it is still writing.
         """
         workload = bucket.loadDefn
         val_type = defn["valType"]
@@ -620,9 +629,7 @@ class WorkloadTemplateMixin:
         }
         if val_type in SIFT_VAL_TYPES:
             kwargs.update(
-                base_vectors_file_path=workload.get("baseFilePath", "/root/bigann_base.bvecs.gz"),
-                sift_url=SIFT_URL,
-                stall_timeout=-1,
+                base_vectors_file_path=workload.get("baseFilePath", "/root/bigann_base.bvecs.gz"), sift_url=SIFT_URL
             )
         else:
             kwargs.update(

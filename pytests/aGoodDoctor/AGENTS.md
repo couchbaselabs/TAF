@@ -27,7 +27,7 @@ with a per-bucket template file.
 | `n1ql.py` | `DoctorN1QL`, `QueryLoad`, `n1ql_identifier()` | GSI index create/build/stats; query load threads. Also used by hostedHospital |
 | `workloads.py` | `default`, `Hotel`, `hotel_vector`, `nimbus`, `siftBigANN`, `MSMARCOEmbeddingProduct`, `MSMARCOSiftEmbeddingProduct` | `val_type` workload dicts. They read test params **at import time** |
 | `workload_template.py` | `WorkloadTemplateMixin`, plus `template_errors()`, `collection_rate()`, `build_load_defns()` and others | Everything specific to template mode |
-| `templates/*.py` | dict literals | The templates: `single_template`, `sparse_dense_500M`, `sparse_dense_1B`, `sparse_bhive_44M` |
+| `templates/*.py` | dict literals | The templates: `single_template`, `sparse_dense_500M`, `sparse_dense_1B`, `sparse_bhive_44M`, `contbk_sparse_dense_12B` |
 | `hosted*.py`, `serverless*.py`, `fusion/`, `goldfish/` | — | Other suites. They share `opd.py` / `n1ql.py`, so changes there must not change their behaviour |
 
 ---
@@ -77,6 +77,9 @@ Grep the test log for these.
 A template is one Python dict literal, **no assignment and no imports**.
 `load_template()` evaluates it with only `range` available, so
 `[{} for _ in range(4)]` works but `dict(...)`, `len(...)` and the like do not.
+List `+`, f-strings and `in` work too: `contbk_sparse_dense_12B` lists its
+indexed collections, then adds the rest with
+`+ [{"collection_id": f"GB0_C{n:03d}", ...} for n in range(1, 101) if n not in (4, 12, ...)]`.
 Comments and trailing commas are fine. Top-level keys are bucket names, in run
 order.
 
@@ -90,7 +93,7 @@ order.
 | `scopes` | yes, must be `1` | Collections live in `_default` |
 | `doc_op_percentages` | yes | An int for each of `create/read/update/delete/expiry`. This is the op mix of every mutation and steady-state wave (the templates use update 100). The initial load always uses create 100 |
 | `vecFilePath` | MSMARCO* | MSMARCO vectors file on the **DocLoader host** |
-| `baseFilePath` | siftBigANN | SIFT directory. DocLoader reads `bigann_base.bvecs` from it, and `QueryLoad` reads `bigann_query.bvecs` and the ground-truth files from it on the **testrunner host**. All siftBigANN buckets in a template must use the **same** value |
+| `baseFilePath` | siftBigANN, MSMARCOSiftEmbeddingProduct | siftBigANN: SIFT directory. DocLoader reads `bigann_base.bvecs` from it, and `QueryLoad` reads `bigann_query.bvecs` and the ground-truth files from it on the **testrunner host**. All siftBigANN buckets in a template must use the **same** value. MSMARCOSiftEmbeddingProduct: the `bigann_base.bvecs` **file** on the DocLoader host, which its 128-dim `embedding` comes from; DocLoader refuses the load without it |
 | `ops` | yes, unless every collection sets it | Initial-load rate, split across the bucket's collections |
 | `rebl_ops_rate` | yes, unless every collection sets it | Rate of every later load, split across the bucket's collections |
 | `process_concurrency` | no (int ≥ 1) | DocLoader workers per step range of each collection's initial load. Falls back to the `pc` param |
@@ -115,7 +118,7 @@ order.
 | `ops`, `rebl_ops_rate` | no | Override this collection's share of the bucket rate |
 | `process_concurrency`, `rebl_process_concurrency` | no (int ≥ 1) | Override the bucket's value of the same key for this collection |
 | `groundTruths` | no | `[(gt_file, label), ...]`, one per query. Without it, siftBigANN queries run but skip recall/accuracy |
-| `queryParams` | no | List of dicts, one per query. Ignored for siftBigANN buckets, where `create_indexes` gives each collection one shared `{}` |
+| `queryParams` | when the collection has queries, except siftBigANN | List of dicts, one per query. `QueryLoad._run_query` reads it for every query, and a missing one raises a KeyError that ends every query thread of the bucket. Ignored for siftBigANN buckets, where `create_indexes` gives each collection one shared `{}` |
 | `doc_size` | no (default 256) | Sent to DocLoader |
 | `bhive_indexes`, `indexes_base64`, `queries_base64`, `mix_indexes`, `mix_queries` | no | Needed only with the `bhive` / `base64` / `combinational` params (`combinational` falls back to `indexes`/`queries`) |
 | `es` | no | Elasticsearch only; not used by Hospital |
@@ -149,8 +152,8 @@ mode.
 - DocLoader splits each collection's request at its step boundaries and runs pc tasks per step range. MSMARCO has 3 step ranges up to 8,841,823 items; siftBigANN has one per step of 1M/2M/5M/10M/… items.
 - Each step range runs at the collection's rate (pc tasks at `rate // pc` docs/s each). So a collection with every range running loads several times faster than its rate until its small ranges finish.
 - Only `threads_to_use` tasks (default 60) run at once. So a load takes **at least about Σ(num_items × pc ÷ collection rate) ÷ threads_to_use seconds**, and no less than the runner and cluster allow. [Process concurrency](#process-concurrency) has both limits and the resulting times.
-- **Waiting in DocLoader's queue.** Template tasks pass `never_started_timeout=-1`, so they may wait as long as it takes; the `SiriusCouchbaseLoader` default fails a task after 1800s in the queue. The rest of stall detection stays on: an MSMARCO task that starts and then makes no progress for 600s still fails.
-- **Don't use `stall_timeout=-1` to avoid stalls.** It turns off the progress polling in `get_task_result()`. What's left is one blocking DocLoader `get_task_result` call per task with a **600s HTTP timeout**, and a timeout is caught, printed and treated as success. So a task still queued or running after 600s counts as finished. siftBigANN tasks already work this way, because `load_sift_data` passes `-1` and `_template_loader` mirrors it: a long siftBigANN load can be reported done before it is.
+- **Waiting in DocLoader's queue.** Template tasks pass `never_started_timeout=-1`, so they may wait as long as it takes; the `SiriusCouchbaseLoader` default fails a task after 1800s in the queue. The rest of stall detection stays on: a task that starts and then makes no progress for 600s still fails.
+- **Don't use `stall_timeout=-1` to avoid stalls.** It turns off the progress polling in `get_task_result()`. What's left is one blocking DocLoader `get_task_result` call per task with a **600s HTTP timeout**, and a timeout is caught, printed and treated as success. So a task still queued or running after 600s counts as finished. The val_type `load_sift_data` passes `-1`. `_template_loader` doesn't, for siftBigANN either: otherwise a template's initial load would count as done while siftBigANN is still writing, and mutation waves would pile siftBigANN tasks on top of each other that no pause stops.
 
 ### Process concurrency
 
@@ -176,6 +179,9 @@ value wins over the bucket's.
 `single_template` keeps `process_concurrency: 10` for every bucket.
 `sparse_bhive_44M` uses `process_concurrency: 2` (a collection's 10,000/s is
 just over one MSMARCO worker's ~9.5k/s) and `rebl_process_concurrency: 1`.
+`contbk_sparse_dense_12B` uses 1 / 1 for every bucket: its collections load at
+500/s (MSMARCO*) and 5,000/s (siftBigANN) and mutate at 100/s and 1,000/s, all
+within one worker, and 1 divides every siftBigANN step range.
 
 **Measured** on the volume runner (24 cores, Xen VM) against its cluster (2 KV
 nodes, magma, 1 replica), with the templates' own requests:
@@ -214,6 +220,10 @@ for the last ~40 minutes. Only a higher `ops` for that bucket would shorten
 that; pc wouldn't. A siftBigANN pc of 5 or 8 is never faster than 4. A pc of 2
 leaves each range at 44.7k/s, and an MSMARCO pc of 2 only adds tasks.
 
+`contbk_sparse_dense_12B`, from the same model (not measured):
+- **Initial load: at least ~28 h.** Each siftBigANN collection's [500M, 1B) range runs at its 5,000/s share for 100,000s, and gets less while the 200 MSMARCO* collections (1.77B docs, ~7.3 h at the runner's ~67.5k docs/s) hold the runner. A higher GleamBookUsers2 `ops` would shorten it; pc wouldn't.
+- **Mutation wave: about 5.8 days**, set by the siftBigANN [500M, 1B) range at 1,000/s. The MSMARCO* collections finish their pass ([1M, 8,841,823) at 100/s) in about 22 h and then wait for the next wave. A GleamBookUsers2 `rebl_ops_rate` of 50000 would bring a wave to about 28 h.
+
 **Mutations.** Mutations run at a few docs/s per worker, so threads limit
 them, not throughput. Queued tasks wait behind running ones that take days.
 At the start of a 1B mutation wave with 60 threads, at pc 10:
@@ -235,9 +245,10 @@ tasks hold every thread for days and the later buckets get no mutations.
 | `sparse_dense_1B` | 186 | 159 | 200 | 340 |
 | `sparse_dense_500M` | 107 | 83 | 120 | 170 |
 | `sparse_bhive_44M` | 30 | 15 | 60 (default) | 60 (default) |
+| `contbk_sparse_dense_12B` | 700 | 700 | 700 | 1,400 |
 
 - SteadyStateVolume runs its own wave alongside the mutation thread's, so it needs twice the mutation tasks.
-- A wave's siftBigANN tasks count as done after 600s (see `stall_timeout=-1` above), so the next wave can start while the previous wave's [200M, 500M) range is still running. That's one extra task in 1B, which the margins above cover.
+- Every task of a wave is awaited, siftBigANN included (see `stall_timeout=-1` above), so waves don't overlap and a wave lasts as long as its slowest step range.
 - Mutation workers sleep most of each second, so the extra threads cost little.
 
 ### What happens in each phase
@@ -252,7 +263,7 @@ tasks hold every thread for days and the later buckets get no mutations.
 | Initial load | `initial_setup`, which calls `template_initial_load` | One DocLoader request per collection, create 100, `num_items`, at the collection's `ops` share and `process_concurrency`. Waits for all tasks; fails if DocLoader refuses any |
 | Item bookkeeping | `record_template_collection_items` | Sets each collection's own `num_items` / `doc_index` |
 | Indexes | `DoctorN1QL.create_indexes`, `build_indexes` | Definition looked up by collection name; the template's `similarity` is used; keyspaces escaped. Builds run in rounds of `build_count` (default 5) collections per bucket, each round sent in batches of at most `build_batch_size` (default 10) collections, each batch waited for. An indexer node builds at most 10 collections at once and fails the 11th BUILD INDEX ("Build Already In Progress for 10 collections"); the 500M/1B templates' first round of 11 used to fail on it |
-| Query load | `QueryLoad`, one per bucket with `2iQPS > 0` | siftBigANN: real vectors from `<baseFilePath>/bigann_query.bvecs`, recall only with `groundTruths`. MSMARCO: random sparse `$vector` for `SPARSE_VECTOR_DISTANCE` queries; scalar queries get no vector |
+| Query load | `QueryLoad`, one per bucket with `2iQPS > 0` | siftBigANN: real vectors from `<baseFilePath>/bigann_query.bvecs`, recall only with `groundTruths`. MSMARCO*: random sparse `$vector` for `SPARSE_VECTOR_DISTANCE` queries, a random dense `$vector` of the collection's `dim` for other `$vector` queries (needs `mockVector=True`); scalar queries get no vector |
 | Mutation thread | `vector_file_mutations`, which calls `template_vector_mutations` | Waves of every bucket's `doc_op_percentages` at the `rebl_ops_rate` share and `rebl_process_concurrency`, with `mutate += 1` per wave so vectors change. Same pause handshake; `self.loader_tasks` holds the in-flight wave; every task is awaited; refused tasks are logged as critical |
 | SteadyStateVolume iteration | `template_steady_state_wave` | One synchronous full pass at the `rebl_ops_rate` share; the mutation thread keeps running alongside |
 | Rollback (`rollback=True`) | `OPD.trigger_rollback`, which calls `template_rollback_load` | 1000 create-only docs per collection under `rollback_docs_<n>-`, at the `ops` share and `process_concurrency` |
@@ -301,13 +312,14 @@ the template passes.
 - missing `key_prefix`, `key_type` or `key_size`;
 - `scopes != 1`;
 - `doc_op_percentages` without an int for each op;
-- a missing `vecFilePath` / `baseFilePath`;
+- a missing `vecFilePath` / `baseFilePath` (MSMARCOSiftEmbeddingProduct needs both);
 - a bad `2iQPS`;
 - an empty `collections_defn`, or a `collections` mismatch;
 - an invalid or duplicate `collection_id`;
 - `num_items` out of range;
 - a bad `2i`, missing statements, or a bad `vector`;
 - a `groundTruths` shorter than the queries, or `queryParams` that aren't a list of dicts;
+- a non-siftBigANN collection with queries and no `queryParams`;
 - a missing rate, a non-int rate, or a rate **below its pc**;
 - a `process_concurrency` / `rebl_process_concurrency` that isn't an int ≥ 1;
 - a siftBigANN pc that doesn't divide every step range of the collection (DocLoader would skip the remainder);
@@ -327,22 +339,39 @@ the template passes.
 |---|---|
 | **Must not be passed** (setUp rejects them) | `bhive=true` / `base64=true` (the shipped templates have no BHIVE/base64 statement lists; their statements already say which indexes are BHIVE), `fts_nodes`/`cbas_nodes` > 0, `collection_id`, `coll_order=-1` |
 | **Ignored** (the template defines these) | `val_type`, `num_buckets`, `bucket_names`, `collections`, `num_items`, `doc_size`, `key_size`, `ops_rate`, `rebl_ops_rate`, `2iQPS`, `2i_indexes`, `2i_queries`, `nProbe`, `dim`, `vecFilePath`, `baseFilePath`, `similarity` (used only when a template vector has no `similarity`) |
-| **Still honoured** | `pc` (DocLoader workers for any load whose template sets no pc; the 500M/1B templates set them all), `threads_to_use` (DocLoader's thread pool; size it with [Process concurrency](#process-concurrency)), `partitions` (adds `num_partition` to dense `{vector}` indexes; without it `PARTITION BY HASH(meta().id)` is stripped from every index of a collection, as before. `PARTITION BY HASH(<field>)` is kept), `mockVector`, `index_replica` and the indexer settings, bucket storage/type/eviction, backup / continuous-backup / encryption params, `iterations`, sleeps, `rebl_services`, `skip_init`, `rollback`, `crashes` |
+| **Still honoured** | `pc` (DocLoader workers for any load whose template sets no pc; the 500M/1B templates set them all), `threads_to_use` (DocLoader's thread pool; size it with [Process concurrency](#process-concurrency)), `partitions` (adds `num_partition` to dense `{vector}` indexes; without it `PARTITION BY HASH(meta().id)` is stripped from every index of a collection, as before. `PARTITION BY HASH(<field>)` is kept), `mockVector` (required when an MSMARCO* collection has dense `$vector` queries, as in `contbk_sparse_dense_12B`), `index_replica` and the indexer settings, bucket storage/type/eviction, backup / continuous-backup / encryption params, `iterations`, sleeps, `rebl_services`, `skip_init`, `rollback`, `crashes` |
 
 ### Shipped templates
 
-All four use `ops: 50000` and `rebl_ops_rate: 1000` per bucket. `2iQPS` per
-bucket: 100 in `sparse_dense_500M` / `sparse_dense_1B`, 10 / 10 / 50 in
-`single_template`, 10 in `sparse_bhive_44M`. The MSMARCO scalar queries end in
-`LIMIT 100`. The siftBigANN bucket has no `groundTruths`. For the pcs, see
-[Process concurrency](#process-concurrency).
+All five use `ops: 50000` per bucket, and `rebl_ops_rate: 1000` except
+`contbk_sparse_dense_12B` (10000). `2iQPS` per bucket: 100 in
+`sparse_dense_500M` / `sparse_dense_1B`, 10 / 10 / 50 in `single_template`, 10
+in `sparse_bhive_44M` and `contbk_sparse_dense_12B`. The MSMARCO scalar queries
+end in `LIMIT 100`. The siftBigANN buckets have no `groundTruths`. For the pcs,
+see [Process concurrency](#process-concurrency).
 
-| Template | GleamBookUsers0 (MSMARCO sparse) | GleamBookUsers1 (MSMARCO sparse) | GleamBookUsers2 (siftBigANN dense) | Items |
+In every template that has them, GleamBookUsers0 is MSMARCOEmbeddingProduct
+(sparse) and GleamBookUsers2 siftBigANN (dense). GleamBookUsers1 is
+MSMARCOEmbeddingProduct, except MSMARCOSiftEmbeddingProduct (sparse and dense)
+in `contbk_sparse_dense_12B`.
+
+| Template | GleamBookUsers0 | GleamBookUsers1 | GleamBookUsers2 | Items |
 |---|---|---|---|---|
 | `single_template` | `8M` (7 indexes/7 queries) | `8M` (7/7) | `1M` (4/4) | 18,683,646 |
 | `sparse_dense_500M` | `GB0_C01..GB0_C10` (3/3 each) | `GB1_C01..GB1_C15` (4/4) | `200M` (8/8) | 421,045,575 |
 | `sparse_dense_1B` | `GB0_C01..GB0_C20` (3/3) | `GB1_C01..GB1_C30` (4/4) | `500M` (4/4) | 942,091,150 |
 | `sparse_bhive_44M` | `GB0_C01..GB0_C05` (5/5) | — | — | 44,209,115 |
+| `contbk_sparse_dense_12B` | `GB0_C001..GB0_C100`, 13 with 1/1 | `GB1_C001..GB1_C100`, 13 with 1/1 | `GB2_C01..GB2_C10` (1B each), 2 with 1/1 | 11,768,364,600 |
+
+`contbk_sparse_dense_12B` (for continuous backup runs): most collections have
+no index or query. Each indexed collection has one index and the query it
+serves, at collections 4, 12, 19, 27, 35, 42, 50, 58, 65, 73, 81, 88 and 96 of
+an MSMARCO* bucket and 3 and 8 of GleamBookUsers2:
+- GleamBookUsers0: 4 BHIVE sparse (plain, `INCLUDE (size)`, `(size, color)`, `(size, country)`), 4 composite sparse (`(size, sparse)`, `(sparse)`, `(color, size, sparse)`, `(country, size, sparse)`), 5 scalar (`(size)` and `(size, color, brand)` twice, `(country, type, review)` once).
+- GleamBookUsers1: BHIVE 1 sparse (plain) and 2 dense (`INCLUDE (brand, id)`, `INCLUDE (id)`); composite 3 sparse (`(size, sparse)`, `(color, size, sparse)`, `(country, size, sparse)`) and 2 dense (`(brand, color, size, embedding, id)`, `(brand, color, embedding, id)`); the same 5 scalar.
+- GleamBookUsers2: BHIVE `INCLUDE (id)` with the unfiltered query, composite `(brand, color, size, embedding, id)` with the brand/color/size query.
+- The 6 dense indexes cycle SQ8, RaBitQ, PQ128x8 (`L2_SQUARED`, nProbe 20).
+- Pass `mockVector=True`, for GleamBookUsers1's dense queries.
 
 `sparse_bhive_44M`: every collection has the same 4 BHIVE sparse vector
 indexes on `sparse` (plain, and `INCLUDE (size)`, `(size, color)`,
@@ -363,7 +392,7 @@ In GleamBookUsers1 the `(sparse)` index pairs with the unfiltered query, and
   - The templates point `baseFilePath` at `/mnt/nfsdata/bigann` on the NFS share. It holds `bigann_base.bvecs`, `bigann_query.bvecs` and `idx_{1,2,5,10,20,50,100,200,500,1000}M.ivecs`.
   - The share **squashes root**, so root can read but not write. Any code that opens these files must use `'rb'`, not `'+rb'`. The old `'+rb'` caused `PermissionError` and killed the siftBigANN query thread.
   - If `bigann_base.bvecs` is missing, DocLoader downloads `bigann_base.bvecs.gz` from ftp.irisa.fr (`FileDownload.checkDownload`). That is a very large download.
-- **MSMARCO data:** `vecFilePath` (`/mnt/nfsdata/collection.vecs`) must exist on the DocLoader host.
+- **MSMARCO data:** `vecFilePath` (`/mnt/nfsdata/collection.vecs`) must exist on the DocLoader host. MSMARCOSiftEmbeddingProduct also reads its `baseFilePath` (`/mnt/nfsdata/bigann/bigann_base.bvecs`) there.
 - **DocLoader:** `--launch_java_doc_loader` starts it on the testrunner host with `load_docs_using=sirius_java_sdk`, so "DocLoader host" and "testrunner host" are usually the same machine.
 - **cbcontbk restores:**
   - `opd.py` sets `cbcontbk_cmd_timeout = 86400`.
@@ -381,7 +410,7 @@ In GleamBookUsers1 the `(sparse)` index pairs with the unfiltered query, and
    - Those loaders map collections to definitions by sorted position, and `_loader_dict` by insertion order, with `_default` taking index 0.
    - They give every collection the bucket's full `ops`.
    - The template path looks definitions up by name and uses per-collection rates.
-4. **Keep `_template_loader` in sync** with `load_sift_data` / `load_msmarco_data`. The intended differences are only per-collection `ops` and `process_concurrency`, name lookup, cluster credentials, and `never_started_timeout=-1`. If the framework loaders gain or change arguments, mirror them.
+4. **Keep `_template_loader` in sync** with `load_sift_data` / `load_msmarco_data`. The intended differences are only per-collection `ops` and `process_concurrency`, name lookup, cluster credentials, `never_started_timeout=-1`, and stall detection left on for siftBigANN (no `stall_timeout=-1`). If the framework loaders gain or change arguments, mirror them.
 5. **`n1ql_identifier()` must leave plain identifiers unchanged**, so val_type statement text doesn't change. Use it for every keyspace part in any new N1QL built from bucket/scope/collection names.
 6. **`QueryLoad.queryVectors` is a process-wide class cache**, which is why all siftBigANN buckets must share one `baseFilePath`.
 7. **Vector dataset files are opened read-only** (`'rb'`).
@@ -429,8 +458,8 @@ Don't mistake them for template bugs.
    - every rate ≥ its pc.
 
    Then size `threads_to_use` from the task counts the validation below prints.
-8. Keep `2i` counts consistent with the `indexes` / `queries` lists.
-9. Validate offline, without a cluster or TAF dependencies, from the repo root:
+8. Keep `2i` counts consistent with the `indexes` / `queries` lists, and give every MSMARCO* collection with queries a `queryParams` list.
+9. Validate offline with Python 3.10+ (`workload_template.py` uses `zip(strict=...)`), without a cluster or TAF dependencies, from the repo root:
 
 ```bash
 python3 - <<'EOF'
@@ -448,7 +477,7 @@ wt = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wt)
 
 PC = 20  # the run's pc param
-for name in ("single_template", "sparse_dense_500M", "sparse_dense_1B", "sparse_bhive_44M"):
+for name in ("single_template", "sparse_dense_500M", "sparse_dense_1B", "sparse_bhive_44M", "contbk_sparse_dense_12B"):
     template = wt.load_template(wt.resolve_template_path(name))
     errors = wt.template_errors(template, PC)
     print(f"{name}: {'OK' if not errors else errors}")
