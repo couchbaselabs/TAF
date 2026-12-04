@@ -486,7 +486,8 @@ class ContinuousBackupUtil(object):
                                    continuous_backup_interval=5, obj_staging_dir=None):
         """
         PITR-restore each magma bucket (not default or ephemeral) into
-        restore_<bucket> and check it matches the source bucket's item count.
+        restore_<bucket> and check it has as many items as the source's
+        live collections (see _live_item_count).
 
         Assumes the repo exists with a base backup (the base class sets this
         up when cont_bkp_test is set) and that loads have finished. Waits for
@@ -506,12 +507,13 @@ class ContinuousBackupUtil(object):
         self.log.info("Starting backup and restore verification")
         self.log.info("=" * 80)
 
-        # Get document counts before any operations
-        original_item_counts = {}
         for bucket in buckets:
-            original_item_counts[bucket.name] = \
-                bucket_util.get_buckets_item_count(cluster, bucket.name)
-            self.log.info(f"Original item count for {bucket.name}: {original_item_counts[bucket.name]}")
+            self.log.info(
+                f"Item count for {bucket.name}: "
+                f"{self._live_item_count(bucket_util, cluster, bucket.name)} "
+                f"in live collections, "
+                f"{bucket_util.get_buckets_item_count(cluster, bucket.name)} "
+                f"in bucket stats")
 
         # A copy: creating restore buckets appends to cluster.buckets, which
         # callers pass in as `buckets`
@@ -556,8 +558,10 @@ class ContinuousBackupUtil(object):
 
                 end_time = time.time() + 300  # 5 minutes
                 while time.time() < end_time:
-                    expected_count = bucket_util.get_buckets_item_count(cluster, bucket.name)
-                    cont_restored_count = bucket_util.get_buckets_item_count(cluster, restore_bucket_name)
+                    expected_count = self._live_item_count(
+                        bucket_util, cluster, bucket.name)
+                    cont_restored_count = self._live_item_count(
+                        bucket_util, cluster, restore_bucket_name)
                     self.log.info(f"Continuous restore count: {cont_restored_count}, Expected: {expected_count}")
                     if cont_restored_count == expected_count:
                         break
@@ -571,6 +575,21 @@ class ContinuousBackupUtil(object):
 
         self.log.info("Backup and restore verification completed successfully")
         self.log.info("=" * 80)
+
+    @staticmethod
+    def _live_item_count(bucket_util, cluster, bucket_name):
+        """
+        Items in the bucket's current collections, outside _system, summed
+        from cbstats on every KV node. The bucket's itemCount keeps counting
+        a dropped collection's items until KV purges them, which can take
+        longer than a test waits (PITR restore skips them, rightly).
+        """
+        stats = bucket_util.get_doc_count_per_collection(
+            cluster, Bucket({"name": bucket_name}))
+        return sum(collection["items"]
+                   for scope, collections in stats.items()
+                   if isinstance(collections, dict) and scope != "_system"
+                   for collection in collections.values())
 
     def _create_restore_bucket(self, bucket_util, cluster, restore_bucket_name, source_bucket):
         """Create the restore bucket like source_bucket. The source is kept:
