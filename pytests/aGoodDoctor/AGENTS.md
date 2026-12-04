@@ -269,7 +269,7 @@ tasks hold every thread for days and the later buckets get no mutations.
 | Rollback (`rollback=True`) | `OPD.trigger_rollback`, which calls `template_rollback_load` | 1000 create-only docs per collection under `rollback_docs_<n>-`, at the `ops` share and `process_concurrency` |
 | print_stats | `OPD.print_stats` | Crud table skipped; those attributes only exist after `generate_docs` |
 | ClusterOpsVolume end | end guard | Skips the val_type-only `doc_loading_tm.getAllTaskResult()` |
-| Backup / restore / PITR | `restore_with_workloads_paused` and the backup helpers | Unchanged; they work per bucket name |
+| Backup / restore / PITR | `restore_with_workloads_paused` and the backup helpers | Unchanged; they work per bucket name. Retried as in [Runtime environment](#runtime-environment) |
 
 Apart from ClusterOpsVolume's end guard, ClusterOpsVolume and
 SystemTestIndexer contain no template code. They inherit the behaviour through
@@ -399,6 +399,12 @@ In GleamBookUsers1 the `(sparse)` index pairs with the unfiltered query, and
   - That only reaches the SSH read when the checkout includes the `CbContBk` timeout propagation (commit `cef174441`: `cbcontbk.py` passes `timeout=self.cmd_timeout` to `CbCmdBase._execute_cmd`). Without it, `execute_command` falls back to its default of **600s**.
   - A user reached over sudo takes the channel branch of `execute_command_raw`, which hard-codes 900s.
   - `_restore_using_continuous_backup` waits (`ContinuousBackupUtil.wait_for_activity_end`, up to 1 h + 3 activity intervals) until the newest restore point is restorable before disabling continuous backup. On 8.5.0-1525+ data outside a closed activity interval is cut off by the disable.
+- **Backup/restore retries** (`opd.py`, `_run_backup_tool_with_retries`), for every cbbackupmgr backup/restore and cbcontbk restore:
+  - A failed attempt is retried up to 5 times with `--resume`, then up to 5 times with `--purge`, 30s apart. If all 11 fail, the test fails right there.
+  - Failed means: an output line starting with "error", stderr, no output, or output that didn't finish (cbbackupmgr's "completed successfully" line missing; cbcontbk not ending with its summary table). A killed command prints no error.
+  - Each failed attempt is logged as critical and kept in `self.backup_restore_failures`. With `get-cbcollect-info=True` the tool's collect-logs zip is copied to `logs_folder` right after it; cbcontbk's includes the failed restore's log.
+  - After an exception (e.g. an SSH read timeout) the retry first waits for the tool's process to exit, since it would hold the archive's lock. The pattern only matches `cbcontbk restore`, not the server's own `cbcontbk backup` daemon.
+  - Every test that backs up or restores ends with `fail_on_backup_restore_failures()`, which fails it listing each failed attempt and its logs, even if a retry made it good. `ClusterOpsVolume` checks only when it is the test itself, not a step of `test_30TB_10K_collections_cont_backup`.
 
 ---
 

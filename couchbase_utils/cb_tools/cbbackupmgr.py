@@ -259,9 +259,14 @@ class CbBackupMgr(CbCmdBase):
                 filter_keys=None, filter_values=None,
                 allow_non_worm=False, force_updates=False,
                 include_data=None, obj_staging_dir=None,
-                client_cert=None, client_key=None, start=None, end=None):
+                client_cert=None, client_key=None, start=None, end=None,
+                resume=False, purge=False):
         """
         Execute cbbackupmgr restore command
+        :param resume bool: Continue the last restore from where it failed
+                            (--resume)
+        :param purge bool: Drop the last failed restore's progress and
+                           restart it from zero (--purge)
         :param start str: First backup to restore (--start): name, 1-based
                           index or date. Default: oldest.
         :param end str: Last backup to restore, inclusive (--end).
@@ -331,6 +336,11 @@ class CbBackupMgr(CbCmdBase):
 
         if force_updates:
             cmd += " --force-updates"
+
+        if resume:
+            cmd += " --resume"
+        if purge:
+            cmd += " --purge"
 
         cmd += self.cli_flags
         cmd = self._append_client_cert_flags(cmd, client_cert, client_key)

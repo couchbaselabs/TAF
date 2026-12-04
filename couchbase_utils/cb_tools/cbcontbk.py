@@ -201,7 +201,7 @@ class CbContBk(CbCmdBase):
     def restore(self, archive_path, repo_name,
                 location, temp_dir, cluster_host=None, threads=8, timestamp=None,
                 include_data=None, map_data=None, obj_staging_dir=None,
-                skip_activity_validation=False):
+                skip_activity_validation=False, resume=False, purge=False):
         """
         Restores a continuous backup to a specified point in time.
         :param archive_path: Path to the traditional backup location
@@ -231,6 +231,10 @@ class CbContBk(CbCmdBase):
                           activity-interval or missing-vBucket checks, the
                           pre-1525 behaviour. Only for tests of that flag:
                           using it elsewhere hides the validation.
+        :param resume: Continue the last restore in temp_dir from where it
+                       failed (--resume)
+        :param purge: Drop the last failed restore's progress in temp_dir
+                      and restart it from zero (--purge)
         """
         if cluster_host is None:
             if CbServer.use_https:
@@ -253,6 +257,10 @@ class CbContBk(CbCmdBase):
             cmd += f" --map-data {map_data}"
         if skip_activity_validation:
             cmd += " --skip-activity-validation"
+        if resume:
+            cmd += " --resume"
+        if purge:
+            cmd += " --purge"
 
         cmd += self.cli_flags
 

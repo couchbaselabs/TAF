@@ -35,6 +35,18 @@ from TestInput import TestInputServer, TestInputSingleton
 from gsiLib.gsiHelper import GsiHelper
 from cb_server_rest_util.query.query_api import QueryRestAPI
 from collections import defaultdict
+from functools import partial
+from typing import NamedTuple
+
+
+class BackupRestoreFailure(NamedTuple):
+    """One failed backup/restore attempt, kept until the end of the test."""
+    operation: str  # e.g. "cbcontbk restore to 2026-12-04T13:25:00Z"
+    attempt: int  # 1-based
+    flag: str  # "", "--resume" or "--purge"
+    time: str  # UTC start of the attempt
+    error: str
+    logs: tuple  # local paths of the logs collected right after it
 
 
 class OPD:
@@ -1390,6 +1402,9 @@ class OPD:
         continuous backup / PITR:
             disable cont-backup -> for each recorded timestamp, in order:
             flush -> restore -> monitor; then re-enable cont-backup
+
+        Each backup and restore is retried; see
+        _run_backup_tool_with_retries().
         """
         if self.drBackup is None:
             self.log.info("No backup configured for this run; skipping restore")
@@ -1400,36 +1415,215 @@ class OPD:
         else:
             self._restore_using_continuous_backup()
 
+    # A failed backup/restore is retried up to this many times with --resume,
+    # then up to as many times with --purge
+    BACKUP_RESTORE_RETRIES = 5
+    BACKUP_RESTORE_RETRY_WAIT = 30  # seconds between attempts
+    # cbcontbk's restore staging dir (-d). Both tools' collect-logs zips go
+    # here too.
+    BACKUP_TOOLS_TMP_DIR = "/data/tmp"
+    # What holds the archive's lock while it runs, per tool. "[c]" keeps
+    # pgrep from matching the shell running it.
+    BACKUP_TOOL_PROCESS = {"cbbackupmgr": "[c]bbackupmgr (backup|restore)",
+                           "cbcontbk": "[c]bcontbk restore"}
+
+    @staticmethod
+    def _backup_tool_error(output, error):
+        """
+        Why a cbbackupmgr/cbcontbk command failed, or None if it succeeded.
+
+        The wrappers only log a failure and return (output, error). It shows
+        as stderr, no output, or an output line starting with "error". A
+        healthy run's summary table cells start with "|".
+        """
+        error_lines = [line.strip() for line in output or []
+                       if line.strip().lower().startswith("error")]
+        if error_lines:
+            return "; ".join(error_lines)
+        if error:
+            return "stderr: " + " ".join(error)
+        if not output:
+            return "no output"
+        return None
+
+    @staticmethod
+    def _backup_tool_unfinished(tool, output):
+        """
+        Why a backup/restore that reported no error still didn't finish, or
+        None if it did. A killed one (OOM, node restart) prints no error,
+        only cut-off progress output.
+
+        cbbackupmgr ends with "<Backup|Restore> completed successfully".
+        cbcontbk prints no such line; a finished restore ends with its
+        summary table.
+        """
+        lines = [line.strip() for line in output or [] if line.strip()]
+        if tool == "cbbackupmgr":
+            finished = any("completed successfully" in line for line in lines)
+        else:
+            finished = bool(lines) and lines[-1].startswith("|")
+        if finished:
+            return None
+        return f"didn't finish, output stops at: {lines[-1] if lines else ''!r}"
+
     def _assert_cbbackupmgr_succeeded(self, output, error, operation):
         """
-        CbBackupMgr's config/backup/merge/restore only log failures and
-        return (output, error), so an unchecked call lets a missing repo or a
-        failed backup surface much later -- as a restore that finds nothing
-        to restore, or as a doc-count mismatch once monitoring times out.
-        Fail here with the cbbackupmgr output instead.
-
-        Safe against a healthy run's output: cbbackupmgr prints its
-        per-bucket summary with '| Received | Errored | Skipped |' header
-        cells, which start with '|' rather than 'error'.
+        Fail now if an unretried cbbackupmgr command (config, merge) failed,
+        instead of as a missing repo or a doc-count mismatch hours later.
         """
-        error_lines = [line for line in (output or [])
-                       if line.strip().lower().startswith("error")]
-        if error or not output or error_lines:
-            self.fail(f"cbbackupmgr {operation} failed. "
+        failure = self._backup_tool_error(output, error)
+        if failure:
+            self.fail(f"cbbackupmgr {operation} failed: {failure}. "
                       f"stdout: {output}, stderr: {error}")
 
-    def _assert_cbcontbk_restore_succeeded(self, output, error, timestamp):
+    def _run_backup_tool_with_retries(self, tool, operation, command):
         """
-        CbContBk.restore only logs failures and returns (output, error), so
-        an unchecked call lets a failed or partial restore surface much later
-        as a doc-count mismatch, after monitoring has burned restore_timeout.
-        Fail here with the cbcontbk output instead.
+        Run a backup or restore. Retry a failure up to BACKUP_RESTORE_RETRIES
+        times with --resume, then as many times with --purge.
+
+        tool: "cbbackupmgr" or "cbcontbk", whose logs a failure collects.
+        command(resume, purge): runs it once, returns (output, error).
+
+        Every failed attempt is logged and kept in
+        self.backup_restore_failures with the logs collected right after it,
+        so the test fails at its end (fail_on_backup_restore_failures). If
+        every attempt fails, the test fails here, listing every failed
+        attempt so far: the steps after it need this backup or restore.
         """
-        error_lines = [line for line in (output or [])
-                       if line.strip().lower().startswith("error")]
-        if error or not output or error_lines:
-            self.fail(f"cbcontbk restore to timestamp {timestamp} failed. "
-                      f"stdout: {output}, stderr: {error}")
+        flags = ([""] + ["--resume"] * self.BACKUP_RESTORE_RETRIES
+                 + ["--purge"] * self.BACKUP_RESTORE_RETRIES)
+        for attempt, flag in enumerate(flags, start=1):
+            if attempt > 1:
+                self.sleep(self.BACKUP_RESTORE_RETRY_WAIT,
+                           f"Wait before retrying {operation} with {flag}")
+            started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            raised = False
+            try:
+                output, error = command(resume=flag == "--resume",
+                                        purge=flag == "--purge")
+                reason = (self._backup_tool_error(output, error)
+                          or self._backup_tool_unfinished(tool, output))
+            except Exception as e:
+                raised = True
+                reason = f"{type(e).__name__}: {e}"
+            if reason is None:
+                if attempt > 1:
+                    self.log.warning(f"{operation} succeeded on attempt "
+                                     f"{attempt} ({flag})")
+                return
+            failure = BackupRestoreFailure(
+                operation, attempt, flag, started, reason,
+                tuple(self._collect_backup_tool_logs(tool)))
+            self.log.critical("Backup/restore attempt failed: "
+                              + self._describe_backup_restore_failure(failure))
+            self.backup_restore_failures.append(failure)
+            if raised:
+                # E.g. an SSH read timeout: the command can still be running
+                # and would hold the archive's lock against the retry
+                self._wait_for_backup_tool_to_exit(tool)
+        self.fail(f"{operation} failed all {len(flags)} attempts. Every "
+                  f"failed backup/restore attempt so far:\n"
+                  + self._format_backup_restore_failures(
+                      self.backup_restore_failures))
+
+    def _backup_tool_mgr(self, tool):
+        """The CLI wrapper that runs `tool` on the backup node."""
+        if tool == "cbbackupmgr":
+            return self.drBackup
+        return self.drContBackup.cont_bk_mgr
+
+    def _collect_backup_tool_logs(self, tool):
+        """
+        Collect `tool`'s logs right after a failed attempt and copy them to
+        logs_folder, as teardown_backup_locations() does for a failed test.
+        Returns the copied paths; none without get-cbcollect-info.
+
+        Both tools write their zip to BACKUP_TOOLS_TMP_DIR. For cbcontbk
+        that is the restore's staging dir, so the zip holds the failed
+        restore's own log. A copied zip is removed from the node, so the
+        next collection only finds its own.
+        """
+        if not self.get_cbcollect_info:
+            return []
+        mgr = self._backup_tool_mgr(tool)
+        shell = mgr.shellConn
+        remote_dir = self.BACKUP_TOOLS_TMP_DIR
+        local_dir = TestInputSingleton.input.param("logs_folder", "/tmp")
+
+        def remote_zips():
+            output, _ = shell.execute_command(
+                f"ls {remote_dir}/*.zip 2>/dev/null")
+            return {line.strip().split("/")[-1] for line in output
+                    if line.strip()}
+
+        paths = []
+        try:
+            shell.execute_command(f"mkdir -p {remote_dir}")
+            before = remote_zips()
+            if tool == "cbbackupmgr":
+                mgr.collect_logs(archive_dir=self.backup_archive,
+                                 output_dir=remote_dir)
+            else:
+                mgr.collect_logs(location=self.continuous_backup_location,
+                                 temp_dir=remote_dir)
+            for name in sorted(remote_zips() - before):
+                if shell.get_file(remote_dir, name, local_dir):
+                    shell.execute_command(f"rm -f {remote_dir}/{name}")
+                    paths.append(os.path.join(local_dir, name))
+                else:
+                    paths.append(f"{shell.ip}:{remote_dir}/{name} "
+                                 f"(copy failed)")
+        except Exception as e:
+            self.log.error(f"Collecting {tool} logs failed: {e}")
+        return paths
+
+    def _wait_for_backup_tool_to_exit(self, tool):
+        """Wait, up to restore_timeout, for `tool` to stop running."""
+        shell = self._backup_tool_mgr(tool).shellConn
+        pattern = self.BACKUP_TOOL_PROCESS[tool]
+        deadline = time.time() + self.restore_timeout
+        while time.time() < deadline:
+            output, _ = shell.execute_command(f"pgrep -f '{pattern}'")
+            if not output:
+                return
+            self.sleep(60, f"Waiting for {tool} to exit before retrying")
+        self.log.warning(f"{tool} still running after {self.restore_timeout}s; "
+                         f"retrying anyway")
+
+    def _describe_backup_restore_failure(self, failure):
+        if failure.logs:
+            logs = ", ".join(failure.logs)
+        elif self.get_cbcollect_info:
+            logs = "none, collection failed (see test log)"
+        else:
+            logs = "not collected (get-cbcollect-info=False)"
+        return (f"{failure.operation}, attempt {failure.attempt} "
+                f"({failure.flag or 'no flag'}) at {failure.time}: "
+                f"{failure.error}. Logs: {logs}")
+
+    def _format_backup_restore_failures(self, failures):
+        return "\n".join(
+            f"  {number}. {self._describe_backup_restore_failure(failure)}"
+            for number, failure in enumerate(failures, start=1))
+
+    def fail_on_backup_restore_failures(self):
+        """
+        Fail the test if any backup/restore attempt failed, even one a retry
+        made good. Call at the end of every test that backs up or restores.
+        """
+        if self.backup_restore_failures:
+            self.fail(f"{len(self.backup_restore_failures)} backup/restore "
+                      f"attempt(s) failed:\n"
+                      + self._format_backup_restore_failures(
+                          self.backup_restore_failures))
+
+    def _cbbackupmgr_backup(self):
+        """Back the cluster up into the repo, with retries."""
+        self._run_backup_tool_with_retries(
+            "cbbackupmgr", "cbbackupmgr backup",
+            partial(self.drBackup.backup, self.backup_archive,
+                    self.backup_repo, cluster_host=self.backup_cluster_host,
+                    threads=60))
 
     def _restore_using_cbbackupmgr(self):
         """
@@ -1445,14 +1639,9 @@ class OPD:
                 self.cluster, bucket.name)
             for bucket in self.cluster.buckets}
 
-        output, error = self.drBackup.backup(
-            self.backup_archive, self.backup_repo,
-            cluster_host=self.backup_cluster_host,
-            threads=60)
-        self.log.info(f"Backup Output: {output}\n\n Backup Error: {error}")
-        # Fail before the flush below, which would otherwise empty the
-        # buckets with no good backup to restore them from.
-        self._assert_cbbackupmgr_succeeded(output, error, "backup")
+        # Fails the test, if every attempt fails, before the flush below
+        # empties the buckets with no good backup to restore them from
+        self._cbbackupmgr_backup()
 
         # merge_all_backups() raises for an object-store archive, which
         # cbbackupmgr cannot merge. Skipping the merge still leaves a
@@ -1474,11 +1663,11 @@ class OPD:
 
         self.bucket_util.flush_all_buckets(self.cluster)
 
-        output, error = self.drBackup.restore(
-            self.backup_archive, self.backup_repo,
-            cluster_host=self.backup_cluster_host, threads=60)
-        self.log.info(f"Restore Output: {output}\n\n Restore Error: {error}")
-        self._assert_cbbackupmgr_succeeded(output, error, "restore")
+        self._run_backup_tool_with_retries(
+            "cbbackupmgr", "cbbackupmgr restore",
+            partial(self.drBackup.restore, self.backup_archive,
+                    self.backup_repo, cluster_host=self.backup_cluster_host,
+                    threads=60))
 
         # The single restore above repopulates every bucket concurrently, so
         # the buckets share one deadline rather than getting restore_timeout
@@ -1567,17 +1756,14 @@ class OPD:
                             % (timestamp, items_per_bucket))
             # One restore per timestamp: cbcontbk replays every bucket in
             # the repo, so this is per-cluster and not per-bucket.
-            output, error = self.drContBackup.trigger_restore(
-                cluster=self.cluster,
-                archive=self.backup_archive,
-                repo=self.backup_repo,
-                cont_backup_location=self.continuous_backup_location,
-                staging_dir="/data/tmp",
-                timestamp=timestamp,
-                threads=60)
-            self.log.info(f"PITR Output: {output}\n\n PITR Error: {error}")
-            self._assert_cbcontbk_restore_succeeded(output, error,
-                                                    timestamp)
+            self._run_backup_tool_with_retries(
+                "cbcontbk", f"cbcontbk restore to {timestamp}",
+                partial(self.drContBackup.trigger_restore,
+                        cluster=self.cluster, archive=self.backup_archive,
+                        repo=self.backup_repo,
+                        cont_backup_location=self.continuous_backup_location,
+                        staging_dir=self.BACKUP_TOOLS_TMP_DIR,
+                        timestamp=timestamp, threads=60))
 
             # Monitoring is per-bucket and sequential. The buckets share
             # one deadline because the restore above repopulates them
@@ -2502,12 +2688,7 @@ class OPD:
         cont_bkp_wait = 60 * self.continuous_backup_interval * 2
         for step in order:
             if step == "traditional_backup":
-                output, error = self.drBackup.backup(
-                    self.backup_archive, self.backup_repo,
-                    cluster_host=self.backup_cluster_host,
-                    threads=60)
-                self.log.info(f"Backup Output: {output}\n\n Backup Error: {error}")
-                self._assert_cbbackupmgr_succeeded(output, error, "backup")
+                self._cbbackupmgr_backup()
             elif step in ("record_timestamp", "record_everything"):
                 if self.cont_bkp_test:
                     self.sleep(cont_bkp_wait, "Sleep for a while before recording "

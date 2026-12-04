@@ -689,8 +689,9 @@ class ContinuousBackupUtil(object):
     def trigger_restore(self, cluster, archive='/data/backups', repo='magma',
                         cont_backup_location='/mnt/nfs_data/continuous_backup',
                         staging_dir='/data/tmp', timestamp=None,
-                        threads=8, obj_staging_dir=None):
-
+                        threads=8, obj_staging_dir=None,
+                        resume=False, purge=False):
+        """cbcontbk restore; resume/purge retry a failed one (see CbContBk.restore)."""
         self.log.info('Restore backup using cbcontbk')
         return self.cont_bk_mgr.restore(archive_path=archive,
                                         repo_name=repo,
@@ -699,7 +700,8 @@ class ContinuousBackupUtil(object):
                                         timestamp=timestamp,
                                         threads=threads,
                                         cluster_host=f"http://{cluster.master.ip}:8091",
-                                        obj_staging_dir=obj_staging_dir)
+                                        obj_staging_dir=obj_staging_dir,
+                                        resume=resume, purge=purge)
 
     def collect_continuous_backup_logs_on_failure(self, backup_location='/data/continuous_backups',
                                                    obj_staging_dir=None):

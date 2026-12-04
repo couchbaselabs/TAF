@@ -170,6 +170,9 @@ class Murphy(BaseTestCase, OPD, WorkloadTemplateMixin):
         self.drBackup = None
         self.drContBackup = None
         self.continuous_backup_timestamps = list()
+        # Failed backup/restore attempts, reported by
+        # fail_on_backup_restore_failures() at the end of the test
+        self.backup_restore_failures = []
 
         self.continuous_backup_strategy = self.input.param("continuous_backup_strategy", None)
         if self.continuous_backup_strategy not in [None, "incremental_backup"]:
@@ -657,6 +660,7 @@ class Murphy(BaseTestCase, OPD, WorkloadTemplateMixin):
         # be parked before the flush, or the item count captured to verify the
         # restore is taken while docs are still being written.
         self.restore_with_workloads_paused()
+        self.fail_on_backup_restore_failures()
 
     def initial_setup(self):
         if self.cluster.sdk_client_pool is None:
@@ -1795,6 +1799,10 @@ class Murphy(BaseTestCase, OPD, WorkloadTemplateMixin):
             self.doc_loading_tm.getAllTaskResult()
             for task in tasks:
                 self.assertTrue(task.result, "Validation Failed for: %s" % task.taskName)
+        # test_30TB_10K_collections_cont_backup runs this as a step and checks
+        # at its own end
+        if self._testMethodName == "ClusterOpsVolume":
+            self.fail_on_backup_restore_failures()
 
     def SystemTestIndexer(self):
         self.loop = 1
@@ -2199,6 +2207,7 @@ class Murphy(BaseTestCase, OPD, WorkloadTemplateMixin):
             self.mutation_th.join()
 
         self.log.info("Volume Test Run Complete")
+        self.fail_on_backup_restore_failures()
 
     def normal_mutations(self):
         self.create_perc = 25
@@ -2558,3 +2567,4 @@ class Murphy(BaseTestCase, OPD, WorkloadTemplateMixin):
 
             loop_index += 1
             mutation_num += 1
+        self.fail_on_backup_restore_failures()
