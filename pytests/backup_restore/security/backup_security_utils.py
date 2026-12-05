@@ -462,17 +462,19 @@ class BackupSecurityHelpers:
                 )
         return logged
 
-    def sec_scan(self, label, roots, kinds, area, why, exclude_prefixes=(), with_base64=False):
+    def sec_scan(self, label, roots, kinds, area, why, exclude_prefixes=(), with_base64=False, skip_tokens=()):
         """Report each file under `roots` holding a token of `kinds`.
 
         Once per (area, token, file) per test; `why` (why the file must not hold
-        it) goes in the report. Return {file path: set of tokens}.
+        it) goes in the report. `skip_tokens` are not looked for. Return {file
+        path: set of tokens}.
         """
         searchable = (
             self.sec_tokens.with_base64(*kinds)
             if with_base64
             else {value: value for value in self.sec_tokens.values(*kinds)}
         )
+        searchable = {value: token for value, token in searchable.items() if token not in skip_tokens}
         hits = self.sec_grep(roots, searchable, exclude_prefixes)
         for path, tokens in sorted(hits.items()):
             fresh = [token for token in sorted(tokens) if not self.sec_findings.seen((area, token, path))]

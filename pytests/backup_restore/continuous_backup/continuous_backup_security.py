@@ -7,8 +7,9 @@ backup_restore/security/backup_security_utils.py.
 
 cbcontbk shares cbbackupmgr's argument logging (tools-common, MB-74352) and
 restore machinery, but logs restore, restore-continuous and collect-logs to
-<tmp dir>/logs/<command>-0.log, never encrypted, even when the continuous
-backup location and archive are. So:
+<tmp dir>/logs/<command>-0.log. Since 8.5.0-1566 (MB-75627) a restore given
+a KMS key encrypts its log, and collect-logs given the key decrypts it into
+its bundle. Every other log is plaintext. So:
 
 - Every secret flag of those commands must show ***** in those logs, in
   every form (--flag value, --flag=value, -flag value, values starting with
@@ -16,11 +17,13 @@ backup location and archive are. So:
   --client-key-password, --obj-*, --km-*, --salt.
 - Real credentials (backup user, KMS and object store keys) must be nowhere:
   logs, collect-logs bundles, location, staging dir, archive, server logs,
-  cbcontbk output.
+  cbcontbk output. An access key ID is the exception in server logs: the
+  Credential Store treats it as an identifier, returning it from
+  GET /settings/credentials and logging it.
 - With an encrypted location / archive, repository contents (bucket, scope,
   collection names, keys, values, filter expressions) must not be readable
-  in those logs, the location, the node's staging dir
-  (<data path>/@continuous_backup), the archive or the restore temp dir
+  in the log of a restore given its key, the location, the node's staging
+  dir (<data path>/@continuous_backup), the archive or the restore temp dir
   (incl. an interrupted restore's state and downloads); `cbcontbk info` must
   list no bucket name without the key.
 - An interrupted restore must leave no path named after a bucket; --resume
@@ -34,6 +37,7 @@ import posixpath
 import shlex
 import time
 import uuid
+import zipfile
 
 from backup_restore.continuous_backup.continuous_backup_base import ContinuousBackupBase
 from backup_restore.security.backup_security_utils import MASKED_FLAGS, BackupSecurityHelpers, SecurityTokens
@@ -83,6 +87,9 @@ class ContinuousBackupSecurityTest(ContinuousBackupBase, BackupSecurityHelpers):
         # Repository contents in cbcontbk's logs only matter if what they
         # describe is encrypted
         self.backup_encrypted = self.location_encrypted or self.archive_encrypted
+        # _contbk gives every command the KMS key, so a restore's log is
+        # encrypted (MB-75627)
+        self.restore_log_encrypted = self.cont_bk_mgr.kms_provider is not None
         self.user = None
         self.target_bucket = None
         self.log.info(
@@ -111,7 +118,12 @@ class ContinuousBackupSecurityTest(ContinuousBackupBase, BackupSecurityHelpers):
     # Setup helpers
     # ------------------------------------------------------------------
     def _register_framework_secrets(self):
-        """Register the framework's real KMS and object store credentials as secrets."""
+        """Register the framework's real KMS and object store credentials as secrets.
+
+        Their access key IDs also go in self.access_key_ids: the server-log
+        scan skips them (see the module docstring).
+        """
+        self.access_key_ids = set()
         flag_sets = []
         if self.kms_provider is not None and self.kms_provider.km_key_url:
             flag_sets.append(self.kms_provider.get_km_flags(self.shell))
@@ -123,6 +135,8 @@ class ContinuousBackupSecurityTest(ContinuousBackupBase, BackupSecurityHelpers):
             for index, arg in enumerate(argv[:-1]):
                 if arg.lstrip("-") in MASKED_FLAGS:
                     self.sec_tokens.add(SecurityTokens.SECRET, argv[index + 1], f"real credential given with {arg}")
+                if arg.lstrip("-") in ("km-access-key-id", "obj-access-key-id"):
+                    self.access_key_ids.add(argv[index + 1])
 
     def _create_backup_user(self):
         tokens = self.sec_tokens
@@ -270,6 +284,60 @@ class ContinuousBackupSecurityTest(ContinuousBackupBase, BackupSecurityHelpers):
         self.sec_check_log_line(label, log_path, new_lines, subcommand, cmd, check_content)
         return output + error
 
+    def _probe_with_key(self, label, log_dir, cmd):
+        """Run a restore given the KMS key; its fresh `log_dir` must hold an encrypted log.
+
+        cbcontbk keeps the KMS-wrapped log key beside that log. Nothing in
+        `log_dir` may be readable. A plaintext *.log there (cbcontbk warns
+        and falls back to one if KMS can't wrap the log key) is checked like
+        any other log, repository contents included.
+        """
+        output, error = self.sec_run(cmd, label)
+        files = self.sec_list(f"{log_dir}/*")
+        if not self.sec_findings.check(
+            bool(files),
+            "PRECONDITION",
+            f"{label}: nothing was written to {log_dir}, so this probe checked nothing. Command: {cmd}",
+        ):
+            return output + error
+        encrypted = {path for path in files if self.sec_is_encrypted_file(path)}
+        plaintext = [path for path in files if path.endswith(".log") and path not in encrypted]
+        self.sec_findings.check(
+            bool(encrypted) and not plaintext,
+            "ENCRYPTION",
+            f"{label}: the restore was given the KMS key, but {log_dir} holds "
+            + (f"plaintext {plaintext}" if plaintext else f"no encrypted log: {files}"),
+        )
+        for path in plaintext:
+            lines = self.sec_lines_after(path, 0)
+            self.sec_check_log_line(label, path, lines, shlex.split(cmd)[1], cmd, check_content=True)
+        self.sec_scan(
+            label,
+            [log_dir],
+            [SecurityTokens.CONTENT],
+            "CONTENT-IN-PLAINTEXT",
+            "The log of a restore given the KMS key must be encrypted.",
+            with_base64=True,
+        )
+        return output + error
+
+    def _check_decrypted_restore_log(self, bundle, cmd):
+        """Check a restore's command line in collect-logs' decrypted copy of its log.
+
+        The restore log is encrypted; collect-logs given the KMS key decrypts
+        it into `bundle`, the only place its masking can be checked.
+        """
+        with zipfile.ZipFile(self.sec_fetch(bundle)) as zipped:
+            lines = [
+                line
+                for name in zipped.namelist()
+                if posixpath.basename(name).startswith("restore-") and name.endswith(".log")
+                for line in zipped.read(name).decode(errors="replace").splitlines()
+            ]
+        self.sec_check_log_line(
+            "real restore, log decrypted by collect-logs", bundle, lines, "restore", cmd, check_content=False
+        )
+
     def _create_target(self):
         if self.target_bucket is None:
             self.target_bucket = self._create_bucket(self.target)
@@ -315,14 +383,17 @@ class ContinuousBackupSecurityTest(ContinuousBackupBase, BackupSecurityHelpers):
 
         1. restore, restore-continuous and collect-logs log their command line
            to <tmp dir>/logs: every masked flag shows ***** in every form; no
-           secret. Encrypted location or archive: no repository content either
+           secret. Encrypted location or archive: a restore given the KMS key
+           encrypts its log, so no repository content is readable
            (--map-data, --filter-keys, --filter-values, names).
         2. A real restore (real credentials, KMS and object store flags)
            restores every doc; its log holds no secret and, if encrypted, no
-           repository contents.
+           repository contents. An encrypted log's command line is checked in
+           collect-logs' decrypted copy.
         3. collect-logs bundles hold no secret, the redacted one no <ud> user
            data; collect-logs writes nothing into the location.
-        4. Server logs on every KV node hold no secret.
+        4. Server logs on every KV node hold no secret (access key IDs
+           excepted, see the module docstring).
         5. cbcontbk's logs are not world-readable.
         6. No cbcontbk command echoes a secret.
         """
@@ -362,6 +433,10 @@ class ContinuousBackupSecurityTest(ContinuousBackupBase, BackupSecurityHelpers):
         km_url = tokens.new(tokens.TAGGED, "Ku", "--km-key-url alias")
         filter_keys = tokens.new(tokens.CONTENT, "Fk", "--filter-keys expression", redact=True)
         filter_values = tokens.new(tokens.CONTENT, "Fv", "--filter-values expression", redact=True)
+        contents = (
+            f"-u {self.user} -p {self.password} --include-data {collection} --exclude-data={excluded} "
+            f"--map-data {self.bkt}={self.target} --filter-keys {filter_keys} --filter-values={filter_values}"
+        )
         restore = f"{self.cbcontbk} restore {nowhere} -c {self.cluster_url} --no-progress-bar"
         probes = [
             ("restore with --password=", f"{restore} -u {self.user} --password={wrong[0]}"),
@@ -389,20 +464,28 @@ class ContinuousBackupSecurityTest(ContinuousBackupBase, BackupSecurityHelpers):
                 f"--km-region us-east-1 --km-access-key-id {km[0]} --km-secret-access-key={km[1]} "
                 f"--km-refresh-token -{km[2]}",
             ),
-            (
-                "restore with repository contents",
-                f"{restore} -u {self.user} -p {self.password} --include-data {collection} "
-                f"--exclude-data={excluded} --map-data {self.bkt}={self.target} --filter-keys {filter_keys} "
-                f"--filter-values={filter_values}",
-            ),
+            ("restore with repository contents", f"{restore} {contents}"),
             (
                 "restore-continuous with -password",
                 f"{self.cbcontbk} restore-continuous {nowhere} -c {self.cluster_url} -u {self.user} "
                 f"-password {wrong[3]} --no-progress-bar",
             ),
         ]
+        # Given no KMS key, cbcontbk logs in plaintext (MB-75627), so these
+        # probes check masking and secrets only
         for label, cmd in probes:
-            self._probe(label, probe_restore_log, cmd, check_content=self.backup_encrypted)
+            self._probe(label, probe_restore_log, cmd, check_content=False)
+        if self.restore_log_encrypted:
+            # A restore of the encrypted backup is given its key
+            key_dir = f"{probe}/with_key"
+            self._probe_with_key(
+                "restore with repository contents and the KMS key",
+                f"{key_dir}/logs",
+                self.cont_bk_mgr._append_km_flags(
+                    f"{self.cbcontbk} restore -a {probe}/noarchive -r norepo -l {probe}/nolocation -d {key_dir} "
+                    f"-T end -c {self.cluster_url} --no-progress-bar {contents}"
+                ),
+            )
 
         self.log.info("Step 2: collect-logs probes")
         salts = [
@@ -432,18 +515,22 @@ class ContinuousBackupSecurityTest(ContinuousBackupBase, BackupSecurityHelpers):
         tmp_dir = f"{self.restore_temp_dir}_real"
         self._create_target()
         restore_log = f"{tmp_dir}/logs/restore-0.log"
-        cmd = self._contbk(self._restore_args(tmp_dir, "-t 4"))
-        output = self._probe("real restore", restore_log, cmd, check_content=self.backup_encrypted)
+        restore_cmd = self._contbk(self._restore_args(tmp_dir, "-t 4"))
+        if self.restore_log_encrypted:
+            # Its command line is checked in step 4's decrypted bundle
+            output = self._probe_with_key("real restore", f"{tmp_dir}/logs", restore_cmd)
+        else:
+            output = self._probe("real restore", restore_log, restore_cmd, check_content=self.backup_encrypted)
+            if self.backup_encrypted:
+                self.sec_scan(
+                    "real restore",
+                    [f"{tmp_dir}/logs"],
+                    [SecurityTokens.CONTENT],
+                    "CONTENT-IN-PLAINTEXT",
+                    "The location / archive this log describes are encrypted.",
+                    with_base64=True,
+                )
         self._restore_succeeded("real restore", output)
-        if self.backup_encrypted:
-            self.sec_scan(
-                "real restore",
-                [f"{tmp_dir}/logs"],
-                [SecurityTokens.CONTENT],
-                "CONTENT-IN-PLAINTEXT",
-                "cbcontbk's logs are never encrypted, but the location / archive they describe are.",
-                with_base64=True,
-            )
 
         self.log.info("Step 4: a real collect-logs")
         location_files = None
@@ -485,6 +572,8 @@ class ContinuousBackupSecurityTest(ContinuousBackupBase, BackupSecurityHelpers):
                     "SECRET-IN-BUNDLE",
                     "the bundle",
                 )
+                if self.restore_log_encrypted:
+                    self._check_decrypted_restore_log(bundle, restore_cmd)
         if location_files is not None:
             after, _ = self.shell.execute_command(f"find {self.continuous_backup_location} -type f | sort", debug=False)
             added = sorted(set(after) - set(location_files))
@@ -501,6 +590,7 @@ class ContinuousBackupSecurityTest(ContinuousBackupBase, BackupSecurityHelpers):
                 [SecurityTokens.SECRET],
                 "SECRET-WRITTEN",
                 "Credentials given to cbcontbk or the Credential Store must not reach the server logs.",
+                skip_tokens=self.access_key_ids,
             )
 
         self._on_kv_nodes(scan_server_logs)

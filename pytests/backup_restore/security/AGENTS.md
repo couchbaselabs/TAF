@@ -60,7 +60,7 @@ Confs: `conf/backup_restore/backup_security.conf` (cbbackupmgr),
    CONTENT-IN-PLAINTEXT, CONTENT-WITHOUT-KEY, NAME-IN-PATH, NAME-IN-ERROR,
    REDACTION, ENCRYPTION, PERMISSIONS, RECOVERY, PRECONDITION.
 
-## Where the tools write (8.5.0-1510)
+## Where the tools write (8.5.0-1510, later changes noted)
 
 | Writer | Where | Encrypted? |
 |---|---|---|
@@ -69,7 +69,7 @@ Confs: `conf/backup_restore/backup_security.conf` (cbbackupmgr),
 | cbbackupmgr with a wrong / missing passphrase | nothing (fails before logging) | - |
 | cbbackupmgr collect-logs | `-o` dir, default `<archive>/logs`: `cbbackupmgr-collectinfo-*.zip` (+ `redacted-*` with `--redact`) | Never; holds repo logs and metadata **decrypted** |
 | cbbackupmgr restore state | `<archive>/<repo>/.restore/{.restore_status,<backup>/plan.json,ranges/<bucket uuid>/range_N.json}`; removed on success | plan.json encrypted for an encrypted repo |
-| cbcontbk restore, restore-continuous, collect-logs | `<-d tmp dir>/logs/<command>-0.log`, created 0755 / 0644 | Never |
+| cbcontbk restore, restore-continuous, collect-logs | `<-d tmp dir>/logs/<command>-0.log`, created 0755 / 0644 (0770 / 0640 since 8.5.0-1544, MB-75620) | Restore log since 8.5.0-1566 (MB-75627), when given a KMS key; collect-logs given the key decrypts it into its bundle. If KMS can't wrap the log key: plaintext, with a warning |
 | cbcontbk restore state | `<tmp dir>/.restore/...` (same layout), `<tmp dir>/downloads/<vb>/...` | - |
 | cbcontbk info | nothing | - |
 | cbcontbk backup daemon (ns_server) | `<logs>/cont_backup.log`, staging `<data path>/@continuous_backup` | Server log encryption |
@@ -129,11 +129,11 @@ Own bucket (EaR when ear_* is on) with continuous backup enabled; cbbackupmgr
 base backup; more docs after it; waits until `cbcontbk info` covers them.
 
 **`test_cbcontbk_logs_and_bundles_leak_no_secrets_or_repository_contents`**
-1. restore / restore-continuous probes against a nonexistent location: `--password=`, `-password`, `-p -<v>`, `--auth-token`, `--auth-token=-<v>`, `--client-cert-password -<v>`, `--client-key-password=`, `--obj-*`, `--km-*` (every form), `--include-data`, `--exclude-data=`, `--map-data`, `--filter-keys`, `--filter-values=`.
+1. restore / restore-continuous probes against a nonexistent location: `--password=`, `-password`, `-p -<v>`, `--auth-token`, `--auth-token=-<v>`, `--client-cert-password -<v>`, `--client-key-password=`, `--obj-*`, `--km-*` (every form), `--include-data`, `--exclude-data=`, `--map-data`, `--filter-keys`, `--filter-values=`. Given no KMS key, they log in plaintext by design, so only masking and secrets are checked. With KMS (`ear_contbk`): the repository-contents probe is also run with the key in `<probe>/with_key`; its log must be encrypted, with no plaintext contents.
 2. collect-logs probes: `--salt`, `--salt=`, `--upload-proxy`, `--km-*`, `--obj-*`.
-3. Real restore with real credentials (+ KMS / object store flags): completes, every doc restored, log masked; no contents in logs when encrypted.
+3. Real restore with real credentials (+ KMS / object store flags): completes, every doc restored, log masked. With KMS: log encrypted, no plaintext contents; its command line is checked in step 4's decrypted bundle (`_check_decrypted_restore_log`).
 4. Real collect-logs: bundles (unredacted / redacted); nothing written into the location.
-5. Server logs on every KV node hold no secret; cbcontbk logs not world-readable; no secret echoed.
+5. Server logs on every KV node hold no secret, except access key IDs: the Credential Store treats one as an identifier (`GET /settings/credentials` returns it, `debug.log` logs it; the secret key is masked in both). cbcontbk logs not world-readable; no secret echoed.
 
 **`test_cbcontbk_data_at_rest_and_interrupted_restore_leak_no_repository_contents`**
 1. Location and archive: no secret; encrypted: no contents (plain/base64) or names in paths; unencrypted location: bucket name must be found (proves the scan works).
@@ -143,17 +143,22 @@ base backup; more docs after it; waits until `cbcontbk info` covers them.
 
 ---
 
-## Known findings (8.5.0-1510)
+## Known findings (found on 8.5.0-1510, status on 8.5.0-1586)
 
 Product issues: the tests report them and fail. Do not weaken the checks to
 make the tests pass.
 
-| # | Tool | Finding | Reported as |
-|---|---|---|---|
-| 1 | cbbackupmgr, cbcontbk | `collect-logs --upload-proxy http://user:<password>@host` is logged unmasked (archive-level log / `<tmp>/logs/collect-logs-0.log`); the password survives into the redacted bundle meant for Support | SECRET-WRITTEN, SECRET-IN-BUNDLE, REDACTION |
-| 2 | cbbackupmgr | `collect-logs -a <archive> --passphrase/--km-*` without `-o` writes unencrypted bundles into `<archive>/logs` holding the encrypted repo's `plan.json`, `.collection_manifest`, `backup-meta.json` and repo logs **decrypted**: bucket/scope/collection names, `--filter-*` and `--map-data` values in plaintext inside the archive (same class as MB-74352) | CONTENT-IN-PLAINTEXT (test 1 step 11) |
-| 3 | cbcontbk | `<tmp dir>/logs` is created 0755 and its logs 0644 (world-readable); cbbackupmgr's are 0770 / 0640 | PERMISSIONS |
-| 4 | cbcontbk | `<tmp dir>/logs/restore-0.log` is plaintext even with an encrypted location / archive and holds `--map-data` names, `--filter-keys` / `--filter-values` values (only `<ud>`-tagged) and bucket names in messages. Seen on unencrypted runs; reported as a finding only by `ear_bk` / `ear_contbk` runs | CONTENT-IN-PLAINTEXT |
+| # | Tool | Finding | Reported as | Status |
+|---|---|---|---|---|
+| 1 | cbbackupmgr, cbcontbk | `collect-logs --upload-proxy http://user:<password>@host` is logged unmasked (archive-level log / `<tmp>/logs/collect-logs-0.log`); the password survives into the redacted bundle meant for Support | SECRET-WRITTEN, SECRET-IN-BUNDLE, REDACTION | MB-75621, fixed in 8.5.0-1550 |
+| 2 | cbbackupmgr | `collect-logs -a <archive> --passphrase/--km-*` without `-o` writes unencrypted bundles into `<archive>/logs` holding the encrypted repo's `plan.json`, `.collection_manifest`, `backup-meta.json` and repo logs **decrypted**: bucket/scope/collection names, `--filter-*` and `--map-data` values in plaintext inside the archive (same class as MB-74352) | CONTENT-IN-PLAINTEXT (test 1 step 11) | Open. Of the four filed MBs it is the one with no fix commit up to 8.5.0-1589 (MB-75625) |
+| 3 | cbcontbk | `<tmp dir>/logs` is created 0755 and its logs 0644 (world-readable); cbbackupmgr's are 0770 / 0640 | PERMISSIONS | MB-75620, fixed in 8.5.0-1544 |
+| 4 | cbcontbk | `<tmp dir>/logs/restore-0.log` is plaintext even with an encrypted location / archive and holds `--map-data` names, `--filter-keys` / `--filter-values` values (only `<ud>`-tagged) and bucket names in messages | CONTENT-IN-PLAINTEXT | MB-75627, fixed in 8.5.0-1566: a restore given a KMS key encrypts its log. Without a key it stays plaintext by design |
+
+Not a finding: ns_server's `debug.log` logs each Credential Store entry with its
+`access_key_id` in clear and `secret_access_key` as `********`
+(`chronicle_kv_log`). `GET /settings/credentials` returns the same, so the
+server treats an access key ID as an identifier; test 1 step 5 skips them.
 
 Verified fixed on 1510 (tests pass these checks):
 - every masked flag in every form (`--x=v`, `-x v`, values starting with
@@ -181,6 +186,7 @@ Verified fixed on 1510 (tests pass these checks):
   a separate probe archive.
 - Encrypted-repo `restore` and `merge` log only to the encrypted repo log;
   their command lines can be checked only via a decrypted collect-logs bundle.
+  The same goes for a cbcontbk restore given a KMS key (8.5.0-1566+).
 - Test 2 step 3's unencrypted-repo control logs the bucket name by design, so
   test 2's archive-wide scans skip `<archive>/logs` (checked per command
   instead).
