@@ -892,9 +892,9 @@ class DataCollector(object):
                                              % (backup_dir, bucket.name))
             if "shard_0.fdb" in output:
                 if master_key == "random_keys":
-                    master_key = ".\{12\}$"
+                    master_key = r".\{12\}$"
                 cmd = "%sforestdb_dump%s --plain-meta " \
-                      "%s/backup/201*/%s*/data/shard_0.fdb | grep -A 8 '^Doc\sID:\s%s' " \
+                      r"%s/backup/201*/%s*/data/shard_0.fdb | grep -A 8 '^Doc\sID:\s%s' " \
                       % (cli_command, cmd_ext, backup_dir, bucket.name,
                          master_key)
                 dump_output, _ = conn.execute_command(cmd)

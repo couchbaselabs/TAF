@@ -325,7 +325,7 @@ class ClusterOperationHelper(object):
             sync_type = sync_threads and "S" or "A"
 
             command = \
-                "sed -i 's/+[A,S] .*/+%s %s \\\/g' /opt/%s/bin/%s-server" % \
+                "sed -i 's/+[A,S] .*/+%s %s \\\\/g' /opt/%s/bin/%s-server" % \
                 (sync_type, num_threads, product, product)
             o, r = sh.execute_command(command)
             sh.log_command_output(o, r)
@@ -347,7 +347,7 @@ class ClusterOperationHelper(object):
             product = "membase"
             if sh.is_couchbase_installed():
                 product = "couchbase"
-            command = "sed -i 's/S\+ 128:128/S %s/' /opt/%s/bin/%s-server" \
+            command = r"sed -i 's/S\+ 128:128/S %s/' /opt/%s/bin/%s-server" \
                       % (value, product, product)
             o, r = sh.execute_command(command)
             sh.log_command_output(o, r)

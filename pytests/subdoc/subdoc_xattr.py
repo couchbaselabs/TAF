@@ -86,7 +86,7 @@ class SubdocBaseTest(ClusterSetup):
             "u_c": "ABCDEFGHIJKLMNOPQRSTUVWXZYZ",
             "s_e": "",
             "d_t": "2012-10-03 15:35:46.461491",
-            "s_c": "_-+!#@$%&*(){}\][;.,<>?/",
+            "s_c": r"_-+!#@$%&*(){}\][;.,<>?/",
             "js": {"not_to_bes_tested_string_field1": "not_to_bes_tested_string"}
         }
 
@@ -144,7 +144,7 @@ class SubdocBaseTest(ClusterSetup):
             "uc": "ABCDEFGHIJKLMNOPQRSTUVWXZYZ",
             "se": "",
             "dt": "2012-10-03 15:35:46.461491",
-            "sc": "_-+!#@$%&*(){}\][;.,<>?/"
+            "sc": r"_-+!#@$%&*(){}\][;.,<>?/"
         }
 
     def generate_simple_data_array_strings(self):
@@ -206,7 +206,7 @@ class SubdocXattrSdkTest(SubdocBaseTest):
         "u_c": "ABCDEFGHIJKLMNOPQRSTUVWXZYZ",
         "str_empty": "",
         "d_time": "2012-10-03 15:35:46.461491",
-        "spec_chrs": "_-+!#@$%&*(){}\][;.,<>?/",
+        "spec_chrs": r"_-+!#@$%&*(){}\][;.,<>?/",
         "json": {"not_to_bes_tested_string_field1": "not_to_bes_tested_string"}
     }
 
@@ -413,7 +413,7 @@ class SubdocXattrSdkTest(SubdocBaseTest):
     def test_key_start_characters(self):
         self.__upsert_document_and_validate("update", {})
 
-        for ch in "!\"#%&'()*+,-./:;<=>?@[\]^`{|}~":
+        for ch in "!\"#%&'()*+,-./:;<=>?@[\\]^`{|}~":
             try:
                 key = ch + 'test'
                 self.log.info("test '%s' key" % key)
@@ -445,7 +445,7 @@ class SubdocXattrSdkTest(SubdocBaseTest):
     def test_key_inside_characters_positive(self):
         self.__upsert_document_and_validate("update", {})
 
-        for ch in "#!#$%&'()*+,-/;<=>?@\^_{|}~":
+        for ch in r"#!#$%&'()*+,-/;<=>?@\^_{|}~":
             key = 'test' + ch + 'test'
             self.log.info("test '%s' key" % key)
             self.client.mutate_in(k, SD.upsert(key, 1, xattr=True))
@@ -934,7 +934,7 @@ class SubdocXattrSdkTest(SubdocBaseTest):
             'a_sub_int': [0, 1],
             'double_s': 1.1,
             'simple_low_c': "abcdefghijklmnoprestuvxyz",
-            'special_chrs': "_-+!#@$%&*(){}\][;.,<>?/",
+            'special_chrs': r"_-+!#@$%&*(){}\][;.,<>?/",
             'array_double': [1.1, 2.2, 3.3, 4.4, 5.5],
             'sub_integer': 1,
             'double_z': 0.0,
@@ -2800,8 +2800,8 @@ class TxnTransition:
         wu_from_prometheus = 0
         for node in bucket.servers:
             content = StatsHelper(node).get_prometheus_metrics_high()
-            wu_pattern = re.compile('meter_wu_total{bucket="%s"} (\d+)' %bucket.name)
-            ru_pattern = re.compile('meter_ru_total{bucket="%s"} (\d+)' %bucket.name)
+            wu_pattern = re.compile(r'meter_wu_total{bucket="%s"} (\d+)' %bucket.name)
+            ru_pattern = re.compile(r'meter_ru_total{bucket="%s"} (\d+)' %bucket.name)
             for line in content:
                 if wu_pattern.match(line):
                     wu_from_prometheus += int(wu_pattern.findall(line)[0])

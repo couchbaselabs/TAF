@@ -509,7 +509,7 @@ def _parse_user_input():
             if "install" not in params["install_tasks"] and "init" not in params["install_tasks"]:
                 return params  # No other parameters needed
         if key == 'v' or key == "version":
-            if re.match('^[0-9\.\-]*$', value) and len(value) > 5:
+            if re.match(r'^[0-9\.\-]*$', value) and len(value) > 5:
                 params["version"] = value
         if key == "url":
             if value.startswith("http"):
@@ -530,7 +530,7 @@ def _parse_user_input():
         if key == "enable_ipv6":
             if value.lower() == "true":
                 for server in params["servers"]:
-                    if re.match('\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}', server.ip):
+                    if re.match(r'\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}', server.ip):
                         print_result_and_exit(
                             "Cannot enable IPv6 on an IPv4 machine: {0}. Please run without enable_ipv6=True.".format(
                                 server.ip))

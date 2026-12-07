@@ -14,7 +14,8 @@ from global_vars import logger
 from py_constants.cb_constants.CBServer import CbServer
 import itertools
 from .n1ql import execute_statement_on_n1ql
-from couchbase.analytics import AnalyticsOptions, AnalyticsScanConsistency, AnalyticsStatus
+from couchbase.analytics import AnalyticsScanConsistency, AnalyticsStatus
+from couchbase.options import AnalyticsOptions
 from couchbase.exceptions import CouchbaseException, TimeoutException, AmbiguousTimeoutException, RequestCanceledException
 
 datasets = ['create dataset {} on {}.{}.{};']

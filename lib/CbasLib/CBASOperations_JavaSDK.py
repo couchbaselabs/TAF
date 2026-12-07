@@ -268,7 +268,7 @@ class CBASHelper(object):
             errors = [errors]
         finally:
             self.sdk_client_pool.release_cluster_client(self.cluster, client)
-            return status, content, errors
+        return status, content, errors
 
     def get_link_info(self, dataverse_name=None, link_name=None,
                       link_type=None):
@@ -314,4 +314,4 @@ class CBASHelper(object):
             errors = [errors]
         finally:
             self.sdk_client_pool.release_cluster_client(self.cluster, client)
-            return status, content, errors
+        return status, content, errors

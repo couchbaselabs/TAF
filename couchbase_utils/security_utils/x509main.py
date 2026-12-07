@@ -73,14 +73,14 @@ class x509main:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(('couchbase.com', 0))
         return s.getsockname()[0]
-        '''
+        r'''
         status, ipAddress = commands.getstatusoutput("ifconfig en0 | grep 'inet addr:' | cut -d: -f2 |awk '{print $1}'")
         if '1' not in ipAddress:
             status, ipAddress = commands.getstatusoutput("ifconfig eth0 | grep  -Eo 'inet (addr:)?([0-9]*\.){3}[0-9]*' | awk '{print $2}'")
         return ipAddress
         '''
 
-    def _generate_cert(self,servers,root_cn='Root\ Authority',type='go',encryption="",key_length=1024,client_ip=None,alt_names='default',dns=None,uri=None):
+    def _generate_cert(self,servers,root_cn=r'Root\ Authority',type='go',encryption="",key_length=1024,client_ip=None,alt_names='default',dns=None,uri=None):
         shell = RemoteMachineShellConnection(self.slave_host)
         shell.execute_command("rm -rf " + x509main.CACERTFILEPATH)
         shell.execute_command("mkdir " + x509main.CACERTFILEPATH)
@@ -90,7 +90,7 @@ class x509main:
             cert_file = x509main.SECURITY_UTIL_PATH + x509main.GOCERTGENFILE
             output,error = shell.execute_command("go run " + cert_file + " -store-to=" + x509main.CACERTFILEPATH + "root -common-name="+root_cn)
             log.info ('Output message is {0} and error message is {1}'.format(output,error))
-            output,error = shell.execute_command("go run " + cert_file + " -store-to=" + x509main.CACERTFILEPATH + "interm -sign-with=" + x509main.CACERTFILEPATH + "root -common-name=Intemediate\ Authority")
+            output,error = shell.execute_command("go run " + cert_file + " -store-to=" + x509main.CACERTFILEPATH + "interm -sign-with=" + x509main.CACERTFILEPATH + r"root -common-name=Intemediate\ Authority")
             log.info ('Output message is {0} and error message is {1}'.format(output,error))
             for server in servers:
                 if "[" in server.ip:
@@ -100,7 +100,7 @@ class x509main:
                 output, error = shell.execute_command("cat " + x509main.CACERTFILEPATH + server.ip + ".crt " + x509main.CACERTFILEPATH + "interm.crt  > " + " " + x509main.CACERTFILEPATH + "long_chain"+server.ip+".pem")
                 log.info ('Output message is {0} and error message is {1}'.format(output,error))
 
-            shell.execute_command("go run " + cert_file + " -store-to=" + x509main.CACERTFILEPATH + "incorrect_root_cert -common-name=Incorrect\ Authority")
+            shell.execute_command("go run " + cert_file + " -store-to=" + x509main.CACERTFILEPATH + r"incorrect_root_cert -common-name=Incorrect\ Authority")
         elif type == 'openssl':
             files = []
             v3_ca = x509main.SECURITY_UTIL_PATH + "v3_ca.ext"
@@ -268,7 +268,7 @@ class x509main:
         shell.delete_file(final_path , "chain.pem")
         shell.delete_file(final_path , "pkey.key")
         if os_type == 'windows':
-            final_path = '/cygdrive/c/Program\ Files/Couchbase/Server/var/lib/couchbase/inbox'
+            final_path = r'/cygdrive/c/Program\ Files/Couchbase/Server/var/lib/couchbase/inbox'
             shell.execute_command('rm -rf ' + final_path)
         else:
             shell.execute_command('rm -rf ' + final_path)

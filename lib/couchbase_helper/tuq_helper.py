@@ -611,8 +611,7 @@ class N1QLHelper:
             value = int(val.split("(")[1].split(")")[0])
         except Exception as ex:
             self.log.info(ex)
-        finally:
-            return value
+        return value
 
     def analyze_failure(self, actual, expected):
         missing_keys = []

@@ -52,13 +52,13 @@ NON_ROOT_DOWNLOAD_DIR = {
 
 DEFAULT_INSTALL_DIR = {
     "LINUX_DISTROS": "/opt/couchbase",
-    "MACOS_VERSIONS": "/Applications/Couchbase\ Server.app",
-    "WINDOWS_SERVER": "/cygdrive/c/Program\ Files/Couchbase/Server"}
+    "MACOS_VERSIONS": r"/Applications/Couchbase\ Server.app",
+    "WINDOWS_SERVER": r"/cygdrive/c/Program\ Files/Couchbase/Server"}
 
 DEFAULT_NONROOT_INSTALL_DIR = {
     "LINUX_DISTROS": "/home/nonroot/cb/opt/couchbase/",
-    "MACOS_VERSIONS": "/Applications/Couchbase\ Server.app",
-    "WINDOWS_SERVER": "/cygdrive/c/Program\ Files/Couchbase/Server"}
+    "MACOS_VERSIONS": r"/Applications/Couchbase\ Server.app",
+    "WINDOWS_SERVER": r"/cygdrive/c/Program\ Files/Couchbase/Server"}
 
 DEFAULT_CLI_PATH = {
     "LINUX_DISTROS": DEFAULT_INSTALL_DIR["LINUX_DISTROS"]
@@ -119,15 +119,15 @@ CMDS = {
         "uninstall":
             "osascript -e 'quit app \"Couchbase Server\"'; "
             "rm -rf " + DEFAULT_INSTALL_DIR["MACOS_VERSIONS"] + "; "
-            "rm -rf ~/Library/Application\ Support/Couchbase; "
-            "rm -rf ~/Library/Application\ Support/membase; "
+            r"rm -rf ~/Library/Application\ Support/Couchbase; "
+            r"rm -rf ~/Library/Application\ Support/membase; "
             "rm -rf ~/Library/Python/couchbase-py; "
             "umount /Volumes/Couchbase* > /dev/null && echo 1 || echo 0",
         "pre_install": "HDIUTIL_DETACH_ATTACH",
         "install":
-            "rm -rf /Applications\Couchbase\ Server.app; "
-            "cp -R mountpoint/Couchbase\ Server.app /Applications/Couchbase\ Server.app; "
-            "open /Applications/Couchbase\ Server.app > /dev/null && echo 1 || echo 0",
+            r"rm -rf /Applications\Couchbase\ Server.app; "
+            r"cp -R mountpoint/Couchbase\ Server.app /Applications/Couchbase\ Server.app; "
+            r"open /Applications/Couchbase\ Server.app > /dev/null && echo 1 || echo 0",
         "post_install": "launchctl list | grep couchbase-server > /dev/null && echo 1 || echo 0",
         "post_install_retry": None,
         "init": None,
@@ -196,15 +196,15 @@ NON_ROOT_CMDS = {
         "uninstall":
             "osascript -e 'quit app \"Couchbase Server\"'; "
             "rm -rf " + DEFAULT_INSTALL_DIR["MACOS_VERSIONS"] + "; "
-            "rm -rf ~/Library/Application\ Support/Couchbase; "
-            "rm -rf ~/Library/Application\ Support/membase; "
+            r"rm -rf ~/Library/Application\ Support/Couchbase; "
+            r"rm -rf ~/Library/Application\ Support/membase; "
             "rm -rf ~/Library/Python/couchbase-py; "
             "umount /Volumes/Couchbase* > /dev/null && echo 1 || echo 0",
         "pre_install": "HDIUTIL_DETACH_ATTACH",
         "install":
-            "rm -rf /Applications\Couchbase\ Server.app; "
-            "cp -R mountpoint/Couchbase\ Server.app /Applications/Couchbase\ Server.app; "
-            "open /Applications/Couchbase\ Server.app > /dev/null && echo 1 || echo 0",
+            r"rm -rf /Applications\Couchbase\ Server.app; "
+            r"cp -R mountpoint/Couchbase\ Server.app /Applications/Couchbase\ Server.app; "
+            r"open /Applications/Couchbase\ Server.app > /dev/null && echo 1 || echo 0",
         "post_install": "launchctl list | grep couchbase-server > /dev/null && echo 1 || echo 0",
         "post_install_retry": None,
         "init": None,
@@ -244,7 +244,7 @@ NON_ROOT_CMDS = {
             "rpm2cpio buildpath | cpio --extract --make-directories --no-absolute-filenames  > /dev/null && echo 1 || echo 0; "
             "cd " + NON_ROOT_DOWNLOAD_DIR["LINUX_DISTROS"] + "/opt/couchbase/; "
             "./bin/install/reloc.sh `pwd`  > /dev/null && echo 1 || echo 0; ",
-        "post_install": NON_ROOT_DOWNLOAD_DIR["LINUX_DISTROS"] + "opt/couchbase/bin/couchbase-server \-- -noinput -detached",
+        "post_install": NON_ROOT_DOWNLOAD_DIR["LINUX_DISTROS"] + r"opt/couchbase/bin/couchbase-server \-- -noinput -detached",
         "post_install_retry":
             "systemctl daemon-reexec; "
             "systemctl restart couchbase-server",

@@ -1599,7 +1599,7 @@ class TenantMgmtOnCloud(OnCloudBaseTest):
 
         iteration = 1
         while iteration < 5:
-            storage_quota = int(re.findall('\d+', str(self.bucket_util.get_storage_quota(self.cluster.buckets[0])))[0])
+            storage_quota = int(re.findall(r'\d+', str(self.bucket_util.get_storage_quota(self.cluster.buckets[0])))[0])
             self.log.info("Iteration =={} , storage_quota =={}".format(iteration, storage_quota))
             if storage_quota > storage_quota_init:
                 break

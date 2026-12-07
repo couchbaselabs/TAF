@@ -357,7 +357,7 @@ class Cbstats(CbCmdBase):
         if type(output) is str:
             output = output.split("\n")
 
-        pattern = "[ \t]*([0-9A-Za-z_]+)[ \t]*:[ \t]+([a-zA-Z0-9\-\.\: ]+)"
+        pattern = "[ \t]*([0-9A-Za-z_]+)[ \t]*:[ \t]+([a-zA-Z0-9\\-\\.\\: ]+)"
         pattern = re.compile(pattern)
         for line in output:
             match_result = pattern.match(line)
@@ -459,7 +459,7 @@ class Cbstats(CbCmdBase):
         if len(error) != 0:
             raise Exception("\n".join(error))
         pattern = ":[ \t]+"
-        pattern_for_key = "^[ \s]+"
+        pattern_for_key = r"^[ \s]+"
         bucket_absent_error = "No access to bucket:%s - permission \
                                denied or bucket does not exist" % bucket_name
         if type(output) is not list:
@@ -534,7 +534,7 @@ class Cbstats(CbCmdBase):
         if type(output) is str:
             output = output.split("\n")
 
-        pattern = "[ \t]*vb_([0-9]+):([0-9a-zA-Z_]*):?[ \t]+([0-9A-Za-z\-\.\:\",_\[\]]+)"
+        pattern = "[ \t]*vb_([0-9]+):([0-9a-zA-Z_]*):?[ \t]+([0-9A-Za-z\\-\\.\\:\",_\\[\\]]+)"
         regexp = re.compile(pattern)
 
         for line in output:
