@@ -199,6 +199,9 @@ class AutoFailoverBaseTest(ClusterSetup, FusionBase):
 
     def tearDown(self):
         self.log.info("============AutoFailoverBaseTest teardown============")
+        # An indefinite load left running (test body failed before
+        # wait_for_loadgen_tasks) blocks the task manager from shutting down
+        self.stop_continuous_loadgen()
         if self.range_scan_task is not None:
             self.range_scan_task.stop_task = True
             self.task.jython_task_manager.get_task_result(self.range_scan_task)
@@ -252,6 +255,22 @@ class AutoFailoverBaseTest(ClusterSetup, FusionBase):
         for task in getattr(self, "loadgen_tasks", None) or []:
             if hasattr(task, "end_task"):
                 task.end_task()
+
+    def wait_for_loadgen_tasks(self):
+        """
+        Wait for the load tasks _loadgen() started.
+
+        With atomicity=True, _loadgen() starts a ContinuousDocOpsTask that
+        loops until end_task() is called, so it is ended first. Without
+        this, every non-disk failover action (stop_server, firewall,
+        restart_server, ...) blocked in get_task_result() until the
+        Jenkins 720-minute timeout aborted the job. The disk-failure
+        injections end the load themselves; ending it again is harmless.
+        :return: Nothing
+        """
+        self.stop_continuous_loadgen()
+        for task in getattr(self, "loadgen_tasks", None) or []:
+            self.task_manager.get_task_result(task)
 
     def _loadgen(self):
         tasks = []

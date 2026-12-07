@@ -148,8 +148,7 @@ class AutoFailoverTests(AutoFailoverBaseTest):
         self.__wait_for_auto_failover_event(timeout=300)
         if self.spec_name is None:
             if self.durability_level or self.atomicity:
-                for task in self.loadgen_tasks:
-                    self.task_manager.get_task_result(task)
+                self.wait_for_loadgen_tasks()
         else:
             self.wait_for_async_data_load_to_complete(task)
             CollectionBase.wait_for_cont_doc_load_to_complete(
@@ -231,8 +230,7 @@ class AutoFailoverTests(AutoFailoverBaseTest):
         self.task.jython_task_manager.get_task_result(rebalance_task)
         if self.spec_name is None:
             if self.durability_level or self.atomicity:
-                for task in self.loadgen_tasks:
-                    self.task_manager.get_task_result(task)
+                self.wait_for_loadgen_tasks()
         else:
             self.wait_for_async_data_load_to_complete(task)
             CollectionBase.wait_for_cont_doc_load_to_complete(
@@ -307,8 +305,7 @@ class AutoFailoverTests(AutoFailoverBaseTest):
         self.__wait_for_auto_failover_event(timeout=300)
         if self.spec_name is None:
             if self.durability_level or self.atomicity:
-                for task in self.loadgen_tasks:
-                    self.task_manager.get_task_result(task)
+                self.wait_for_loadgen_tasks()
         else:
             self.wait_for_async_data_load_to_complete(task)
             CollectionBase.wait_for_cont_doc_load_to_complete(
@@ -413,8 +410,7 @@ class AutoFailoverTests(AutoFailoverBaseTest):
 
         if self.spec_name is None:
             if self.durability_level or self.atomicity:
-                for task in self.loadgen_tasks:
-                    self.task_manager.get_task_result(task)
+                self.wait_for_loadgen_tasks()
         else:
             self.wait_for_async_data_load_to_complete(task)
             CollectionBase.wait_for_cont_doc_load_to_complete(
@@ -492,8 +488,7 @@ class AutoFailoverTests(AutoFailoverBaseTest):
             self.assertTrue(reb_util.monitor_rebalance(stop_if_loop=True), msg)
         if self.spec_name is None:
             if self.durability_level or self.atomicity:
-                for task in self.loadgen_tasks:
-                    self.task_manager.get_task_result(task)
+                self.wait_for_loadgen_tasks()
         else:
             self.wait_for_async_data_load_to_complete(task)
             CollectionBase.wait_for_cont_doc_load_to_complete(
@@ -566,8 +561,7 @@ class AutoFailoverTests(AutoFailoverBaseTest):
 
         if self.spec_name is None:
             if self.durability_level or self.atomicity:
-                for task in self.loadgen_tasks:
-                    self.task_manager.get_task_result(task)
+                self.wait_for_loadgen_tasks()
         else:
             self.wait_for_async_data_load_to_complete(task)
             CollectionBase.wait_for_cont_doc_load_to_complete(
