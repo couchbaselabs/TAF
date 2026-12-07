@@ -85,7 +85,7 @@ class Linux(ShellConnection, LinuxConstants):
     def start_server(self):
         if self.is_couchbase_installed():
             if self.nonroot:
-                cmd = '%s%scouchbase-server \-- -noinput -detached '\
+                cmd = r'%s%scouchbase-server \-- -noinput -detached '\
                       % (self.nr_home_path, LINUX_COUCHBASE_BIN_PATH)
             else:
                 cmd = "systemctl start couchbase-server.service"
@@ -266,37 +266,37 @@ class Linux(ShellConnection, LinuxConstants):
     def change_log_level(self, new_log_level):
         self.log.info("CHANGE LOG LEVEL TO %s".format(new_log_level))
         # ADD NON_ROOT user config_details
-        output, error = self.execute_command("sed -i '/loglevel_default, /c \\{loglevel_default, %s\}'. %s"
+        output, error = self.execute_command("sed -i '/loglevel_default, /c \\{loglevel_default, %s\\}'. %s"
                                             % (new_log_level, testconstants.LINUX_STATIC_CONFIG))
         self.log_command_output(output, error)
-        output, error = self.execute_command("sed -i '/loglevel_ns_server, /c \\{loglevel_ns_server, %s\}'. %s"
+        output, error = self.execute_command("sed -i '/loglevel_ns_server, /c \\{loglevel_ns_server, %s\\}'. %s"
                                             % (new_log_level, testconstants.LINUX_STATIC_CONFIG))
         self.log_command_output(output, error)
-        output, error = self.execute_command("sed -i '/loglevel_stats, /c \\{loglevel_stats, %s\}'. %s"
+        output, error = self.execute_command("sed -i '/loglevel_stats, /c \\{loglevel_stats, %s\\}'. %s"
                                              % (new_log_level, testconstants.LINUX_STATIC_CONFIG))
         self.log_command_output(output, error)
-        output, error = self.execute_command("sed -i '/loglevel_rebalance, /c \\{loglevel_rebalance, %s\}'. %s"
+        output, error = self.execute_command("sed -i '/loglevel_rebalance, /c \\{loglevel_rebalance, %s\\}'. %s"
                                             % (new_log_level, testconstants.LINUX_STATIC_CONFIG))
         self.log_command_output(output, error)
-        output, error = self.execute_command("sed -i '/loglevel_cluster, /c \\{loglevel_cluster, %s\}'. %s"
+        output, error = self.execute_command("sed -i '/loglevel_cluster, /c \\{loglevel_cluster, %s\\}'. %s"
                                             % (new_log_level, testconstants.LINUX_STATIC_CONFIG))
         self.log_command_output(output, error)
-        output, error = self.execute_command("sed -i '/loglevel_views, /c \\{loglevel_views, %s\}'. %s"
+        output, error = self.execute_command("sed -i '/loglevel_views, /c \\{loglevel_views, %s\\}'. %s"
                                             % (new_log_level, testconstants.LINUX_STATIC_CONFIG))
         self.log_command_output(output, error)
-        output, error = self.execute_command("sed -i '/loglevel_error_logger, /c \\{loglevel_error_logger, %s\}'. %s"
+        output, error = self.execute_command("sed -i '/loglevel_error_logger, /c \\{loglevel_error_logger, %s\\}'. %s"
                                             % (new_log_level, testconstants.LINUX_STATIC_CONFIG))
         self.log_command_output(output, error)
-        output, error = self.execute_command("sed -i '/loglevel_mapreduce_errors, /c \\{loglevel_mapreduce_errors, %s\}'. %s"
+        output, error = self.execute_command("sed -i '/loglevel_mapreduce_errors, /c \\{loglevel_mapreduce_errors, %s\\}'. %s"
                                             % (new_log_level, testconstants.LINUX_STATIC_CONFIG))
         self.log_command_output(output, error)
-        output, error = self.execute_command("sed -i '/loglevel_user, /c \\{loglevel_user, %s\}'. %s"
+        output, error = self.execute_command("sed -i '/loglevel_user, /c \\{loglevel_user, %s\\}'. %s"
                                             % (new_log_level, testconstants.LINUX_STATIC_CONFIG))
         self.log_command_output(output, error)
-        output, error = self.execute_command("sed -i '/loglevel_xdcr, /c \\{loglevel_xdcr, %s\}'. %s"
+        output, error = self.execute_command("sed -i '/loglevel_xdcr, /c \\{loglevel_xdcr, %s\\}'. %s"
                                             % (new_log_level, testconstants.LINUX_STATIC_CONFIG))
         self.log_command_output(output, error)
-        output, error = self.execute_command("sed -i '/loglevel_menelaus, /c \\{loglevel_menelaus, %s\}'. %s"
+        output, error = self.execute_command("sed -i '/loglevel_menelaus, /c \\{loglevel_menelaus, %s\\}'. %s"
                                             % (new_log_level, testconstants.LINUX_STATIC_CONFIG))
         self.log_command_output(output, error)
 
@@ -312,14 +312,14 @@ class Linux(ShellConnection, LinuxConstants):
         self.log_command_output(output, error)
         output, error = self.execute_command("chown -R couchbase %s" % mv_logs)
         self.log_command_output(output, error)
-        output, error = self.execute_command("sed -i '/%s, /c \\{%s, \"%s\"\}.' %s"
+        output, error = self.execute_command("sed -i '/%s, /c \\{%s, \"%s\"\\}.' %s"
                                              % (error_log_tag, error_log_tag, mv_logs, testconstants.LINUX_STATIC_CONFIG))
         self.log_command_output(output, error)
 
     def change_stat_periodicity(self, ticks):
         # ADD NON_ROOT user config_details
         self.log.info("CHANGE STAT PERIODICITY TO every %s seconds" % ticks)
-        output, error = self.execute_command("sed -i '$ a\{grab_stats_every_n_ticks, %s}.'  %s"
+        output, error = self.execute_command(r"sed -i '$ a\{grab_stats_every_n_ticks, %s}.'  %s"
                                              % (ticks, testconstants.LINUX_STATIC_CONFIG))
         self.log_command_output(output, error)
 
@@ -329,20 +329,20 @@ class Linux(ShellConnection, LinuxConstants):
                       % (new_port, new_port + 1, new_port + 2, new_port + 4))
         output, error = self.execute_command("sed -i '/{rest_port/d' %s" % testconstants.LINUX_STATIC_CONFIG)
         self.log_command_output(output, error)
-        output, error = self.execute_command("sed -i '$ a\{rest_port, %s}.' %s"
+        output, error = self.execute_command(r"sed -i '$ a\{rest_port, %s}.' %s"
                                              % (new_port, testconstants.LINUX_STATIC_CONFIG))
         self.log_command_output(output, error)
         output, error = self.execute_command("sed -i '/{mccouch_port/d' %s" % testconstants.LINUX_STATIC_CONFIG)
         self.log_command_output(output, error)
-        output, error = self.execute_command("sed -i '$ a\{mccouch_port, %s}.' %s"
+        output, error = self.execute_command(r"sed -i '$ a\{mccouch_port, %s}.' %s"
                                              % (new_port + 1, testconstants.LINUX_STATIC_CONFIG))
         self.log_command_output(output, error)
         output, error = self.execute_command("sed -i '/{memcached_port/d' %s" % testconstants.LINUX_STATIC_CONFIG)
         self.log_command_output(output, error)
-        output, error = self.execute_command("sed -i '$ a\{memcached_port, %s}.' %s"
+        output, error = self.execute_command(r"sed -i '$ a\{memcached_port, %s}.' %s"
                                              % (new_port + 2, testconstants.LINUX_STATIC_CONFIG))
         self.log_command_output(output, error)
-        output, error = self.execute_command("sed -i '/port = /c\port = %s' %s"
+        output, error = self.execute_command(r"sed -i '/port = /c\port = %s' %s"
                                              % (new_port + 4, testconstants.LINUX_CAPI_INI))
         self.log_command_output(output, error)
         output, error = self.execute_command("rm %s" % testconstants.LINUX_CONFIG_FILE)
@@ -395,7 +395,7 @@ class Linux(ShellConnection, LinuxConstants):
             if self.nonroot:
                 self.log.info("Start Couchbase Server with non root method")
                 o, r = self.execute_command(
-                    '%s%scouchbase-server \-- -noinput -detached'
+                    r'%s%scouchbase-server \-- -noinput -detached'
                     % (self.nr_home_path, LINUX_COUCHBASE_BIN_PATH))
                 self.log_command_output(o, r)
             else:

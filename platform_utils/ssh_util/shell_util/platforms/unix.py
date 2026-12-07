@@ -51,11 +51,11 @@ class Unix(ShellConnection, UnixConstants):
         raise NotImplementedError
 
     def start_server(self):
-        o, r = self.execute_command("open /Applications/Couchbase\ Server.app")
+        o, r = self.execute_command(r"open /Applications/Couchbase\ Server.app")
         self.log_command_output(o, r)
 
     def stop_server(self, os="unix"):
-        cb_process = '/Applications/Couchbase\ Server.app/Contents/MacOS/Couchbase\ Server'
+        cb_process = r'/Applications/Couchbase\ Server.app/Contents/MacOS/Couchbase\ Server'
         cmd = "ps aux | grep %s | awk '{{print $2}}' | xargs kill -9 " \
               % cb_process
         o, r = self.execute_command(cmd)
@@ -64,7 +64,7 @@ class Unix(ShellConnection, UnixConstants):
         self.log_command_output(o, r)
 
     def restart_couchbase(self):
-        o, r = self.execute_command("open /Applications/Couchbase\ Server.app")
+        o, r = self.execute_command(r"open /Applications/Couchbase\ Server.app")
         self.log_command_output(o, r)
 
     def kill_cbft_process(self):
@@ -130,7 +130,7 @@ class Unix(ShellConnection, UnixConstants):
         running = self.is_couchbase_running()
         while not running and retry < 3:
             self.log.info("Starting couchbase server")
-            o, r = self.execute_command("open /Applications/Couchbase\ Server.app")
+            o, r = self.execute_command(r"open /Applications/Couchbase\ Server.app")
             self.log_command_output(o, r)
             running = self.is_couchbase_running()
             retry = retry + 1
@@ -140,7 +140,7 @@ class Unix(ShellConnection, UnixConstants):
         return True
 
     def stop_couchbase(self, num_retries=5, poll_interval=10):
-        cb_process = '/Applications/Couchbase\ Server.app/Contents/MacOS/Couchbase\ Server'
+        cb_process = r'/Applications/Couchbase\ Server.app/Contents/MacOS/Couchbase\ Server'
         cmd = "ps aux | grep {0} | awk '{{print $2}}' | xargs kill -9 "\
             .format(cb_process)
         o, r = self.execute_command(cmd)

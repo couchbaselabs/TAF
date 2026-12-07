@@ -54,8 +54,9 @@ class PlasmaStatsUtil(IndexUtils):
             index_name = index_stats["Index"].split(":")[-1]
             if bucket not in list(index_storage_stats.keys()):
                 index_storage_stats[bucket] = {}
-            if index_name is not '#primary':
-                index_storage_stats[bucket][index_name] = index_stats["Stats"]
+            # '#primary' stays in the map: callers that must skip it
+            # filter it out themselves (plasma_base)
+            index_storage_stats[bucket][index_name] = index_stats["Stats"]
         return index_storage_stats
 
     def get_index_stats(self, index_node=None, timeout=120):

@@ -635,7 +635,7 @@ class GoldfishE2E(GoldFishBaseTest):
                                                                                                            dataset)
                     self.return_doc_match_log_info(state, dataset.full_name, type="standalone", expected=expected,
                                                    actual=actual)
-                elif dataset.data_source is 's3':
+                elif dataset.data_source == 's3':
                     state, expected, actual = self.validate_data_in_external_dataset(cluster, dataset)
                     self.return_doc_match_log_info(state, dataset.full_name, type="standalone", expected=expected,
                                                    actual=actual)

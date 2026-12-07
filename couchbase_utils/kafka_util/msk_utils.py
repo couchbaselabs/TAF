@@ -231,11 +231,10 @@ class MSKUtils(object):
             topic_delete_status = self.kafka_cluster_util.delete_topic_by_topic_prefix(topic_prefix)
         except Exception as err:
             self.log.error(str(err))
-        finally:
-            if failed_connector_deletions or (not topic_delete_status):
-                self.log.error("Kafka resource cleanup failed.")
-                return False
-            return True
+        if failed_connector_deletions or (not topic_delete_status):
+            self.log.error("Kafka resource cleanup failed.")
+            return False
+        return True
 
     def deploy_connector(self, connector_name, connector_config,
                          connect_server_hostname):

@@ -2431,7 +2431,7 @@ class FusionBase(BaseTestCase):
 
             shell = RemoteMachineShellConnection(server)
 
-            interface_cmd = f"ip route get {self.nfs_server_ip} | grep -oP 'dev \K\S+'"
+            interface_cmd = rf"ip route get {self.nfs_server_ip} | grep -oP 'dev \K\S+'"
             o, e = shell.execute_command(interface_cmd)
             interface = o[0].strip()
             self.log.info(f"Server: {server.ip}, Interface: {interface}")
@@ -2489,7 +2489,7 @@ class FusionBase(BaseTestCase):
 
             shell = RemoteMachineShellConnection(server)
 
-            interface_cmd = f"ip route get {self.nfs_server_ip} | grep -oP 'dev \K\S+'"
+            interface_cmd = rf"ip route get {self.nfs_server_ip} | grep -oP 'dev \K\S+'"
             o, e = shell.execute_command(interface_cmd)
             interface = o[0].strip()
 

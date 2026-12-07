@@ -284,7 +284,7 @@ class OnCloudBaseTest(CouchbaseBaseTest):
         if cb_image:
             version_split = cb_image.split("-")
             for _split in version_split:
-                if re.search("^\d\.\d\.\d", _split):
+                if re.search(r"^\d\.\d\.\d", _split):
                     cb_version = _split
                     break
         services_type = self.input.param("services", "kv:n1ql:fts:index")

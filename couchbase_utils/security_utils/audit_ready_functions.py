@@ -509,7 +509,7 @@ class audit:
                                 #self.log.info ("Second Level Mandatory Field Default getting checked is - {0}".format(subitems))
                                 # Handle case where subitems key is bytes
                                 subitems_key = subitems.decode('utf-8') if isinstance(subitems, bytes) else subitems
-                                if (subitems_key not in tempStr and method is not 'REST'):
+                                if (subitems_key not in tempStr and method != 'REST'):
                                     #self.log.info (" Second level Mandatory field not matching with expected expected value is - {0}".format(subitems_key))
                                     flag = False
             else:
@@ -530,7 +530,7 @@ class audit:
                                 #self.log.info ("Second Level Optional Field Default getting checked is - {0}".format(subitems))
                                 # Handle case where subitems key is bytes
                                 subitems_key = subitems.decode('utf-8') if isinstance(subitems, bytes) else subitems
-                                if (subitems_key not in tempStr and method is not 'REST'):
+                                if (subitems_key not in tempStr and method != 'REST'):
                                     self.log.info (" Second level Optional field not matching with expected expected value is - {0}".format(subitems_key))
                                     #flag = False
             else:

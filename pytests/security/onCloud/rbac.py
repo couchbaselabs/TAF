@@ -558,7 +558,8 @@ class RBACTest(SecurityBase):
     def _perform_fts_search(self, cluster, bucket_name):
         """Perform FTS search and return success status."""
         try:
-            from couchbase.search import SearchOptions, QueryStringQuery
+            from couchbase.options import SearchOptions
+            from couchbase.search import QueryStringQuery
             resolved_bucket = bucket_name if bucket_name != "*" else "bucket1"
             # Try to search - will fail if no index exists but that's okay for permission check
             result = cluster.search_query("{}_fts_index".format(resolved_bucket),

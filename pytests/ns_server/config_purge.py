@@ -178,8 +178,8 @@ class ConfigPurging(CollectionBase):
                    % self.couchbase_base_dir \
                    + "| sed -n '/%s/,$p'"
         purged_ts_count_pattern = ".*Purged ([0-9]+) ns_config tombstone"
-        meta_kv_keys_pattern = ".*{metakv,[ ]*<<\"/([0-9a-zA-Z_\-\.]+)\">>"
-        start_of_line = "^\[ns_server:"
+        meta_kv_keys_pattern = ".*{metakv,[ ]*<<\"/([0-9a-zA-Z_\\-\\.]+)\">>"
+        start_of_line = r"^\[ns_server:"
 
         start_of_line = re.compile(start_of_line)
         meta_kv_keys_pattern = re.compile(meta_kv_keys_pattern)
@@ -226,7 +226,7 @@ class ConfigPurging(CollectionBase):
 
     def __get_current_timestamps_from_debug_log(self):
         cmd = "cat %s/var/lib/couchbase/logs/debug.log " \
-              "| grep '\[ns_server:' | tail -1" % self.couchbase_base_dir
+              r"| grep '\[ns_server:' | tail -1" % self.couchbase_base_dir
         timestamp_pattern = "[ns_server:[a-zA-Z]+,([T0-9-:.]+)"
         timestamp_pattern = re.compile(timestamp_pattern)
         ts_result = dict()

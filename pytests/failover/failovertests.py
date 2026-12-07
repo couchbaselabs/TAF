@@ -958,7 +958,7 @@ class FailoverTests(FailoverBaseTest):
             map = dict()
             for bucket in buckets:
                 if type.lower() == 'windows':
-                    self.data_path = 'c:/Program\ Files/Couchbase/Server/var/lib/couchbase/data'
+                    self.data_path = r'c:/Program\ Files/Couchbase/Server/var/lib/couchbase/data'
                 bucket_data_path = self.data_path + "/" + bucket.uuid + "/" + "check.txt"
                 full_path = self.data_path + "/" + bucket.uuid + "/"
                 map[bucket.name] = full_path

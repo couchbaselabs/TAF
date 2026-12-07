@@ -248,7 +248,7 @@ s0GjYziw9oQWA8BBuEc+tgWntz1vSzDT9ePQ/A==
 
     def get_certificate(self):
         # This certificate is only valid until 08/30/2023
-        return self.cert.replace(os.linesep, "").replace('\s', "")
+        return self.cert.replace(os.linesep, "").replace(r'\s', "")
 
     def validate_response(self, response, expected_response):
         self.assertEqual(response.status_code // 100, expected_response,

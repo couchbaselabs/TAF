@@ -145,7 +145,7 @@ class FusionLease(MagmaBaseTest, FusionBase):
         for server in self.cluster.servers:
             self.log.info(f"Throttling NFS traffic on {server.ip}")
             shell = RemoteMachineShellConnection(server)
-            interface_cmd = f"ip route get {self.nfs_server_ip} | grep -oP 'dev \K\S+'"
+            interface_cmd = rf"ip route get {self.nfs_server_ip} | grep -oP 'dev \K\S+'"
             o, e = shell.execute_command(interface_cmd)
             interface = o[0].strip()
             cmd1 = f"sudo tc qdisc add dev {interface} root handle 1: htb default 12"
@@ -160,7 +160,7 @@ class FusionLease(MagmaBaseTest, FusionBase):
         for server in self.cluster.servers:
             self.log.info(f"Removing NFS throttling on {server.ip}")
             shell = RemoteMachineShellConnection(server)
-            interface_cmd = f"ip route get {self.nfs_server_ip} | grep -oP 'dev \K\S+'"
+            interface_cmd = rf"ip route get {self.nfs_server_ip} | grep -oP 'dev \K\S+'"
             o, e = shell.execute_command(interface_cmd)
             interface = o[0].strip()
             cmd = f"sudo tc qdisc del dev {interface} root"
