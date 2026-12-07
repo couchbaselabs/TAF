@@ -402,11 +402,11 @@ class S3DataHelper():
             upload_success = False
         finally:
             os.remove(filepath)
-            if not upload_success:
-                self.log.error("Error while uploading file - {0} to S3".format(
-                    filepath))
-                self.failed_uploads.append(filepath)
-            return upload_success
+        if not upload_success:
+            self.log.error("Error while uploading file - {0} to S3".format(
+                filepath))
+            self.failed_uploads.append(filepath)
+        return upload_success
 
     def generate_mix_data_file(self, bucket_name, file_format="json",
                                upload_to_s3=True):
@@ -451,10 +451,10 @@ class S3DataHelper():
                 upload_success = False
             finally:
                 os.remove(filepath)
-                if not upload_success:
-                    self.log.error("Error while uploading file - {0} to S3".format(
-                        filepath))
-                return upload_success
+            if not upload_success:
+                self.log.error("Error while uploading file - {0} to S3".format(
+                    filepath))
+            return upload_success
         else:
             return filepath
 
@@ -517,10 +517,10 @@ class S3DataHelper():
                 upload_success = False
             finally:
                 os.remove(filepath)
-                if not upload_success:
-                    self.log.error("Error while uploading file - {0} to S3".format(
-                        filepath))
-                return upload_success
+            if not upload_success:
+                self.log.error("Error while uploading file - {0} to S3".format(
+                    filepath))
+            return upload_success
         else:
             return filename_with_ext
 
@@ -624,5 +624,4 @@ class S3DataHelper():
                 filepath))
             self.log.error("Error -- {0}".format(str(err)))
             upload_success = False
-        finally:
-            return upload_success
+        return upload_success

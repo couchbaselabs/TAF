@@ -4,9 +4,9 @@ import time
 from datetime import timedelta
 
 from couchbase.auth import PasswordAuthenticator
-from couchbase.cluster import ClusterOptions, Cluster
+from couchbase.cluster import Cluster
 from couchbase.exceptions import DocumentNotFoundException
-from couchbase.options import UpsertOptions
+from couchbase.options import ClusterOptions, UpsertOptions
 
 import get_jenkins_params as jenkins_api
 

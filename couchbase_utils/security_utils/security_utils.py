@@ -131,7 +131,7 @@ class SecurityUtils():
 
         copy_servers = copy.deepcopy(cluster.servers)
         cluster.x509._generate_cert(
-            copy_servers, root_cn='Root\ Authority', type=self.ssltype,
+            copy_servers, root_cn=r'Root\ Authority', type=self.ssltype,
             encryption=self.encryption_type, key_length=self.key_length,
             client_ip=self.client_ip, alt_names='default', dns=self.dns,
             uri=self.uri)

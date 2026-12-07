@@ -1634,7 +1634,7 @@ class ClusterUtils:
         data_path = content["storage"]["hdd"][0]["path"]
         if "c:/Program Files" in data_path:
             data_path = data_path.replace("c:/Program Files",
-                                           "/cygdrive/c/Program\ Files")
+                                           r"/cygdrive/c/Program\ Files")
         return data_path
 
     @staticmethod

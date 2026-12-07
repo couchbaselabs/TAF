@@ -10,7 +10,7 @@ class Windows(ShellConnection, WindowsConstants):
         self.info = info
 
         self.cmd_ext = ".exe"
-        self.bin_path = "/cygdrive/c/Program\ Files/Couchbase/Server/bin/"
+        self.bin_path = r"/cygdrive/c/Program\ Files/Couchbase/Server/bin/"
 
     def get_full_hostname(self):
         """Override method for windows"""
@@ -245,12 +245,12 @@ class Windows(ShellConnection, WindowsConstants):
                 self.log.error(f"Command didn't run successfully. Error: {r}")
         else:
             o, r = self.execute_command(
-                "netsh advfirewall firewall add rule name=\"block erl.exe in\" dir=in action=block program=\"%ProgramFiles%\Couchbase\Server\\bin\erl.exe\"")
+                "netsh advfirewall firewall add rule name=\"block erl.exe in\" dir=in action=block program=\"%ProgramFiles%\\Couchbase\\Server\\bin\\erl.exe\"")
             if not r:
                 success = True
                 self.log_command_output(o, r)
             o, r = self.execute_command(
-                "netsh advfirewall firewall add rule name=\"block erl.exe out\" dir=out action=block program=\"%ProgramFiles%\Couchbase\Server\\bin\erl.exe\"")
+                "netsh advfirewall firewall add rule name=\"block erl.exe out\" dir=out action=block program=\"%ProgramFiles%\\Couchbase\\Server\\bin\\erl.exe\"")
             if not r:
                 success = True
                 self.log_command_output(o, r)
@@ -340,7 +340,7 @@ class Windows(ShellConnection, WindowsConstants):
             f.close()
         if not(queries==""):
             if (source):
-                main_command = main_command + "  -s=\"\SOURCE " + 'c:\\\\tmp\\\\test.txt'
+                main_command = main_command + "  -s=\"\\SOURCE " + 'c:\\\\tmp\\\\test.txt'
             else:
                 main_command = main_command + " -f=" + 'c:\\\\tmp\\\\test.txt'
 
@@ -381,7 +381,7 @@ class Windows(ShellConnection, WindowsConstants):
         elif not(queries == ""):
             os.remove(filename)
 
-        output = re.sub('\s+', '', output)
+        output = re.sub(r'\s+', '', output)
         return (output)
 
     def get_port_recvq(self, port):
@@ -406,7 +406,7 @@ class Windows(ShellConnection, WindowsConstants):
         else:
             ip_family = "tcpv6"
         output_win, error = self.execute_command(
-            "netstat -a -b -p {0} | grep exe | sort | uniq | sed \'s/\[//g; s/\]//g;\'".
+            "netstat -a -b -p {0} | grep exe | sort | uniq | sed \'s/\\[//g; s/\\]//g;\'".
             format(ip_family), debug=True)
         self.log_command_output(output_win, error, debug=True)
         output = list()
@@ -429,14 +429,14 @@ class Windows(ShellConnection, WindowsConstants):
         """
         path = data_path.replace("/data", "")
         if "c:/Program Files" in path:
-            path = path.replace("c:/Program Files", "/cygdrive/c/Program\ Files")
+            path = path.replace("c:/Program Files", r"/cygdrive/c/Program\ Files")
         o, r = self.execute_command(f"rm -rf {path}/*")
         self.log_command_output(o, r)
 
     def cleanup_data_config(self, data_path):
         if "c:/Program Files" in data_path:
             data_path = data_path.replace("c:/Program Files",
-                                          "/cygdrive/c/Program\ Files")
+                                          r"/cygdrive/c/Program\ Files")
         o, r = self.execute_command("rm -rf ""{0}""/*".format(data_path))
         self.log_command_output(o, r)
         o, r = self.execute_command("rm -rf ""{0}""/*" \
@@ -537,7 +537,7 @@ class Windows(ShellConnection, WindowsConstants):
         for key in list(dict.keys()):
             environmentVariables += prefix + 'set {0}={1}'.format(key, dict[key])
 
-        command = "sed -i 's/{0}/{0}".format("set NS_ERTS=%NS_ROOT%\erts-5.8.5.cb1\bin")
+        command = "sed -i 's/{0}/{0}".format("set NS_ERTS=%NS_ROOT%\\erts-5.8.5.cb1\bin")
         command += environmentVariables + "/'" + " " + sourceFile
         o, r = self.execute_command(command)
         self.log_command_output(o, r)
@@ -551,7 +551,7 @@ class Windows(ShellConnection, WindowsConstants):
     def reset_env_variables(self):
         shell = self._ssh_client.invoke_shell()
         init_file = "service_start.bat"
-        file_path = "/cygdrive/c/Program\ Files/Couchbase/Server/bin/"
+        file_path = r"/cygdrive/c/Program\ Files/Couchbase/Server/bin/"
         backupfile = file_path + init_file + ".bak"
         sourceFile = file_path + init_file
         o, r = self.execute_command("mv " + backupfile + " " + sourceFile)

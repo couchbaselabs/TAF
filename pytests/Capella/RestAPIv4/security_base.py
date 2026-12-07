@@ -538,7 +538,7 @@ class SecurityBase(CouchbaseBaseTest):
         Generates random name of specified length
         """
         if special_characters:
-            special_characters = "!@#$%^&*()-_=+{[]}\|;:'\",.<>/?" + " " + "\t"
+            special_characters = "!@#$%^&*()-_=+{[]}\\|;:'\",.<>/?" + " " + "\t"
         else:
             special_characters = ""
 

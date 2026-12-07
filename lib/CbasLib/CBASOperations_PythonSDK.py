@@ -137,6 +137,7 @@ class CBASHelper(object):
         status = False
         errors = []
         content = None
+        client = None
 
         try:
             if link_properties.get("type") == "s3":
@@ -169,8 +170,10 @@ class CBASHelper(object):
         except Exception as err:
             errors.append({"msg": str(err), "code": ""})
         finally:
-            self.sdk_client_pool.release_cluster_client(self.cluster, client)
-            return status, content, errors
+            if client is not None:
+                self.sdk_client_pool.release_cluster_client(
+                    self.cluster, client)
+        return status, content, errors
 
     def get_link_info(self, dataverse_name=None, link_name=None, link_type=None):
         status = False
@@ -198,4 +201,4 @@ class CBASHelper(object):
             self.log.error(str(err))
         finally:
             self.sdk_client_pool.release_cluster_client(self.cluster, client)
-            return status, content, errors
+        return status, content, errors

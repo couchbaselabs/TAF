@@ -1324,7 +1324,7 @@ class RestConnection(newRC):
                      or self._rebalance_progress_status() == 'running'):
             # -1 is error , -100 means could not retrieve progress
             running, progress = self.new_rebalance_status_and_progress()
-            if running is "none" and wasRunning is False:
+            if running == "none" and wasRunning is False:
                 self.test_log.info("Rebalance is not running")
                 return True
             else:

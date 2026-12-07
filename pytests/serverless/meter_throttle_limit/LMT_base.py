@@ -671,10 +671,10 @@ class LMT(ServerlessOnPremBaseTest):
         num_throttled_prometheus, total_storage_bytes = 0, 0
         for node in bucket.servers:
             content = StatsHelper(node).get_prometheus_metrics_high()
-            wu_pattern = re.compile('meter_wu_total{bucket="%s"} (\d+)' % bucket.name)
-            ru_pattern = re.compile('meter_ru_total{bucket="%s"} (\d+)' % bucket.name)
-            num_throttled = re.compile('throttle_count_total{bucket="%s",for="kv"} (\d+)' % bucket.name)
-            storage_bytes = re.compile('storage_bytes{bucket="%s"} (\d+)' % bucket.name)
+            wu_pattern = re.compile(r'meter_wu_total{bucket="%s"} (\d+)' % bucket.name)
+            ru_pattern = re.compile(r'meter_ru_total{bucket="%s"} (\d+)' % bucket.name)
+            num_throttled = re.compile(r'throttle_count_total{bucket="%s",for="kv"} (\d+)' % bucket.name)
+            storage_bytes = re.compile(r'storage_bytes{bucket="%s"} (\d+)' % bucket.name)
             for line in content:
                 if wu_pattern.match(line):
                     wu_from_prometheus += int(wu_pattern.findall(line)[0])
@@ -701,10 +701,10 @@ class LMT(ServerlessOnPremBaseTest):
 
         for node in bucket.servers:
             content = StatsHelper(node).metering()
-            wu_pattern = re.compile('meter_wu_total{bucket="%s"} (\d+)' % bucket.name)
-            ru_pattern = re.compile('meter_ru_total{bucket="%s"} (\d+)' % bucket.name)
-            num_throttle = re.compile('throttle_count_total{bucket="%s",for="kv"} (\d+)' % bucket.name)
-            storage_bytes = re.compile('storage_bytes{bucket="%s",for="kv"} (\d+)' % bucket.name)
+            wu_pattern = re.compile(r'meter_wu_total{bucket="%s"} (\d+)' % bucket.name)
+            ru_pattern = re.compile(r'meter_ru_total{bucket="%s"} (\d+)' % bucket.name)
+            num_throttle = re.compile(r'throttle_count_total{bucket="%s",for="kv"} (\d+)' % bucket.name)
+            storage_bytes = re.compile(r'storage_bytes{bucket="%s",for="kv"} (\d+)' % bucket.name)
             for line in content:
                 if wu_pattern.match(line):
                     wu_from_metering += int(wu_pattern.findall(line)[0])

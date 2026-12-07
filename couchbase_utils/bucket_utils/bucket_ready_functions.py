@@ -2525,7 +2525,7 @@ class BucketUtils(ScopeUtils):
 
         invalid_start_chars = "_%"
         spl_chars = "-"
-        invalid_chars = "!@#$^&*()~`:;?/>.,<{}|\]["
+        invalid_chars = r"!@#$^&*()~`:;?/>.,<{}|\]["
         char_set = string.ascii_letters \
                    + string.digits \
                    + invalid_start_chars \
@@ -3152,10 +3152,9 @@ class BucketUtils(ScopeUtils):
                                 break
             except GetBucketInfoFailed:
                 pass
-            finally:
-                if bucket_obj.servers:
-                    break
-                retry -= 1
+            if bucket_obj.servers:
+                break
+            retry -= 1
             if not bucket_obj.servers:
                 sleep(2, "No servers_list found, Will retry...")
         self.log.debug("Bucket %s occupies servers: %s"
@@ -7433,9 +7432,9 @@ class BucketUtils(ScopeUtils):
             output = output.splitlines()
             if "Forbidden" in output:
                 self.log.error("Prometheus stats failed with error %s" % output)
-            wu_pattern = re.compile('meter_wu_total{bucket="%s",for="kv"} (\d+)' % bucket.name)
-            ru_pattern = re.compile('meter_ru_total{bucket="%s",for="kv"} (\d+)' % bucket.name)
-            num_throttled_pattern = re.compile('throttle_count_total{bucket="%s",for="kv"} (\d+)' % bucket.name)
+            wu_pattern = re.compile(r'meter_wu_total{bucket="%s",for="kv"} (\d+)' % bucket.name)
+            ru_pattern = re.compile(r'meter_ru_total{bucket="%s",for="kv"} (\d+)' % bucket.name)
+            num_throttled_pattern = re.compile(r'throttle_count_total{bucket="%s",for="kv"} (\d+)' % bucket.name)
             for line in output:
                 if wu_pattern.match(line):
                     wu += int(wu_pattern.findall(line)[0])

@@ -108,7 +108,7 @@ class TuqGenerators(object):
         satisfy_expr = self.format_satisfy_clause()
         if satisfy_expr:
             conditions = re.sub(r'ANY.*END', '', conditions).strip()
-        regex = re.compile("[\w']+\.[\w']+")
+        regex = re.compile(r"[\w']+\.[\w']+")
         atts = regex.findall(conditions)
         for att in atts:
             parent, child = att.split('.')
@@ -310,17 +310,17 @@ class TuqGenerators(object):
         diff = self._order_clause_greater_than_select(select_clause)
         if diff and not self._is_parent_selected(select_clause, diff) and not 'MIN' in self.query:
             if diff[0].find('][') == -1:
-                select_clause = select_clause[:-1] + ','.join(['"%s" : %s' %([at.replace('"','') for at in re.compile('"\w+"').findall(attr)][0],
+                select_clause = select_clause[:-1] + ','.join(['"%s" : %s' %([at.replace('"','') for at in re.compile(r'"\w+"').findall(attr)][0],
                                                                             attr) for attr in self._order_clause_greater_than_select(select_clause)]) + '}'
             else:
                 for attr in self._order_clause_greater_than_select(select_clause):
                     select_clause = select_clause[:-1]
-                    for at in re.compile('"\w+"').findall(attr):
+                    for at in re.compile(r'"\w+"').findall(attr):
                         if attr.find('][') != -1:
-                            attrs_split = [at.replace('"','') for at in re.compile('"\w+"').findall(attr)]
+                            attrs_split = [at.replace('"','') for at in re.compile(r'"\w+"').findall(attr)]
                             select_clause = select_clause + '"%s" : {"%s" : %s},' %(attrs_split[0], attrs_split[1], attr)
                         else:
-                            select_clause = select_clause + '"%s" : %s,' %([at.replace('"','') for at in re.compile('"\w+"').findall(attr)][0], attr)
+                            select_clause = select_clause + '"%s" : %s,' %([at.replace('"','') for at in re.compile(r'"\w+"').findall(attr)][0], attr)
                     select_clause = select_clause + '}'
         if where_clause:
             result = [eval(select_clause) for doc in self.full_set if eval(where_clause)]
@@ -356,7 +356,7 @@ class TuqGenerators(object):
         if not order_clause:
             return None
         order_clause = order_clause.replace(',"', '"')
-        diff = set(order_clause.split(',')) - set(re.compile('doc\["[\w\']+"\]').findall(select_clause))
+        diff = set(order_clause.split(',')) - set(re.compile('doc\\["[\\w\']+"\\]').findall(select_clause))
         diff = [attr.replace(",",'"') for attr in diff if attr != '']
         for k, v in self.aliases.items():
             if k.endswith(','):
@@ -427,7 +427,7 @@ class TuqGenerators(object):
                 attr = attr_s.split()
                 if len(attr) == 2 and attr[1].upper() == 'DESC':
                     reverse = True
-            for att_name in re.compile('"[\w\']+"').findall(order_clause):
+            for att_name in re.compile('"[\\w\']+"').findall(order_clause):
                 if att_name[1:-1] in self.aliases.itervalues():
                     order_clause = order_clause.replace(att_name[1:-1],
                                                         self.get_alias_for(att_name[1:-1]))
@@ -524,7 +524,7 @@ class TuqGenerators(object):
                 for att in group if not name.startswith('_')]
 
     def _is_parent_selected(self, clause, diff):
-        self.parent_selected = len([select_el for select_el in re.compile('doc\["[\w\']+"\]').findall(clause)
+        self.parent_selected = len([select_el for select_el in re.compile('doc\\["[\\w\']+"\\]').findall(clause)
                 for diff_el in diff if diff_el.find(select_el) != -1]) > 0
         return self.parent_selected
 

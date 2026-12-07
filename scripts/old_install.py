@@ -1210,7 +1210,7 @@ class InstallerJob(object):
         success = True
         for server in servers:
             if params.get('enable_ipv6', 0):
-                if re.match('\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}',
+                if re.match(r'\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}',
                             server.ip):
                     sys.exit(
                         "****************************** ERROR: You are "
