@@ -937,7 +937,7 @@ class MultiStatementRequests(ColumnarOnPremBase):
         response = self._multi_statement(
             "select 1; select 2;", multi_statement=True)
         self._assert_request_metrics_keys_only(
-            response, {"elapsedTime", "executionTime"})
+            response, {"elapsedTime", "executionTime", "requestQueueTime"})
 
     def test_failing_statement_stops_request_at_every_position(self):
         response = self._multi_statement(
@@ -1070,7 +1070,7 @@ class MultiStatementRequests(ColumnarOnPremBase):
             self.assertIn("Advise", payload)
             self.assertIn("recommended_indexes", payload)
         self._assert_request_metrics_keys_only(
-            response, {"elapsedTime", "executionTime"})
+            response, {"elapsedTime", "executionTime", "requestQueueTime"})
 
     def test_max_warnings_is_a_budget_per_statement(self):
         """max-warnings caps each statement's warnings LIST; warningCount
@@ -1310,7 +1310,7 @@ class MultiStatementRequests(ColumnarOnPremBase):
         self.assertIn("bufferCacheHitRatio", entry2["metrics"])
         self.assertIn("bufferCacheHitRatio", entry3["metrics"])
         self._assert_request_metrics_keys_only(
-            response, {"elapsedTime", "executionTime"})
+            response, {"elapsedTime", "executionTime", "requestQueueTime"})
 
         for standalone_statement, entry in (
                 ("select * from ms.empty;", entry1),
