@@ -1352,8 +1352,10 @@ class CapellaUtils(object):
     @staticmethod
     def _build_fusion_config(min_split_size=None, max_slots=None,
                              iops=None, throughput=None, download_rate_limit=None,
-                             vcpu_limit=None):
+                             vcpu_limit=None, snapshot_lifetime_sec=None):
         config = {}
+        if snapshot_lifetime_sec is not None:
+            config["snapshot"] = {"lifetimeSec": snapshot_lifetime_sec}
         if min_split_size is not None or max_slots is not None:
             config["manifest"] = {}
             if min_split_size is not None:
@@ -1378,7 +1380,8 @@ class CapellaUtils(object):
     @staticmethod
     def set_fusion_config(pod, tenant, resource_id, min_split_size=None,
                           max_slots=None, iops=None, throughput=None,
-                          download_rate_limit=None, vcpu_limit=None):
+                          download_rate_limit=None, vcpu_limit=None,
+                          snapshot_lifetime_sec=None):
         """PUT /internal/support/configs/{resource_id}/fusion.
 
         Replaces the entire fusion config for the resource.
@@ -1395,12 +1398,16 @@ class CapellaUtils(object):
             AV-148509/AV-148511). Each rebalance reserves desired data
             nodes x maxSlots x 16, so this gates how many of a tenant's
             clusters can accelerate in parallel.
+        snapshot_lifetime_sec: snapshot lease (snapshot.lifetimeSec) the CP
+            requests on prepareRebalance, in seconds (default 8h; must be
+            positive). Honoured from couchbase-cloud 588e294 (PR #62099,
+            AV-155177); an older CP ignores it.
         """
         config = CapellaUtils._build_fusion_config(
             min_split_size=min_split_size, max_slots=max_slots,
             iops=iops, throughput=throughput,
             download_rate_limit=download_rate_limit,
-            vcpu_limit=vcpu_limit)
+            vcpu_limit=vcpu_limit, snapshot_lifetime_sec=snapshot_lifetime_sec)
         capella_api = CapellaAPI(pod.url_public,
                                  tenant.api_secret_key,
                                  tenant.api_access_key,

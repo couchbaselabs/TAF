@@ -1123,6 +1123,54 @@ class EC2Lib(AWSBase):
             if str(info.get("Tags", {}).get("managedByFIS", "")).lower() == "true"
         }
 
+    def get_s3_gateway_endpoint(self, vpc_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Return the S3 Gateway VPC endpoint of `vpc_id` in this client's region, or None.
+
+        :param vpc_id: VPC to look in
+        :return: the describe_vpc_endpoints entry (VpcEndpointId, PolicyDocument,
+            RouteTableIds, ...). Raises on API error so a caller never mistakes
+            "could not look" for "there is none".
+        """
+        response = self.ec2_client.describe_vpc_endpoints(Filters=[
+            {"Name": "vpc-id", "Values": [vpc_id]},
+            {"Name": "service-name", "Values": [f"com.amazonaws.{self.region}.s3"]},
+            {"Name": "vpc-endpoint-type", "Values": ["Gateway"]},
+            {"Name": "vpc-endpoint-state", "Values": ["available"]},
+        ])
+        endpoints = response.get("VpcEndpoints", [])
+        return endpoints[0] if endpoints else None
+
+    def get_vpc_endpoint_policy(self, endpoint_id: str) -> str:
+        """Current policy document (JSON string) of a VPC endpoint. Raises on API error."""
+        response = self.ec2_client.describe_vpc_endpoints(VpcEndpointIds=[endpoint_id])
+        return response["VpcEndpoints"][0].get("PolicyDocument", "")
+
+    def set_vpc_endpoint_policy(self, endpoint_id: str, policy_document: str) -> None:
+        """Replace a VPC endpoint's policy document. Raises on API error."""
+        self.ec2_client.modify_vpc_endpoint(
+            VpcEndpointId=endpoint_id, PolicyDocument=policy_document)
+
+    def get_route_table_ids_for_subnets(self, subnet_ids: List[str],
+                                        vpc_id: str) -> Dict[str, Optional[str]]:
+        """
+        Route table in effect for each subnet: its explicit association, else the VPC's
+        main route table.
+
+        :return: {subnet_id: route_table_id or None if neither could be found}.
+            Raises on API error.
+        """
+        tables = self.ec2_client.describe_route_tables(
+            Filters=[{"Name": "vpc-id", "Values": [vpc_id]}]).get("RouteTables", [])
+        explicit, main = {}, None
+        for table in tables:
+            for assoc in table.get("Associations", []):
+                if assoc.get("Main"):
+                    main = table.get("RouteTableId")
+                elif assoc.get("SubnetId"):
+                    explicit[assoc["SubnetId"]] = table.get("RouteTableId")
+        return {subnet: explicit.get(subnet, main) for subnet in subnet_ids}
+
     def describe_asgs_by_name(self, asg_names: List[str]) -> List[Dict[str, Any]]:
         """
         Describe the given Auto Scaling Groups by name.

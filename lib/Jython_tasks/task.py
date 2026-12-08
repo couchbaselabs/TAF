@@ -8,6 +8,7 @@ import datetime
 import json
 import os
 import random
+import re
 import socket
 import time
 import zlib
@@ -406,6 +407,73 @@ class RebalanceTaskCapella(Task):
             self.log.info("Current: {}, Expected: {}".format(self.state, "scaling"))
             count -= 1
 
+    _JOB_FINAL_FAILED_STATUSES = ("skippedDueToFatal", "killed")
+
+    @staticmethod
+    def _deployment_job_is_final_failure(job):
+        """True only when a deployment job has failed for good.
+
+        status "failed" is also what the job shows between retries (the CP
+        re-runs a non-fatal failure every 10 minutes), so on its own it is
+        not final. It is final once the last error is fatal or the CP has
+        skipped the job's children because of a fatal error.
+        """
+        status = job.get("status")
+        if status in RebalanceTaskCapella._JOB_FINAL_FAILED_STATUSES:
+            return True
+        if status != "failed":
+            return False
+        errors = job.get("errors") or []
+        last = str((errors[-1] or {}).get("error", "")) if errors else ""
+        if last.startswith("fatal error"):
+            return True
+        return any((child or {}).get("status") == "skippedDueToFatal"
+                   for child in job.get("j") or [])
+
+    def _failed_deployment_job(self):
+        """Return a description of the CP deployment job for this scale if it
+        failed for good (see _deployment_job_is_final_failure), else None.
+
+        The v2 cluster API reports scaleFailed as "scaling" (couchbase-cloud
+        internal/clusters/views/reader/cluster.go, AV-54601: failed states are
+        hidden from customers), so a failed scale looks like one still running
+        until the task times out. The internal deployment-jobs list carries the
+        real job status. Only jobs created at or after this task's trigger
+        (self.since_time) are considered. Any error reading it returns None, so
+        the task falls back to the old behaviour.
+        """
+        try:
+            jobs = DedicatedUtils.get_deployment_jobs(
+                self.pod, self.tenant, self.cluster.id)
+        except Exception as e:
+            self.log.debug(
+                f"Could not read deployment jobs for {self.cluster.id}: {e}")
+            return None
+        latest = None
+        for entry in jobs or []:
+            job = (entry or {}).get("job") or {}
+            created = job.get("createdAt")
+            if not created:
+                continue
+            created = re.sub(r"(\.\d{6})\d*", r"\1", created.replace("Z", "+00:00"))
+            try:
+                created_at = datetime.datetime.fromisoformat(created)
+            except ValueError:
+                continue
+            if created_at < self.since_time:
+                continue
+            if latest is None or created_at > latest[0]:
+                latest = (created_at, job)
+        if latest is None:
+            return None
+        job = latest[1]
+        if not self._deployment_job_is_final_failure(job):
+            return None
+        errors = job.get("errors") or []
+        return (f"deployment job {job.get('id')} ({job.get('type')}) "
+                f"status={job.get('status')} "
+                f"last error: {errors[-1] if errors else None}")
+
     def call(self):
         self.cluster.cluster_config["specs"] = self.scale_params["specs"]
         capella_api = decicatedCapellaAPI(self.pod.url_public,
@@ -422,6 +490,13 @@ class RebalanceTaskCapella(Task):
                                               self.cluster.id)
                 self.state = DedicatedUtils.get_cluster_state(
                     self.pod, self.tenant, self.cluster.id)
+                if self.state == "scaling":
+                    job_failure = self._failed_deployment_job()
+                    if job_failure:
+                        self.state = "scaleFailed"
+                        raise Exception(
+                            f"scaleFailed for cluster {self.cluster.id}: "
+                            f"{job_failure}")
                 if self.state in ["deployment_failed",
                                   "deploymentFailed",
                                   "redeploymentFailed",

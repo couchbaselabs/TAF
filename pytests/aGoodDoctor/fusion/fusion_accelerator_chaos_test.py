@@ -26,14 +26,14 @@ the behaviour being probed is documented in ACCELERATION.md §"Error Handling an
                                                      mid_download
   B         download volume force-detached           test_accelerator_volume_      Phase 5 (volume ID
                                                      detached_during_download      baked in at launch)
-  B         S3 download throttled below the log-     test_download_rate_limit_     Phase 2 lease /
-            file lease TTL                           expires_lease_falls_back_     "Manifest
-                                                     to_dcp                        invalidation"
+  B         S3 download throttled past the CP's      test_download_rate_limit_     Phase 2 lease /
+            snapshot lease -> rebalance fails        outlasts_lease_fails_         "Manifest
+            (ErrFusionSnapshotLeaseExpired)          rebalance                     invalidation"
   B         S3 connectivity disrupted (FIS network   test_s3_disrupt_during_       Phase 5 (agent
             fault) mid-download                      download                      download/retry)
   B         S3 connectivity flapping mid-download    test_s3_disrupt_flapping_     Phase 5 retry /
                                                      during_download               back-off
-  B         S3 outage longer than the log-file       test_s3_disrupt_outlasts_     Phase 2 lease
+  B         S3 outage longer than the snapshot       test_s3_disrupt_outlasts_     Phase 2 lease
             lease, mid-download                      lease_during_download
   A         KV nodes cut off from S3 across          test_s3_disrupt_kv_uploads_   log-store upload
             rebalance start (upload path)            across_rebalance_start        / prepareRebalance
@@ -49,9 +49,9 @@ Migration is frozen (`fusion_migration_rate_limit=0`) in every test here before 
 injected. That is not incidental: guest volumes are deleted per shard as migration completes, so
 without the freeze the resource the fault is supposed to disturb may already be gone. Each test
 resumes migration once the fault has been observed, then asserts the cluster still reclaims
-everything. In the lease-expiry test the freeze serves the mirror-image purpose: nothing is
-expected to reach a KV node at all, and the freeze is what makes "no guest volume was ever
-attached to one" an observation rather than a poll-timing race.
+everything. In the lease-expiry tests the freeze keeps handed-off guest volumes attached, so
+which shards reached a KV node before the CP failed the plan is an observation rather than a
+poll-timing race.
 
 Faults are injected with primitives that were verified to exist:
   - EC2 terminate / SSM shell commands via `fusion_aws_util.ec2`
@@ -79,9 +79,12 @@ Not implemented here, and why (see the matrix rows still marked gap/⬜):
 """
 
 import datetime
+import json
 import time
 
+from capellaAPI.capella.dedicated.CapellaAPI import CapellaAPI as CapellaRestAPI
 from capella_utils.dedicated import CapellaUtils as CapellaAPI
+from Jython_tasks.task import RebalanceTaskCapella
 from cb_server_rest_util.cluster_nodes.cluster_nodes_api import ClusterRestAPI
 from couchbase_utils.cb_server_rest_util.fusion.fusion_api import FusionRestAPI
 from .fusion_accelerator_lifecycle_test import FusionAcceleratorLifecycleTest
@@ -101,6 +104,9 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
         self._hung = None
         # FIS S3-outage experiments started by this test; see _end_s3_outages.
         self._s3_outages = []
+        # Log-store-only S3 blocks (VPC endpoint policy) started by this test; see
+        # _end_logstore_blocks.
+        self._logstore_blocks = []
 
     def tearDown(self):
         # Before anything else: the parent tearDown restores topology with a rebalance,
@@ -109,6 +115,10 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
             self._end_s3_outages()
         except Exception as e:
             self.log.warning(f"Could not clean up S3 outage experiments: {e}")
+        try:
+            self._end_logstore_blocks()
+        except Exception as e:
+            self.log.warning(f"Could not restore the S3 endpoint policy: {e}")
         super().tearDown()
 
     # ------------------------------------------------------------------
@@ -127,7 +137,9 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
         defence is not to call it.
 
         Returns False if the cluster never becomes healthy, and the caller must then skip the
-        rebalance rather than attempt it.
+        rebalance rather than attempt it. A failed state is never writable: verified on qe-7
+        2026-12-10, a cluster in scaleFailed answers POST /specs with 422 EntityStateInvalid
+        ("Temporarily unavailable while the Cluster is in the Scaling state").
         """
         timeout = timeout if timeout is not None else int(
             self.input.param("writable_wait_timeout", 900))
@@ -1545,95 +1557,76 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
     # B: download throttled below the log-file lease TTL -> DCP fallback
     # ------------------------------------------------------------------
 
-    def test_download_rate_limit_expires_lease_falls_back_to_dcp(self):
+    def test_download_rate_limit_outlasts_lease_fails_rebalance(self):
         """
-        Throttle the accelerator's S3 download so far below the shard size that the
-        download cannot finish inside the log-file lease, and assert the rebalance does NOT
-        complete on top of expired leases.
+        Throttle the accelerators' S3 download so it cannot finish inside the CP's
+        snapshot lease, and assert the CP enforces the lease: it stops the acceleration,
+        fails the rebalance and lets the next one start over.
 
-        The name predates the Fusion devs' position (Slack, 2026-12-01) that a DCP fallback
-        is always a support call and the expected reaction is a loud failure: if the CP
-        does fall back (a shard never reaches a KV node — see _resolve_fleet_teardown),
-        RL3 records it through _flag_dcp_fallback (ERROR by default) instead of as an
-        informational outcome.
+        Boundary B (phase 5, "Download Shards"), injected purely through configuration:
+        `accelerator.download.rateLimit` on the fusion support config, via the
+        `fusion_download_rate_limit` param -> _apply_fusion_config_from_params.
 
-        `fusion_lease_seconds` must match the lease the CP actually requests. Since
-        AV-139239 the CP asks for 8h on prepareRebalance, so a 1 MiB/s throttle no longer
-        outlasts the lease within a practical run: on those builds expect RL4 to fail
-        because every shard completes — that is the lease length, not a CP bug.
+        WHAT THE CP DOES (James Lee, 2026-12-08; see the notes above
+        _note_rebalance_marks). While the manifest is Pending the CP stops 90s before the
+        lease's validTill, invalidates the manifest, tears the accelerators down and fails
+        the deploy job with ErrFusionSnapshotLeaseExpired; the cluster ends scaleFailed.
+        There is no DCP fallback. If ns_server's rebalance had already started, the
+        deployment counts as a success. The next rebalance prepares a new plan.
 
-        Boundary B (phase 5, "Download Shards"), and the only fault in this file injected
-        purely through configuration rather than AWS or CBS. The knob is
-        `accelerator.download.rateLimit` on the fusion support config
-        (PATCH /internal/support/configs/{clusterId}/fusion with
-        {"value": {"accelerator": {"download": {"rateLimit": <bytes/sec>}}}}), reached here
-        via the `fusion_download_rate_limit` param -> _apply_fusion_config_from_params.
+        THE LEASE LENGTH. The CP requests 8h by default (AV-139239).
+        `fusion_snapshot_lifetime_sec` sets snapshot.lifetimeSec on the fusion support
+        config (AV-155177, couchbase-cloud 588e294+) so the lease can be short; the
+        read-back in _apply_fusion_config_overrides fails if the CP did not keep it. The
+        test fails up front if the lease cannot be reached within
+        `lease_expiry_recovery_timeout` and `test_budget_secs` — with the 8h default it
+        cannot, and running it anyway would only show every shard completing.
 
-        WHY THE LEASE IS THE POINT. `prepareRebalance` (ACCELERATION.md §Phase 2) hands back
-        a PlanUUID and, with it, leases on the S3 log files the plan is built from — CBS
-        holds those files still so the accelerators can download from a stable snapshot.
-        The lease is finite (`fusion_lease_seconds`, one hour by default). A download that
-        outruns it leaves the accelerators pulling against a plan whose leases CBS has
-        released, so the plan can no longer be trusted: the CP must abandon the fusion path
-        and move the data over DCP instead. Completing the rebalance "successfully" through
-        the accelerators after the leases expired is the bug this test exists to catch —
-        the data those shards were built from may no longer be what the log store holds.
+        SIZING. Guest volumes have a 50 GiB floor, so their size is only an upper bound
+        on a shard (one observed run: shards of ~26 GB and tens of MB all showed 50 GiB).
+        RL2 is therefore one-sided: if even the largest possible shard downloads inside
+        the lease, the throttle is too generous and the run cannot reach expiry. Shards
+        are handed to KV nodes individually as they finish, so small ones completing is
+        normal; one unfinished shard is enough to keep the plan from completing.
 
-        SIZING. The conf loads ~100 GB across 3 KV nodes and adds a 4th. Roughly a quarter
-        of the data — ~25 GB — has to move, and that is what gets downloaded from S3.
+        Migration is frozen (`fusion_migration_rate_limit=0`) so handed-off volumes stay
+        attached and countable (RL3/RL5); it is restored in finally.
 
-        The fleet does NOT come out as one big shard, and the shards are wildly uneven. An
-        observed run produced 4 shards: one holding ~26 GB and three holding tens of MB. The
-        three small ones finished downloading inside a minute; the large one was still going
-        40 minutes later. This shape is normal — the manifest assigns data ranges per host,
-        and a scale-out touches every host to some degree.
+        Stages:
+          RL1 accelerators launched, download volumes exist
+          RL2 the throttle cannot finish the largest possible shard inside the lease
+          RL3 watch until the rebalance fails, completes or the fleet goes away; a hang
+              past `lease_expiry_recovery_timeout` fails
+          RL4 the outcome is graded by _judge_lease_outcome: expected is a failure that
+              carries the lease error and lands no earlier than the lease allows. A
+              completion past the cut-off without ns_server already rebalancing, or a
+              DCP fallback, is an ERROR; a completion inside the lease means the run never
+              reached expiry and is an ERROR too (inconclusive)
+          RL5 /fusion/activeGuestVolumes counts no more volumes than finished downloading
+          RL6 the cluster ended in scaleFailed after a lease failure (the v2 API shows it
+              as 'scaling'; the latest deployment job failed fatally), or healthy
+              otherwise; fusion stays enabled
+          RL7 no accelerators, ASGs or guest volumes left
+          RL8 the S3 log store survived and the data is readable
+          RL9 after a lease failure the cluster stays in scaleFailed and the CP refuses a
+              spec update (422 EntityStateInvalid, seen on qe-7 2026-12-10), so no
+              recovery rebalance is attempted; one unchanged-spec POST checks this
 
-        Two consequences the test has to respect:
-
-        1. EBS volume size tells you nothing about shard data size. Volumes are provisioned
-           at ceil(shard/1GB) + 10% but with a **50 GiB floor** (min_volume_size_gb, asserted
-           by test_accelerator_ebs_volume_min_size), so the run above reported
-           [50, 50, 50, 50] GiB for shards ranging from ~10 MB to ~26 GB. Stage RL2 therefore
-           uses the volume size only as an UPPER BOUND, giving a one-sided check: if even the
-           largest possible shard would download inside the lease, the conf is definitely
-           wrong. If it would not, nothing is proven, and RL2 says so.
-
-        2. Shards are handed off to KV nodes INDIVIDUALLY as each finishes, not all at once.
-
-        HOW "IT TOOK THE DCP PATH" IS ESTABLISHED. Not by reading a CP status, and not by
-        demanding that nothing reach a KV node — small shards legitimately complete and get
-        handed over. The fusion rebalance can only finish once EVERY shard is in place, so
-        one shard the throttle keeps from finishing is enough to force the whole plan to be
-        abandoned. Stage RL4 is that assertion: **at least `min_stuck_shards` (default 1)
-        guest volumes must never reach a KV node.**
-
-        Stage RL5 then cross-checks CBS's own view while migration is still frozen:
-        `/fusion/activeGuestVolumes` must report no more volumes than actually completed
-        their download. A volume CBS believes it can serve from, whose shard never finished,
-        would mean an incomplete download was presented as usable storage.
-
-        This is why migration is frozen (`fusion_migration_rate_limit=0`) here as everywhere
-        else in this file. A transferred volume would otherwise be drained and deleted per
-        shard as its migration completed — quite possibly between two polls of the watch loop
-        — so the handoff tally RL4 rests on would undercount, and RL5's count would be gone
-        entirely (observed: 4 -> 2 -> 0 within 110s of resuming migration). The freeze keeps
-        those volumes attached and countable. It does not defeat CP teardown, which deletes
-        guest volumes on the fallback path regardless; the evidence that matters is what the
-        watch loop accumulated while the rebalance was live.
-
-        Accepted outcomes at Stage RL3, all recorded:
-          * the accelerator fleet is torn down while the rebalance is still running, and
-            the rebalance then completes — the DCP fallback this test is written for
-          * the rebalance fails cleanly, leaving the cluster recoverable
-        Not accepted:
-          * every shard finished downloading and was handed to a KV node (Stage RL4)
-          * CBS claims more active guest volumes than completed downloads (Stage RL5)
-          * nothing happens at all — the CP sits on a download that cannot finish inside
-            the lease and the rebalance hangs past `lease_expiry_recovery_timeout`
-
-        This test is long by construction — it has to outlast a one-hour lease. Budget
-        `rebalance_timeout` and `lease_expiry_recovery_timeout` accordingly.
+        Not checked here: the CP log line "fusion snapshot lease expired before
+        acceleration completed, invalidating rebalance" (cp-jobs, Coralogix) and the
+        manifest status itself, which TAF cannot read.
         """
+        lease_secs = self._expected_lease_secs()
+        recovery_timeout = int(self.input.param(
+            "lease_expiry_recovery_timeout", lease_secs + 1800))
+        budget = int(self.input.param("test_budget_secs", 14400))
+        if recovery_timeout < lease_secs + 600 or lease_secs + 1800 > budget:
+            self.fail(
+                f"A {lease_secs}s lease cannot be reached in this run: "
+                f"lease_expiry_recovery_timeout={recovery_timeout}s (needs at least "
+                f"{lease_secs + 600}s) and test_budget_secs={budget}s (needs at least "
+                f"{lease_secs + 1800}s). Set fusion_snapshot_lifetime_sec to a short lease "
+                f"(e.g. 1800; CP 588e294+ / AV-155177) or raise both.")
         self._enable_fusion_feature_flags(self.tenant, self.cluster.id)
         self._ensure_fusion_state(self.tenant, self.cluster, "enabled")
         self._apply_fusion_config_from_params()
@@ -1642,15 +1635,12 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
             rate_limit,
             "This test needs fusion_download_rate_limit set (bytes/sec) — without a "
             "throttle the download finishes in minutes, the lease never expires, and "
-            "there is no fallback to observe. See the conf entry for a value sized to "
-            "the data set.")
+            "there is no lease expiry to observe. See the conf entry for a value sized "
+            "to the data set.")
         self._apply_fusion_sync_threshold()
         s3_bucket_name, _ = self._capture_s3_log_store_baseline()
         self._load_above_threshold()
 
-        lease_secs = int(self.input.param("fusion_lease_seconds", 3600))
-        recovery_timeout = int(self.input.param(
-            "lease_expiry_recovery_timeout", lease_secs + 1800))
         self.log.info(
             f"Download throttled to {rate_limit} B/s "
             f"({rate_limit / (1024 ** 2):.2f} MiB/s) against a {lease_secs}s log-file "
@@ -1660,17 +1650,17 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
         if not self._pause_migration():
             self.fail(
                 "Could not freeze background migration — the central assertion of this "
-                "test is that NO guest volume is ever attached to a KV node, and without "
-                "the freeze a volume that did get transferred would be deleted per shard "
-                "as its migration completed, quite possibly between two polls. A missed "
-                "attachment would read as a clean DCP fallback when the fusion path had "
-                "in fact run.")
+                "test counts which shards reached a KV node, and without the freeze a "
+                "volume that did get transferred would be deleted per shard as its "
+                "migration completed, quite possibly between two polls.")
 
         # Initialised up front so a soft-failed RL1 leaves the later stages with empty
         # inputs to report on rather than a NameError (see _stage).
         accel_ids_before = set()
         volumes = []
         download_start = time.time()
+        marks = {"trigger": time.time()}
+        verdict = None
 
         try:
             rebalance_task = self._trigger_rebalance("in")
@@ -1694,6 +1684,7 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                                    self._list_accelerator_instances_by_tag(
                                        log="AcceleratorFleet", suppress_log=False)}
                 accel_ids_before |= {i["InstanceId"] for i in instances}
+                marks["accel"] = time.time()
                 volumes = self._poll_until_accelerator_volumes_appear(
                     rebalance_task, timeout=self.input.param("gv_launch_timeout", 1200))
                 self.assertTrue(
@@ -1739,8 +1730,7 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                     f"GiB, the full provisioned volume) downloads in "
                     f"{upper_bound_secs / 3600:.2f}h at {rate_limit} B/s, inside the "
                     f"{lease_secs / 3600:.2f}h lease. Every shard is therefore guaranteed "
-                    f"to finish in time, no lease can expire, and no fallback can be "
-                    f"observed. Lower fusion_download_rate_limit to below "
+                    f"to finish in time and no lease can expire. Lower fusion_download_rate_limit to below "
                     f"{int(upper_bound_bytes / lease_secs)} B/s.")
 
             # ---- what does the CP do once the lease is gone? --------------------------
@@ -1753,15 +1743,17 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
             all_volumes = {v.get("VolumeId") for v in volumes if v.get("VolumeId")}
             transferred = {}
             outcome = None
-            abandoned = False
-            with self._stage("Chaos RL3: fusion is abandoned once the lease expires"):
+            kind = None
+            with self._stage("Chaos RL3: the CP reacts once the lease runs out"):
                 deadline = download_start + recovery_timeout
                 # Every accelerator ever seen is kept out of the KV set — see
                 # _track_shard_handoffs.
                 accel_seen = set(accel_ids_before)
                 while time.time() < deadline:
                     elapsed = time.time() - download_start
+                    self._note_rebalance_marks(marks, rebalance_task)
                     if rebalance_task.state in self._FAILED_STATES:
+                        kind = "failed"
                         outcome = (f"clean failure after {elapsed:.0f}s "
                                    f"({rebalance_task.state})")
                         break
@@ -1770,18 +1762,19 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                         accel_seen, all_volumes, transferred, elapsed, log="LeaseWatch")
 
                     if not accel_now and rebalance_task.state != "healthy":
-                        # Fleet gone is also how a fusion finish looks; only a shard
-                        # that never reached a KV node makes it a fallback. A fusion
-                        # finish still fails RL4 below (no shard may complete past an
-                        # expired lease).
+                        # Fleet gone is how a fusion finish looks AND how the CP's
+                        # lease teardown starts; _resolve_fleet_teardown waits to see
+                        # whether the rebalance then fails, completes with every shard
+                        # on a KV node, or completes without them (a fallback).
                         result = self._resolve_fleet_teardown(
                             rebalance_task, accel_seen, all_volumes, transferred,
-                            download_start, deadline, "Chaos RL3")
+                            download_start, deadline, "Chaos RL3", marks=marks,
+                            lease_expected=True)
                         if result is not None:
                             kind, outcome = result
-                            abandoned = kind == "abandoned"
                         break
                     if rebalance_task.state == "healthy":
+                        kind = "completed"
                         outcome = (f"rebalance completed after {elapsed:.0f}s "
                                    f"(accelerators still visible: {sorted(accel_now)})")
                         break
@@ -1812,53 +1805,28 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                     f"passed. The CP is waiting on a download that cannot finish inside "
                     f"its lease — the hang this test exists to catch.")
                 self.log.info(f"Lease-expiry outcome: {outcome}")
-                if abandoned:
-                    self._flag_dcp_fallback("Chaos RL3: lease-expiry outcome", outcome)
-                else:
-                    self._record_issue(
-                        "Chaos RL3: lease-expiry outcome (informational)",
-                        outcome, severity="INFO")
 
-            # ---- the verdict: at least one shard never made it ------------------------
+            # ---- the verdict: did the CP enforce the lease? ---------------------------
             stuck = set()
-            with self._stage("Chaos RL4: at least one shard never reached a KV node"):
-                # Shards are handed off INDIVIDUALLY as each one finishes downloading —
-                # observed directly: of 4 shards, 3 completed and moved to KV nodes within
-                # ~10 minutes while the 4th was still downloading 40 minutes later. Shard
-                # data sizes are wildly uneven (one held ~26 GB, the others tens of MB), and
-                # the 50 GiB volume floor hides that completely.
-                #
-                # So "no volume ever reached a KV node" is the wrong invariant — small
-                # shards legitimately complete. What must hold is that the throttle keeps at
-                # least one shard from finishing, because the fusion rebalance can only
-                # complete when ALL shards are in place. One stuck shard is enough to force
-                # the plan to be abandoned, which is the fallback this test is about.
+            with self._stage("Chaos RL4: the CP enforces the lease"):
+                if outcome is not None:
+                    verdict = self._judge_lease_outcome(
+                        "Chaos RL4", kind, outcome, lease_secs, marks)
+                if verdict == "completed_in_lease":
+                    self._record_issue(
+                        "Chaos RL4: lease never reached (inconclusive)",
+                        f"{outcome} — every shard finished inside the {lease_secs}s lease, "
+                        f"so the run never tested expiry. Lower fusion_download_rate_limit "
+                        f"or check fusion_lease_seconds against the CP's lease.")
                 stuck = all_volumes - set(transferred)
-                min_stuck = int(self.input.param("min_stuck_shards", 1))
                 self.log.info(
                     f"Shard outcome: {len(all_volumes)} total, {len(transferred)} handed "
-                    f"off to KV nodes, {len(stuck)} still stuck on their accelerators.\n"
+                    f"off to KV nodes, {len(stuck)} never finished.\n"
                     + "\n".join(
                         f"    handed off: {vol} -> {inst} at {at:.0f}s"
                         for vol, (inst, at) in sorted(transferred.items()))
                     + ("\n" if transferred and stuck else "")
                     + "\n".join(f"    stuck:      {vol}" for vol in sorted(stuck)))
-                self.assertGreaterEqual(
-                    len(stuck), min_stuck,
-                    f"Every one of the {len(all_volumes)} shard(s) finished downloading and "
-                    f"was handed to a KV node "
-                    + "; ".join(f"{vol} -> {inst} at {at:.0f}s"
-                               for vol, (inst, at) in sorted(transferred.items()))
-                    + f". At least {min_stuck} shard(s) had to remain stuck: a download "
-                      f"throttled to {rate_limit} B/s is not supposed to complete inside a "
-                      f"{lease_secs}s lease, so the fusion rebalance ran to completion on "
-                      f"shards built from log files CBS may already have released, instead "
-                      f"of being abandoned for DCP. Either the throttle is not being applied "
-                      f"or the shards are far smaller than the run assumed — check the "
-                      f"handoff timings above against the lease.")
-                self.log.info(
-                    f"{len(stuck)} shard(s) never reached a KV node, so the fusion "
-                    f"rebalance could not complete and the data had to move over DCP")
 
             # ---- however it recovered, the data still has to move ---------------------
             if self._hung:
@@ -1902,26 +1870,22 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                         "Chaos RL5: CBS released some completed volumes early",
                         f"activeGuestVolumes reports {active}, fewer than the "
                         f"{len(transferred)} handed over. Expected with migration frozen "
-                        f"only if the CP already told CBS to release them while abandoning "
-                        f"the plan, which is a legitimate part of the fallback.",
+                        f"only if the CP already told CBS to release them while "
+                        f"invalidating the plan.",
                         severity="INFO")
         finally:
             self._restore_migration_rate_limit()
 
-        # A hung rebalance never settles, so the post-fallback checks below are not
-        # applicable — they would assert on the aftermath of a fallback that never happened,
-        # report misleading failures ("the plan was dropped but the infrastructure was left
-        # running" — it was not dropped), and cost hours doing it. Collapse them to a short
-        # snapshot instead.
+        # A hung rebalance never settles, so the post-outcome checks below are not
+        # applicable — they would assert on the aftermath of a CP reaction that never
+        # happened and cost hours doing it. Collapse them to a short snapshot instead.
         settle_timeout = int(self.input.param("post_fallback_settle_timeout", 3600))
         if self._hung:
             settle_timeout = int(self.input.param("hung_settle_timeout", 120))
             self.log.error(
                 f"Rebalance is hung ({self._hung}); capping the settle wait at "
-                f"{settle_timeout}s and reporting the state as-is rather than asserting on "
-                f"a fallback that never happened")
-        CapellaAPI.wait_until_done(
-            self.pod, self.tenant, self.cluster.id, timeout=settle_timeout)
+                f"{settle_timeout}s and reporting the state as-is")
+        self._wait_until_settled(settle_timeout, "Chaos RL6")
 
         if self._hung:
             with self._stage("Chaos RL6: state snapshot of the hung rebalance"):
@@ -1938,30 +1902,36 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                     "Chaos RL6: rebalance hung — infrastructure left in place",
                     f"cluster is '{state}', {len(accel)} accelerator(s), {len(asgs)} ASG(s) "
                     f"and {len(vols)} guest volume(s) still present, {len(transferred)} of "
-                    f"{len(all_volumes)} shard(s) handed off. RL7/RL8 are skipped: the "
-                    f"fallback never happened, so there is no post-fallback state to check. "
-                    f"The cluster is left mid-rebalance and needs manual attention.")
+                    f"{len(all_volumes)} shard(s) handed off. RL7-RL9 are skipped: the CP "
+                    f"never reacted, so there is no aftermath to check. The cluster is "
+                    f"left mid-rebalance and needs manual attention.")
         else:
-            with self._stage("Chaos RL6: the cluster is healthy after the fallback"):
+            with self._stage("Chaos RL6: cluster state matches the lease outcome"):
                 state = CapellaAPI.get_cluster_state(
                     self.pod, self.tenant, self.cluster.id)
-                self.assertEqual(
-                    state.lower(), "healthy",
-                    f"Cluster is not healthy after the throttled download was abandoned: "
-                    f"{state}")
+                if verdict == "lease_expired":
+                    self.assertTrue(
+                        self._is_scale_failed(state),
+                        f"Cluster is '{state}' after the CP failed the rebalance on lease "
+                        f"expiry — expected the scale's failed state (scaleFailed, shown "
+                        f"as 'scaling' by the v2 API) with a fatally failed deployment job")
+                else:
+                    self.assertEqual(
+                        state.lower(), "healthy",
+                        f"Cluster is not healthy after the rebalance ({outcome}): {state}")
                 fusion_state = CapellaAPI.get_fusion_status(
                     self.pod, self.tenant, self.cluster.id).get("state")
                 self.assertEqual(
                     fusion_state, "enabled",
-                    f"Fusion is not 'enabled' after the fallback: {fusion_state} — falling "
-                    f"back to DCP for one rebalance must not disable fusion on the cluster")
+                    f"Fusion is not 'enabled' after the lease outcome: {fusion_state} — one "
+                    f"failed fusion rebalance must not disable fusion on the cluster")
 
-            with self._stage("Chaos RL7: no fusion infrastructure survives the fallback"):
+            with self._stage("Chaos RL7: no fusion infrastructure survives"):
                 self.assertTrue(
                     self._wait_for_no_fusion_infra(),
                     "Accelerators, ASGs or guest volumes are still present after the "
-                    "throttled download was abandoned — the plan was dropped but the "
-                    "infrastructure it had deployed was left running")
+                    "lease outcome — the CP is meant to tear the accelerator infra down "
+                    "when it invalidates the plan")
 
             with self._stage("Chaos RL8: the S3 log store survived and data is readable"):
                 if s3_bucket_name:
@@ -1969,13 +1939,17 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                         s3_bucket_name, self.cluster.buckets)
                     self.log.info(
                         f"S3 log store '{s3_bucket_name}' holds {objects} object(s) after "
-                        f"the fallback")
+                        f"the lease outcome")
                     self.assertGreater(
                         objects, 0,
-                        f"S3 log store '{s3_bucket_name}' is empty after the fallback — "
-                        f"abandoning a fusion plan must release the log file leases, not "
-                        f"delete the log store")
-                self._run_read_workload("after the DCP fallback")
+                        f"S3 log store '{s3_bucket_name}' is empty after the lease "
+                        f"outcome — invalidating a fusion plan must release the snapshot "
+                        f"lease, not delete the log store")
+                self._run_read_workload("after the lease outcome")
+
+            if verdict == "lease_expired":
+                with self._stage("Chaos RL9: scaleFailed rejects a new rebalance"):
+                    self._probe_scale_failed_rejects_specs("Chaos RL9")
 
         self._assert_no_stage_issues()
 
@@ -2114,30 +2088,49 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
         return bool(accel_ids) and (bool(on_accel) or
                                     not self._list_accelerator_volumes(guest_only=True))
 
-    def _watch_s3_outage(self, experiment_id, rebalance_task, label, duration_minutes):
+    def _watch_s3_outage(self, experiment_id, rebalance_task, label, duration_minutes,
+                         block=None, marks=None):
         """Poll until the outage ends, logging hand-off progress. Returns a summary dict.
 
-        Asserts the experiment finished 'completed' — 'failed' means FIS aborted part way
-        (often while restoring the ACL), 'stopped' that something else ended it early.
+        FIS outage (`experiment_id`): asserts the experiment finished 'completed' —
+        'failed' means FIS aborted part way (often while restoring the ACL), 'stopped'
+        that something else ended it early.
+
+        Log-store block (`block`, from _start_logstore_block, experiment_id None): there
+        is no FIS clock, so the outage ends `duration_minutes` after the block went in;
+        the caller lifts it (_end_logstore_blocks). Asserts the deny statement stayed in
+        the endpoint policy the whole time — if something (the CP) rewrote the policy,
+        the outage silently ended early.
         """
         timeout = int(duration_minutes) * 60 + int(
             self.input.param("s3_disrupt_end_grace", 600))
         deadline = time.time() + timeout
+        if block is not None:
+            deadline = block["started"] + int(duration_minutes) * 60
         started = time.time()
         kv_at_start = (self._handoff_snapshot()[2] if rebalance_task is not None
                        else set())
         summary = {"rebalance_failed_during": None, "handed_off_during": set(),
-                   "status": None, "reason": None}
+                   "accel_seen": set(), "status": None, "reason": None}
         while time.time() < deadline:
-            status, reason = self._fis_status(experiment_id)
+            if block is not None:
+                status, reason = "running", None
+                if not self._logstore_block_in_force(block):
+                    status, reason = "stopped", (
+                        f"deny statement gone from {block['endpoint']} policy "
+                        f"{time.time() - block['started']:.0f}s into the outage")
+            else:
+                status, reason = self._fis_status(experiment_id)
             summary["status"], summary["reason"] = status, reason
             if status in self._FIS_TERMINAL_STATES:
                 break
             if rebalance_task is not None:
+                self._note_rebalance_marks(marks, rebalance_task)
                 if rebalance_task.state in self._FAILED_STATES and \
                         summary["rebalance_failed_during"] is None:
                     summary["rebalance_failed_during"] = rebalance_task.state
                 accel_ids, on_accel, on_kv = self._handoff_snapshot()
+                summary["accel_seen"] |= {a for a in accel_ids if a}
                 summary["handed_off_during"] |= (on_kv - kv_at_start)
                 self.log.info(
                     f"[{label}] outage {time.time() - started:.0f}s/"
@@ -2147,11 +2140,20 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
             if self._budget_exhausted(f"{label} outage watch"):
                 break
             time.sleep(30)
-        self.assertEqual(
-            summary["status"], "completed",
-            f"[{label}] FIS experiment {experiment_id} ended as {summary['status']} "
-            f"(reason={summary['reason']}) instead of 'completed' after {timeout}s — the "
-            f"outage was cut short or FIS could not restore the subnet ACLs")
+        if block is not None:
+            if summary["status"] == "running" and time.time() >= deadline:
+                summary["status"] = "completed"
+            self.assertEqual(
+                summary["status"], "completed",
+                f"[{label}] log-store block on {block['endpoint']} ended as "
+                f"{summary['status']} (reason={summary['reason']}) — the outage did not "
+                f"last the planned {int(duration_minutes)} min")
+        else:
+            self.assertEqual(
+                summary["status"], "completed",
+                f"[{label}] FIS experiment {experiment_id} ended as {summary['status']} "
+                f"(reason={summary['reason']}) instead of 'completed' after {timeout}s — "
+                f"the outage was cut short or FIS could not restore the subnet ACLs")
         if summary["handed_off_during"]:
             self._record_issue(
                 f"{label}: shards handed off while S3 was unreachable (informational)",
@@ -2207,6 +2209,120 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
             f"after every experiment ended — S3 is still blocked on those subnets. "
             f"Re-associate the original ACL by hand before running anything else there.")
 
+    # ------------------------------------------------------------------
+    # Log-store-only S3 outage (S3 Gateway VPC endpoint policy)
+    # ------------------------------------------------------------------
+    #
+    # The FIS scope=s3 fault blocks every S3 bucket from the subnet, including the
+    # Capella release bucket a new node downloads its agents from. A rebalance started
+    # inside that outage therefore stalls on the new node never bootstrapping, before the
+    # CP reaches any fusion step (AV-154063, "we don't intend to handle that"). To fault
+    # only fusion, this adds a Deny for the log-store bucket to the cluster VPC's S3
+    # Gateway endpoint policy, leaving every other bucket reachable. It is VPC-wide:
+    # accelerators in the same VPC lose the log store too.
+
+    _LOGSTORE_BLOCK_SID = "TafFusionLogStoreBlock"
+
+    def _start_logstore_block(self, subnet_ids, bucket_name, label):
+        """Deny `bucket_name` on the S3 Gateway endpoint serving `subnet_ids`.
+
+        Fails (rather than running a test with no fault) if the subnets do not route S3
+        through one Gateway endpoint, or the deny does not read back. Registers the
+        original policy with _end_logstore_blocks before modifying anything.
+        Returns the block record.
+        """
+        ec2 = self.fusion_aws_util.ec2
+        vpcs = {s.get("VpcId") for s in ec2.describe_subnets(list(subnet_ids))}
+        self.assertEqual(len(vpcs), 1,
+                         f"[{label}] subnets {sorted(subnet_ids)} span VPCs {vpcs}")
+        vpc_id = vpcs.pop()
+        endpoint = ec2.get_s3_gateway_endpoint(vpc_id)
+        self.assertIsNotNone(
+            endpoint, f"[{label}] VPC {vpc_id} has no S3 Gateway endpoint — S3 traffic "
+                      f"does not go through a policy this test can change")
+        endpoint_id = endpoint["VpcEndpointId"]
+        routed = set(endpoint.get("RouteTableIds") or [])
+        tables = ec2.get_route_table_ids_for_subnets(list(subnet_ids), vpc_id)
+        unrouted = sorted(s for s, rt in tables.items() if rt not in routed)
+        self.assertFalse(
+            unrouted, f"[{label}] subnets {unrouted} do not route S3 through {endpoint_id} "
+                      f"(route tables {tables}, endpoint tables {sorted(routed)}) — a "
+                      f"policy deny there would not block them")
+
+        original = endpoint.get("PolicyDocument") or ""
+        policy = json.loads(original) if original else {
+            "Version": "2008-10-17",
+            "Statement": [{"Effect": "Allow", "Principal": "*", "Action": "*",
+                           "Resource": "*"}]}
+        statements = policy.get("Statement") or []
+        if isinstance(statements, dict):
+            statements = [statements]
+        statements = [st for st in statements
+                      if st.get("Sid") != self._LOGSTORE_BLOCK_SID]
+        statements.append({
+            "Sid": self._LOGSTORE_BLOCK_SID, "Effect": "Deny", "Principal": "*",
+            "Action": "s3:*",
+            "Resource": [f"arn:aws:s3:::{bucket_name}", f"arn:aws:s3:::{bucket_name}/*"]})
+        policy["Statement"] = statements
+
+        record = {"label": label, "endpoint": endpoint_id, "vpc": vpc_id,
+                  "bucket": bucket_name, "original": original, "started": None}
+        self._logstore_blocks.append(record)
+        ec2.set_vpc_endpoint_policy(endpoint_id, json.dumps(policy))
+        record["started"] = time.time()
+        self.assertTrue(
+            self._logstore_block_in_force(record),
+            f"[{label}] deny for {bucket_name} did not read back from {endpoint_id}")
+        self.log.info(
+            f"[{label}] log store {bucket_name} blocked on S3 endpoint {endpoint_id} "
+            f"(VPC {vpc_id}, subnets {sorted(subnet_ids)}); other buckets stay reachable")
+        return record
+
+    def _logstore_block_in_force(self, record):
+        """True while the deny statement is in the endpoint policy (False if unreadable)."""
+        try:
+            doc = self.fusion_aws_util.ec2.get_vpc_endpoint_policy(record["endpoint"])
+        except Exception as e:
+            self.log.warning(f"[{record['label']}] could not read endpoint policy: {e}")
+            return False
+        return self._LOGSTORE_BLOCK_SID in (doc or "")
+
+    def _end_logstore_blocks(self):
+        """Put back every endpoint policy this test changed and verify it. Never raises.
+
+        Runs in the test's finally and again in tearDown. A policy that still carries the
+        deny afterwards is an ERROR: the log store stays unreachable for the cluster.
+        """
+        blocks, self._logstore_blocks = list(self._logstore_blocks), []
+        for rec in blocks:
+            original = rec["original"] or json.dumps({
+                "Version": "2008-10-17",
+                "Statement": [{"Effect": "Allow", "Principal": "*", "Action": "*",
+                               "Resource": "*"}]})
+            restored = False
+            for _ in range(5):
+                try:
+                    self.fusion_aws_util.ec2.set_vpc_endpoint_policy(
+                        rec["endpoint"], original)
+                    doc = self.fusion_aws_util.ec2.get_vpc_endpoint_policy(rec["endpoint"])
+                    if self._LOGSTORE_BLOCK_SID not in (doc or ""):
+                        restored = True
+                        break
+                except Exception as e:
+                    self.log.warning(
+                        f"[{rec['label']}] restoring {rec['endpoint']} policy failed: {e}")
+                time.sleep(10)
+            if restored:
+                held = (f" after {time.time() - rec['started']:.0f}s"
+                        if rec["started"] else "")
+                self.log.info(f"[{rec['label']}] S3 endpoint {rec['endpoint']} policy "
+                              f"restored{held}; log store {rec['bucket']} reachable again")
+            else:
+                self._record_issue(
+                    "Log-store block cleanup: endpoint policy not restored",
+                    f"{rec['endpoint']} (VPC {rec['vpc']}) still denies {rec['bucket']}. "
+                    f"Put back the original policy by hand: {rec['original']!r}")
+
     def _fusion_pending_upload_bytes(self):
         """Sum of snapshotPendingBytes over every node and bucket, or None if unreadable."""
         try:
@@ -2239,9 +2355,10 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                         f"restored: {e}")
                 else:
                     self.log.warning(f"[{label}] rebalance did not complete cleanly: {e}")
-        CapellaAPI.wait_until_done(self.pod, self.tenant, self.cluster.id, timeout=1800)
+        self._wait_until_settled(1800, label)
 
-    def _run_s3_outage_during_download(self, tag, windows, expect_recovery=True):
+    def _run_s3_outage_during_download(self, tag, windows, expect_recovery=True,
+                                       lease_secs=None):
         """Driver for the accelerator-subnet (download path) S3 outage tests.
 
         :param tag: stage prefix, e.g. "Chaos SD"
@@ -2250,6 +2367,9 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
             complete. False -> recovery or a clean failure are accepted; a DCP fallback is
             flagged via _flag_dcp_fallback, and a hang, leftover infrastructure or
             unreadable data fail.
+        :param lease_secs: set when the outage outlasts the CP's snapshot lease: the
+            outcome is then graded by _judge_lease_outcome, and after an expected lease
+            failure the cluster must stay in scaleFailed and refuse a spec update.
         """
         self._enable_fusion_feature_flags(self.tenant, self.cluster.id)
         self._ensure_fusion_state(self.tenant, self.cluster, "enabled")
@@ -2268,6 +2388,8 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
         rebalance_task = None
         subnet_ids = []
         injected = 0
+        verdict = None
+        marks = {"trigger": time.time()}
         try:
             rebalance_task = self._trigger_rebalance()
             self.sleep(30, "Wait for the rebalance to start")
@@ -2279,6 +2401,7 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                     "No accelerators launched — the rebalance took the DCP path, so there "
                     "is no download for an S3 outage to interrupt. Check "
                     "fusion_threshold_gib against the data loaded.")
+                marks["accel"] = time.time()
                 subnet_ids = self._s3_outage_subnets("fusion-accelerator")
                 self.assertTrue(
                     subnet_ids,
@@ -2306,7 +2429,8 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                         break
                     exp = self._start_s3_outage(subnet_ids, minutes, stage)
                     injected += 1
-                    summary = self._watch_s3_outage(exp, rebalance_task, stage, minutes)
+                    summary = self._watch_s3_outage(exp, rebalance_task, stage, minutes,
+                                                    marks=marks)
                     if expect_recovery and summary["rebalance_failed_during"]:
                         self._record_issue(
                             stage,
@@ -2344,14 +2468,18 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                     recovery_timeout = int(self.input.param(
                         "s3_outage_recovery_timeout", 7200))
                     result = self._wait_for_rebalance_outcome(
-                        rebalance_task, recovery_timeout, tag)
+                        rebalance_task, recovery_timeout, tag, marks=marks,
+                        lease_expected=bool(lease_secs))
                     self.assertIsNotNone(
                         result,
                         f"{recovery_timeout}s after S3 came back the accelerators are "
                         f"still up and the rebalance is neither healthy nor failed — "
                         f"the CP is stuck on a plan it can no longer complete")
                     kind, outcome = result
-                    if kind == "abandoned":
+                    if lease_secs:
+                        verdict = self._judge_lease_outcome(
+                            f"{tag}3", kind, outcome, lease_secs, marks)
+                    elif kind == "abandoned":
                         self._flag_dcp_fallback(f"{tag}3: outcome", outcome)
                     else:
                         self._record_issue(f"{tag}3: outcome (informational)", outcome,
@@ -2373,8 +2501,318 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                     "Accelerators, ASGs or guest volumes remain after the S3 outage")
             with self._stage(f"{tag}5: data readable after the outage"):
                 self._run_read_workload(f"after {tag} S3 outage")
+            if verdict == "lease_expired":
+                # A lease expiry leaves the cluster in scaleFailed, which the CP does not
+                # let a customer rebalance out of. Check that once instead of attempting
+                # a recovery rebalance that CapellaUtils.scale() would retry forever.
+                with self._stage(f"{tag}6: scaleFailed rejects a new rebalance"):
+                    self._probe_scale_failed_rejects_specs(f"{tag}6")
 
         self._assert_no_stage_issues()
+
+    # ------------------------------------------------------------------
+    # Snapshot lease expiry (what the CP does, per James Lee 2026-12-08)
+    # ------------------------------------------------------------------
+    #
+    # prepareRebalance asks CBS for a snapshot lease (`snapshotLifetimeSec`, the CP
+    # constant defaultFusionSnapshotLifetimeSec = 8h since AV-139239; no override yet).
+    # While the manifest is Pending, SnapshotLeaseContext stops the acceleration 90s before
+    # the lease's validTill (snapshotLeaseMargin), invalidates the manifest, queues
+    # accelerator teardown and fails the deploy job fatally with
+    # ErrFusionSnapshotLeaseExpired; the cluster goes to the deploy reason's failed state
+    # (scaleFailed for a scale). There is NO fallback to DCP within that deployment. One
+    # exception: if ns_server's rebalance has already started (background migration) the
+    # deployment counts as a success. The next rebalance prepares a new plan.
+    #
+    # What TAF can observe: the rebalance task's state, the deployment job's errors
+    # (/internal/support deployment-jobs), whether ns_server is rebalancing, the
+    # accelerators and guest volumes, and that the cluster then stays in scaleFailed and
+    # refuses a spec update (422 EntityStateInvalid, seen on qe-7 2026-12-10). The CP log
+    # line "fusion snapshot lease expired before acceleration completed, invalidating
+    # rebalance" is in Coralogix (cp-jobs) and is not read here.
+
+    _CP_DEFAULT_LEASE_SECS = 8 * 60 * 60
+
+    def _expected_lease_secs(self):
+        """The lease the CP is expected to request: `fusion_lease_seconds` if given, else
+        the `fusion_snapshot_lifetime_sec` override this test sets, else the CP's 8h."""
+        override = self.input.param("fusion_snapshot_lifetime_sec", None)
+        return int(self.input.param(
+            "fusion_lease_seconds",
+            int(override) if override else self._CP_DEFAULT_LEASE_SECS))
+    _LEASE_EXPIRED_PATTERNS = ("FusionSnapshotLeaseExpired", "snapshot lease expired")
+
+    def _note_rebalance_marks(self, marks, rebalance_task):
+        """Record, once each, when ns_server first reported a rebalance running and when
+        the task first went failed / healthy. No-op when `marks` is None."""
+        if marks is None or rebalance_task is None:
+            return
+        now = time.time()
+        state = rebalance_task.state
+        if state in self._FAILED_STATES:
+            marks.setdefault("failed_at", now)
+        elif state == "healthy":
+            marks.setdefault("healthy_at", now)
+        if "cbs_started" not in marks:
+            try:
+                running, _, _ = self._cbs_rebalance_state()
+            except Exception as e:
+                self.log.debug(f"ns_server rebalance state unreadable: {e}")
+                return
+            if running:
+                marks["cbs_started"] = now
+                self.log.info(
+                    f"ns_server rebalance running (background migration phase) at "
+                    f"{now - marks.get('trigger', now):.0f}s after the rebalance trigger")
+
+    def _accelerators_launched_since(self, since):
+        """Accelerator instance ids launched at or after `since`, in ANY state.
+
+        _list_accelerator_instances_by_tag keeps running instances only, so an
+        acceleration that starts and ends between two polls leaves no trace there.
+        EC2 keeps terminated instances listed for about an hour. Returns an empty
+        set if `since` is None or EC2 cannot be read.
+        """
+        if since is None:
+            return set()
+        filters = self.fusion_aws_util._cluster_filter(
+            self.cluster.id,
+            [{"Name": "tag:couchbase-cloud-function", "Values": ["fusion-accelerator"]}])
+        try:
+            instances = self.fusion_aws_util.ec2.list_instances(filters=filters)
+        except Exception as e:
+            self.log.warning(f"Could not list accelerator instances in any state: {e}")
+            return set()
+        found = {i.get("InstanceId") for i in instances or []
+                 if i.get("LaunchTime") and i["LaunchTime"] >= since}
+        found.discard(None)
+        self.log.info(f"Accelerators launched since {since:%H:%M:%S}Z in any state: "
+                      f"{sorted(found) or 'none'}")
+        return found
+
+    def _latest_job_final_failure(self):
+        """The cluster's most recent deployment job if the CP has given up on it (fatal
+        error / skippedDueToFatal / killed), else None. Only the latest job counts, so an
+        older failure cannot make a later in-progress scale look failed."""
+        try:
+            jobs = CapellaAPI.get_deployment_jobs(self.pod, self.tenant, self.cluster.id)
+        except Exception as e:
+            self.log.warning(f"Could not read deployment jobs: {e}")
+            return None
+        jobs = [(entry or {}).get("job") or {} for entry in jobs or []]
+        if not jobs:
+            return None
+        latest = max(jobs, key=lambda j: str(j.get("createdAt") or ""))
+        if RebalanceTaskCapella._deployment_job_is_final_failure(latest):
+            return latest
+        return None
+
+    def _is_scale_failed(self, state):
+        """True if the cluster is in scaleFailed.
+
+        The v2 cluster API reports ScaleFailed as 'scaling' (couchbase-cloud
+        internal/clusters/cluster.go: `case Scaling, ScaleFailed: return "Scaling"`), so a
+        'scaling' state counts only when the CP has also failed the latest deployment job
+        for good.
+        """
+        if not state:
+            return False
+        if state.lower() in {s.lower() for s in self._FAILED_STATES}:
+            return True
+        if state.lower() != "scaling":
+            return False
+        failed = self._latest_job_final_failure()
+        if failed:
+            self.log.info(
+                f"Cluster reports 'scaling' and its latest deployment job "
+                f"{failed.get('id')} ({failed.get('type')}) failed fatally: this is "
+                f"scaleFailed masked by the v2 API")
+            return True
+        return False
+
+    def _wait_until_settled(self, timeout, label):
+        """Wait for the cluster to be healthy or in a final scaleFailed, at most `timeout`.
+
+        Stands in for CapellaUtils.wait_until_done(), which waits for 'healthy' only and so
+        sat out its full timeout on a masked scaleFailed after every lease expiry.
+        """
+        deadline = time.time() + timeout
+        state = None
+        while time.time() < deadline:
+            try:
+                state = CapellaAPI.get_cluster_state(self.pod, self.tenant, self.cluster.id)
+            except Exception as e:
+                self.log.warning(f"[settle] {label}: state read failed: {e}")
+                state = None
+            if state and state.lower() == "healthy":
+                return state
+            if self._is_scale_failed(state):
+                self.log.info(f"[settle] {label}: cluster settled in scaleFailed ('{state}')")
+                return state
+            if self._budget_exhausted(f"settling the cluster ({label})"):
+                return state
+            self.log.info(f"[settle] {label}: cluster_state={state}, "
+                          f"{int(deadline - time.time())}s left")
+            time.sleep(30)
+        self.log.warning(f"[settle] {label}: cluster still '{state}' after {timeout}s")
+        return state
+
+    def _probe_scale_failed_rejects_specs(self, label):
+        """Send the cluster's own current spec once and record what the CP answers.
+
+        Verified on qe-7 2026-12-10: POST /specs on a scaleFailed cluster returns 422
+        EntityStateInvalid, so no rebalance can follow a lease expiry from inside the test.
+        Resending the unchanged spec means that, if a later CP does accept it, the cluster
+        topology is not changed. One request, no retry: CapellaUtils.scale() would loop.
+        """
+        state = CapellaAPI.get_cluster_state(self.pod, self.tenant, self.cluster.id)
+        self.assertTrue(
+            self._is_scale_failed(state),
+            f"{label}: cluster is '{state}', expected it to stay in scaleFailed after the "
+            f"lease expiry")
+        api = CapellaRestAPI(self.pod.url_public, self.tenant.api_secret_key,
+                             self.tenant.api_access_key, self.tenant.user, self.tenant.pwd,
+                             self.pod.TOKEN)
+        project = self.tenant.projects[0]
+        current = json.loads(api.get_cluster_specs(
+            self.tenant.id, project, self.cluster.id).content)["data"]["specs"]
+        specs = []
+        for spec in current:
+            services = [s.get("type") or s.get("key") if isinstance(s, dict) else s
+                        for s in spec.get("services", [])]
+            compute = spec.get("compute")
+            disk = spec.get("disk") or {}
+            specs.append({
+                "count": spec["count"],
+                "services": [{"type": s} for s in services],
+                "compute": compute if isinstance(compute, dict) else {"type": compute},
+                "disk": {k: disk.get(k) for k in ("type", "sizeInGb", "iops")},
+                "diskAutoScaling": {
+                    "enabled": (spec.get("diskAutoScaling") or {}).get("enabled", False)},
+            })
+        resp = api.update_specs(self.tenant.id, project, self.cluster.id, {"specs": specs})
+        body = resp.content.decode(errors="replace")[:400] if resp.content else ""
+        if resp.status_code == 202:
+            self._record_issue(
+                f"{label}: CP accepted a spec update from scaleFailed",
+                f"POST /specs returned 202 ({body}). This differs from the 2026-12-10 "
+                f"behaviour (422 EntityStateInvalid); the unchanged spec was sent, so the "
+                f"topology is not changed. Waiting for the cluster to settle.",
+                severity="INFO")
+            self._wait_until_settled(1800, label)
+            return
+        self.log.info(f"{label}: POST /specs on the scaleFailed cluster returned "
+                      f"{resp.status_code}: {body}")
+        self.assertEqual(
+            resp.status_code, 422,
+            f"{label}: unexpected answer to a spec update on a scaleFailed cluster: "
+            f"{resp.status_code} {body}")
+        self._record_issue(
+            f"{label}: no rebalance possible after the lease expiry",
+            f"the cluster stays in scaleFailed and the CP refuses spec updates "
+            f"({resp.status_code} {body}). Recovery needs CP-side action; the test cannot "
+            f"rebalance it, so the recovery rebalance is not attempted.",
+            severity="INFO")
+
+    def _lease_expiry_job_errors(self):
+        """Deployment-job errors that name the lease expiry, or None if unreadable."""
+        try:
+            jobs = CapellaAPI.get_deployment_jobs(self.pod, self.tenant, self.cluster.id)
+        except Exception as e:
+            self.log.warning(f"Could not read deployment jobs: {e}")
+            return None
+        hits = []
+        for entry in jobs or []:
+            job = (entry or {}).get("job") or {}
+            text = json.dumps({k: job.get(k) for k in ("status", "errors")}, default=str)
+            if any(p.lower() in text.lower() for p in self._LEASE_EXPIRED_PATTERNS):
+                hits.append(f"job {job.get('id')} type={job.get('type')} "
+                            f"status={job.get('status')} errors={job.get('errors')}")
+        return hits
+
+    def _judge_lease_outcome(self, label, kind, outcome, lease_secs, marks):
+        """Grade a rebalance outcome against what the CP does on lease expiry.
+
+        The lease starts at prepareRebalance, which falls somewhere between the trigger
+        (`marks['trigger']`) and the first accelerator (`marks['accel']`), so the CP's
+        cut-off (validTill - 90s) is only known to lie in
+        [trigger + lease - margin, accel + lease - margin]. Each check uses the bound
+        that cannot produce a false finding, plus `lease_expiry_slack_secs` for polling.
+
+        :param kind: "failed" | "completed" | "abandoned" from the watch loop
+        :return: one of "lease_expired" (expected failure), "failed_other",
+            "completed_in_lease", "completed_cbs_started" (the allowed exception),
+            "completed_after_expiry" (recorded as ERROR), "abandoned" (ERROR)
+        """
+        margin = int(self.input.param("fusion_lease_margin_secs", 90))
+        slack = int(self.input.param("lease_expiry_slack_secs", 300))
+        trigger = marks.get("trigger") or time.time()
+        earliest = trigger + lease_secs - margin
+        latest = (marks.get("accel") or trigger) + lease_secs - margin
+
+        def rel(t):
+            return f"{t - trigger:.0f}s" if t else "never"
+
+        window = (f"CP cut-off expected between {rel(earliest)} and {rel(latest)} after the "
+                  f"trigger ({lease_secs}s lease, {margin}s margin)")
+        if kind == "abandoned":
+            self._flag_dcp_fallback(f"{label}: lease outcome", outcome)
+            return "abandoned"
+        if kind == "failed":
+            failed_at = marks.get("failed_at") or time.time()
+            hits = self._lease_expiry_job_errors()
+            if hits:
+                if failed_at < earliest - slack:
+                    self._record_issue(
+                        f"{label}: failed for lease expiry too early",
+                        f"the deployment failed with a lease-expiry error at "
+                        f"{rel(failed_at)}, before the lease could have run out ({window}). "
+                        f"Errors: {hits}")
+                else:
+                    self._record_issue(
+                        f"{label}: lease expired and the CP failed the rebalance "
+                        f"(informational)",
+                        f"{outcome}; failed at {rel(failed_at)}, {window}. Deployment job: "
+                        f"{hits}", severity="INFO")
+                return "lease_expired"
+            if failed_at >= earliest:
+                self._record_issue(
+                    f"{label}: failure after the lease window without the lease error",
+                    f"{outcome}; failed at {rel(failed_at)} ({window}) but no deployment "
+                    f"job names ErrFusionSnapshotLeaseExpired (jobs "
+                    f"{'unreadable' if hits is None else 'read, no match'}). Check cp-jobs "
+                    f"in Coralogix for the expiry log line.",
+                    severity="WARNING")
+            else:
+                self._record_issue(f"{label}: clean failure before the lease ran out "
+                                   f"(informational)", f"{outcome}; {window}",
+                                   severity="INFO")
+            return "failed_other"
+        # completed
+        done = marks.get("healthy_at") or time.time()
+        cbs = marks.get("cbs_started")
+        if done <= latest + slack:
+            self._record_issue(f"{label}: completed inside the lease (informational)",
+                               f"{outcome}; completed at {rel(done)}, {window}",
+                               severity="INFO")
+            return "completed_in_lease"
+        if cbs is not None and cbs <= latest + slack:
+            self._record_issue(
+                f"{label}: completed past the lease, ns_server already rebalancing "
+                f"(informational)",
+                f"{outcome}; ns_server's rebalance started at {rel(cbs)}, before the CP "
+                f"cut-off, which the CP counts as success; completed at {rel(done)}, "
+                f"{window}", severity="INFO")
+            return "completed_cbs_started"
+        self._record_issue(
+            f"{label}: rebalance completed on an expired lease",
+            f"{outcome}; completed at {rel(done)} and ns_server's rebalance only started at "
+            f"{rel(cbs)}, both after the CP cut-off ({window}). The CP should have stopped "
+            f"the acceleration, invalidated the manifest and failed the deployment with "
+            f"ErrFusionSnapshotLeaseExpired. If the CP was not using a {lease_secs}s lease "
+            f"(an older CP ignores fusion_snapshot_lifetime_sec), this is a test setup "
+            f"problem, not a CP bug.")
+        return "completed_after_expiry"
 
     def _flag_dcp_fallback(self, stage, outcome):
         """Record that the CP abandoned the fusion path (a DCP fallback) as a finding.
@@ -2389,6 +2827,9 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
         Only call this with a verdict from _resolve_fleet_teardown: the accelerators
         going away while the rebalance is still running is ALSO how a normal fusion
         rebalance ends, and is not evidence of a fallback on its own.
+
+        For lease expiry specifically the CP has no DCP fallback at all (James Lee,
+        2026-12-08): it fails the rebalance. A fallback there is doubly unexpected.
         """
         severity = str(self.input.param("dcp_fallback_severity", "ERROR")).upper()
         if severity not in ("ERROR", "WARNING", "INFO"):
@@ -2430,7 +2871,8 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
         return accel_now
 
     def _resolve_fleet_teardown(self, rebalance_task, accel_seen, all_volumes,
-                                handed_off, start, deadline, label):
+                                handed_off, start, deadline, label, marks=None,
+                                lease_expected=False):
         """The accelerator fleet is gone and the rebalance is still running: fusion
         finish or fallback?
 
@@ -2447,9 +2889,18 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
         show up on KV nodes; once all of them have, waits (up to `deadline`) for the
         rebalance to finish hydrating.
 
+        :param lease_expected: the snapshot lease has run out, so the fleet is torn
+            down on purpose. The CP fails the deployment job at once (fatal
+            ErrFusionSnapshotLeaseExpired, no retries) and sets the cluster to
+            scaleFailed, but the v2 cluster API reports scaleFailed as "scaling"
+            (AV-54601), which is why builds 52/53 looked "scaling" for ~10h.
+            RebalanceTaskCapella now reads the deployment job and turns that into
+            scaleFailed; until it does, still-running is not called a fallback here:
+            keep waiting until `deadline`, and only a rebalance that finishes healthy
+            without every shard on a KV node is "abandoned".
         :return: (kind, description), kind one of "completed", "failed", "abandoned";
-            None if `deadline` passed with every shard on a KV node and the rebalance
-            still running (the caller treats it as a hang).
+            None if `deadline` passed with the rebalance still running (the caller
+            treats it as a hang).
         """
         grace = int(self.input.param("fleet_teardown_grace_secs", 900))
         torn_down_at = time.time() - start
@@ -2459,6 +2910,7 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                       f"KV node (fusion finish) or not (fallback)")
         while True:
             elapsed = time.time() - start
+            self._note_rebalance_marks(marks, rebalance_task)
             self._track_shard_handoffs(accel_seen, all_volumes, handed_off, elapsed,
                                        log=f"{label}Teardown")
             missing = sorted(all_volumes - set(handed_off))
@@ -2479,7 +2931,8 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                         f"(never handed off: {missing or 'no shard volume was ever seen'})"
                         f" — the CP abandoned the fusion path and the data moved over DCP")
             now = time.time()
-            if (missing or not all_volumes) and now >= grace_deadline:
+            if (missing or not all_volumes) and now >= grace_deadline \
+                    and not lease_expected:
                 return ("abandoned",
                         f"accelerator fleet torn down at {torn_down_at:.0f}s and {grace}s "
                         f"later only {shards} (never handed off: "
@@ -2489,7 +2942,8 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                 return None
             time.sleep(15)
 
-    def _wait_for_rebalance_outcome(self, rebalance_task, timeout, label):
+    def _wait_for_rebalance_outcome(self, rebalance_task, timeout, label, marks=None,
+                                    lease_expected=False):
         """Poll for the first terminal-ish outcome.
 
         :return: (kind, description) with kind one of "failed", "completed",
@@ -2503,6 +2957,7 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
         accel_seen, all_volumes, handed_off = set(), set(), {}
         while time.time() < deadline:
             elapsed = time.time() - start
+            self._note_rebalance_marks(marks, rebalance_task)
             if rebalance_task.state in self._FAILED_STATES:
                 return ("failed",
                         f"clean failure after {elapsed:.0f}s ({rebalance_task.state})")
@@ -2513,7 +2968,7 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
             if not accel:
                 result = self._resolve_fleet_teardown(
                     rebalance_task, accel_seen, all_volumes, handed_off, start,
-                    deadline, label)
+                    deadline, label, marks=marks, lease_expected=lease_expected)
                 if result is not None:
                     return result
                 break
@@ -2537,8 +2992,8 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
         STAGE_TEST_MATRIX §Negative, boundary B: "S3 object deleted / network disrupted
         mid-download". Distinct from the other Boundary-B faults in this file:
           * test_accelerator_volume_detached_during_download — local-storage fault;
-          * test_download_rate_limit_expires_lease_falls_back_to_dcp — slow-trickle
-            config fault whose expected outcome is a DCP fallback.
+          * test_download_rate_limit_outlasts_lease_fails_rebalance — slow-trickle
+            config fault whose expected outcome is a lease-expiry failure.
         This one is a hard, S3-scoped, time-bounded outage (see the plumbing notes above
         _start_s3_outage). Connectivity genuinely comes back, so the plan is expected to
         survive: stall, resume, hydrate, tear down cleanly.
@@ -2575,44 +3030,46 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
 
     def test_s3_disrupt_outlasts_lease_during_download(self):
         """
-        S3 outage mid-download that lasts longer than the log-file lease.
+        S3 outage mid-download that lasts longer than the CP's snapshot lease.
 
-        The bounded-outage tests above assume the plan is still valid when S3 comes back.
-        Here the outage is sized past `fusion_lease_seconds` (the CBS log-file lease handed
-        out at prepareRebalance, one hour by default), so by the time connectivity returns
-        the leases the plan was built on may have been released — the same hazard
-        test_download_rate_limit_expires_lease_falls_back_to_dcp reaches by throttling.
+        The lease is the CP's 8h default (AV-139239) unless `fusion_snapshot_lifetime_sec`
+        sets snapshot.lifetimeSec on the fusion support config (AV-155177, couchbase-cloud
+        588e294+); `fusion_lease_seconds` overrides the value the grading assumes.
 
-        Recovery (the plan is still usable) and a clean failure are accepted. A DCP
-        fallback is NOT a normal pass: the Fusion devs treat any fallback as a support-call
-        situation and expect a loud failure instead, so it is recorded through
-        _flag_dcp_fallback (ERROR by default). A fallback means a shard's guest volume
-        never reached a KV node; the accelerators going away is not enough on its own —
-        see _resolve_fleet_teardown. Also not accepted: the CP sitting forever on a plan
-        it cannot finish (no outcome within `s3_outage_recovery_timeout`), leftover
-        accelerators / ASGs / guest volumes, or unreadable data afterwards.
+        When `s3_disrupt_duration_minutes` outlasts it, the CP is expected to stop the
+        acceleration 90s before the lease runs out and fail the rebalance
+        (ErrFusionSnapshotLeaseExpired, scaleFailed) — no DCP fallback (see
+        _judge_lease_outcome). Asserted: the failure carries the lease error and lands
+        no earlier than the lease allows, the accelerators and guest volumes are torn
+        down, the data is readable, and a new rebalance is accepted from the failed state
+        and completes on the fusion path. A completion past the cut-off is only accepted
+        if ns_server's rebalance had already started before it.
 
-        `fusion_lease_seconds` is this test's assumption, not something it sets or
-        reads: the CP chooses the lease and sends it on prepareRebalance. Since
-        AV-139239 (couchbase-cloud `defaultFusionSnapshotLifetimeSec`) the CP asks for
-        8h, so on those builds the 70-minute outage does NOT outlast the lease and this
-        runs as a long-outage test. Observed there (builds 34/36/39): the accelerator CLI
-        gives up ~23 min after S3 returns, the agent re-downloads the shard from scratch,
-        and the rebalance completes on the fusion path.
-
-        The conf sizes s3_disrupt_duration_minutes to lease + 10 minutes; the guard below
-        refuses to run a window that could not outlast the assumed lease.
+        When the outage does not outlast the lease (today's 8h lease vs the conf's
+        70-minute window), this runs as a long-outage test: recovery or a clean failure
+        are accepted, a DCP fallback is flagged (see _resolve_fleet_teardown), and a hang,
+        leftovers or unreadable data fail. Observed in builds 34/36/39/41: the accelerator
+        CLI gives up ~23 min after S3 returns, the agent re-downloads the shard from
+        scratch, and the rebalance completes on the fusion path.
         """
-        lease_secs = int(self.input.param("fusion_lease_seconds", 3600))
+        lease_secs = self._expected_lease_secs()
         minutes = int(self.input.param("s3_disrupt_duration_minutes",
                                        lease_secs // 60 + 10))
-        if minutes * 60 <= lease_secs:
-            self.fail(
-                f"s3_disrupt_duration_minutes={minutes} does not outlast the "
-                f"{lease_secs}s lease — this test would just repeat "
-                f"test_s3_disrupt_during_download")
+        lease_in_play = minutes * 60 > lease_secs
+        if lease_in_play:
+            self.log.info(f"{minutes}-minute outage outlasts the {lease_secs}s lease: "
+                          f"expecting the CP to fail the rebalance on lease expiry")
+        else:
+            self._record_issue(
+                "Chaos SL: lease not in play (informational)",
+                f"the {minutes}-minute outage does not outlast the {lease_secs}s lease, so "
+                f"this runs as a long-outage test. Lease expiry needs "
+                f"fusion_snapshot_lifetime_sec (snapshot.lifetimeSec, AV-155177) set "
+                f"below the outage.",
+                severity="INFO")
         self._run_s3_outage_during_download(
-            "Chaos SL", [(minutes, 0)], expect_recovery=False)
+            "Chaos SL", [(minutes, 0)], expect_recovery=False,
+            lease_secs=lease_secs if lease_in_play else None)
 
     # ------------------------------------------------------------------
     # A: S3 unreachable from the KV nodes across the rebalance start (upload path)
@@ -2641,10 +3098,40 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
           SU6 no orphaned fusion infrastructure, and the docs written during the outage
               are readable
 
-        Accepted rebalance behaviour while S3 is down: wait it out, take the DCP path, or
-        fail cleanly. Not accepted: data written during the outage being lost, the
-        uploader never catching up, or the cluster refusing a later rebalance.
+        Accepted rebalance behaviour while S3 is down: wait it out or fail cleanly (then
+        a recovery rebalance must succeed). A DCP fallback is an ERROR: Rohan Suri,
+        2026-12-10: "DCP fallback is always a human decision".
+        Not accepted: data written during the outage being lost, the uploader never
+        catching up, or the cluster refusing a later rebalance.
         """
+        self._run_kv_upload_outage("Chaos SU", logstore_only=False)
+
+    def test_s3_logstore_blocked_kv_uploads_across_rebalance_start(self):
+        """
+        Same flow as test_s3_disrupt_kv_uploads_across_rebalance_start, but only the
+        fusion log-store bucket is unreachable; every other S3 bucket stays reachable.
+
+        The FIS version blocks all of S3 from the KV subnets, which also blocks the
+        Capella release bucket. The new node's agents then cannot download, it never
+        registers, and the rebalance waits at "Waiting for nodes to be ready" until S3
+        returns without reaching any fusion step (AV-154063; the CP does not intend to
+        handle that case). This variant adds a Deny for the log-store bucket to the
+        cluster VPC's S3 Gateway endpoint policy instead (_start_logstore_block), so the
+        new node bootstraps and the rebalance reaches prepareRebalance with the log store
+        behind on what was written during the outage. The block is VPC-wide: the
+        accelerators lose the log store for the same window.
+
+        Stages SB1-SB6 mirror SU1-SU6. Differences: SB1 fails if the KV subnets do not
+        route S3 through a Gateway endpoint (the deny would not apply), SB3 fails if the
+        deny disappears from the policy before `s3_disrupt_duration_minutes` is up, and
+        SB2 records an ERROR if pending upload bytes do not grow — with only the log store
+        denied that growth is the proof the uploader was actually cut off.
+        """
+        self._run_kv_upload_outage("Chaos SB", logstore_only=True)
+
+    def _run_kv_upload_outage(self, tag, logstore_only):
+        """Driver for the KV-upload-path S3 outage tests (SU: FIS subnet, SB: log store)."""
+        what = ("log-store block" if logstore_only else "KV-node S3 outage")
         self._enable_fusion_feature_flags(self.tenant, self.cluster.id)
         self._ensure_fusion_state(self.tenant, self.cluster, "enabled")
         self._apply_fusion_config_from_params()
@@ -2652,23 +3139,30 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
         s3_bucket_name, _ = self._capture_s3_log_store_baseline()
         self._load_above_threshold()
 
-        tag = "Chaos SU"
         minutes = int(self.input.param("s3_disrupt_duration_minutes", 15))
         create_end = int(self.input.param("create_end", 20_000_000))
         outage_items = int(self.input.param("outage_write_items", 500_000))
         rebalance_task = None
+        exp, block = None, None
         pending_before = None
         injected = False
         rebalance_failed_during = None
+        accel_seen = set()
         try:
-            with self._stage(f"{tag}1: S3 outage on the KV-node subnets"):
+            stage1 = ("S3 outage on the KV-node subnets" if not logstore_only else
+                      "log-store bucket blocked for the cluster VPC")
+            with self._stage(f"{tag}1: {stage1}"):
                 subnet_ids = self._s3_outage_subnets("couchbase")
                 self.assertTrue(
                     subnet_ids,
                     f"No KV-node subnet resolved for cluster {self.cluster.id}")
-                self._log_s3_outage_blast_radius("couchbase", subnet_ids, tag)
                 pending_before = self._fusion_pending_upload_bytes()
-                exp = self._start_s3_outage(subnet_ids, minutes, f"{tag}1")
+                if logstore_only:
+                    block = self._start_logstore_block(
+                        subnet_ids, s3_bucket_name, f"{tag}1")
+                else:
+                    self._log_s3_outage_blast_radius("couchbase", subnet_ids, tag)
+                    exp = self._start_s3_outage(subnet_ids, minutes, f"{tag}1")
                 injected = True
                 self.log.info(f"Pending upload bytes at outage start: {pending_before}")
 
@@ -2683,17 +3177,22 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                         f"during the outage: {pending_before} -> {pending_mid}")
                     if pending_before is not None and pending_mid is not None \
                             and pending_mid <= pending_before:
+                        # With only the log store denied, growth is the one proof the
+                        # block reached the uploader, so a flat value is an error there.
                         self._record_issue(
-                            f"{tag}2: pending upload bytes did not grow (informational)",
+                            f"{tag}2: pending upload bytes did not grow"
+                            + ("" if logstore_only else " (informational)"),
                             f"{pending_before} -> {pending_mid} although writes landed "
                             f"while S3 was blocked — either the uploader had not yet "
                             f"cycled or the outage did not cover its path",
-                            severity="WARNING")
+                            severity="ERROR" if logstore_only else "WARNING")
 
                 with self._stage(f"{tag}3: rebalance triggered inside the outage"):
                     rebalance_task = self._trigger_rebalance()
-                    summary = self._watch_s3_outage(exp, rebalance_task, f"{tag}3", minutes)
+                    summary = self._watch_s3_outage(
+                        exp, rebalance_task, f"{tag}3", minutes, block=block)
                     rebalance_failed_during = summary["rebalance_failed_during"]
+                    accel_seen |= summary["accel_seen"]
                     if rebalance_failed_during:
                         self._record_issue(
                             f"{tag}3: rebalance failed during the outage (informational)",
@@ -2702,6 +3201,7 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                             severity="INFO")
         finally:
             self._end_s3_outages()
+            self._end_logstore_blocks()
 
         if injected:
             with self._stage(f"{tag}4: uploader catches up once S3 is back"):
@@ -2725,6 +3225,15 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                     f"was written during the outage")
 
         if rebalance_task is not None:
+            # Keep noting accelerators until the rebalance ends, so a rebalance that
+            # finishes without ever launching one is recognised as a DCP fallback.
+            end = time.time() + int(self.input.param("rebalance_timeout", 7200))
+            while time.time() < end and not self._hung and \
+                    rebalance_task.state not in self._FAILED_STATES | {"healthy"}:
+                accel_seen |= {a for a in self._handoff_snapshot()[0] if a}
+                if self._budget_exhausted(f"{tag} fusion-path watch"):
+                    break
+                time.sleep(30)
             self._settle_after_s3_outage(rebalance_task, tag, tolerate_failure=True)
             with self._stage(f"{tag}5: cluster accepts a rebalance after the outage"):
                 if rebalance_task.state in self._FAILED_STATES or rebalance_failed_during:
@@ -2732,13 +3241,26 @@ class FusionAcceleratorChaosTest(FusionAcceleratorLifecycleTest):
                 else:
                     self.assertEqual(
                         rebalance_task.state, "healthy",
-                        f"Rebalance ended {rebalance_task.state} after the KV-node S3 "
-                        f"outage")
+                        f"Rebalance ended {rebalance_task.state} after the {what}")
+                    if not accel_seen:
+                        # Polling misses short accelerations (build 46: two ~2.5 min
+                        # accelerations, none seen in 32 polls), so also ask EC2 for
+                        # accelerators launched since the trigger in any state;
+                        # terminated instances stay listed for about an hour.
+                        accel_seen |= self._accelerators_launched_since(
+                            getattr(rebalance_task, "since_time", None))
+                    if not accel_seen:
+                        # Rohan Suri, 2026-12-10: a DCP fallback is always a human
+                        # decision, so finishing without a single accelerator is an ERROR.
+                        self._flag_dcp_fallback(
+                            f"{tag}5: outcome",
+                            "the rebalance completed but no accelerator was ever launched, "
+                            "so the data moved over DCP instead of the Fusion path")
 
         with self._stage(f"{tag}6: no orphans, outage-window writes readable"):
             self.assertTrue(
                 self._wait_for_no_fusion_infra(),
-                "Accelerators, ASGs or guest volumes remain after the KV-node S3 outage")
+                f"Accelerators, ASGs or guest volumes remain after the {what}")
             if injected:
                 self._load_data(
                     self.cluster, doc_ops=["read"], read_start=create_end,

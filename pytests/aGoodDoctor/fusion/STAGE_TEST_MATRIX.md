@@ -198,12 +198,13 @@ the CP recovers, fails cleanly, or the safety invariant holds.
 | A | ASG can't launch (instance type unavailable) → fallback | `test_fallback_*` (fusion_fallback_test.py) | ✅ |
 | B | S3 network disrupted mid-download (one bounded outage) → same download resumes | `test_s3_disrupt_during_download` (chaos, FIS network) | ✅ |
 | B | S3 network flapping mid-download (repeated short outages) → download survives each | `test_s3_disrupt_flapping_during_download` (chaos, FIS network) | ✅ |
-| B | S3 outage mid-download longer than the log-file lease → recover or a clean failure, never a hang; a DCP fallback (a shard never reaches a KV node) is flagged as an ERROR (support-call condition). With the CP's 8h lease (AV-139239) this is a long-outage test | `test_s3_disrupt_outlasts_lease_during_download` (chaos, FIS network) | ✅ — 70-minute outage; expensive, run deliberately |
+| B | S3 outage mid-download longer than the CP's snapshot lease → the CP fails the rebalance (ErrFusionSnapshotLeaseExpired, scaleFailed, no DCP fallback) and the next rebalance is accepted and completes. With the CP's 8h default lease (AV-139239) the 70-minute outage does not reach it, so it runs as a long-outage test: recover or a clean failure, never a hang; a DCP fallback is an ERROR | `test_s3_disrupt_outlasts_lease_during_download` (chaos, FIS network) | ✅ — 70-minute outage; expensive, run deliberately. Lease expiry: add `fusion_snapshot_lifetime_sec` below the outage (AV-155177, CP 588e294+) |
 | B | S3 object deleted mid-download | — | gap — needs S3 delete on the CP-owned log-store bucket mid-plan; not covered by the FIS network tests |
-| A | KV nodes cannot reach S3 across rebalance start (upload path) → uploader catches up, cluster accepts a rebalance | `test_s3_disrupt_kv_uploads_across_rebalance_start` (chaos, FIS network) | ✅ |
+| A | KV nodes cannot reach S3 across rebalance start (upload path) → uploader catches up, cluster accepts a rebalance | `test_s3_disrupt_kv_uploads_across_rebalance_start` (chaos, FIS network) | ✅ — blocks all of S3, incl. the release bucket, so the new node never bootstraps (AV-154063) |
+| A | Only the log-store bucket unreachable across rebalance start (upload path, new node still bootstraps) → uploader catches up, rebalance completes or fails cleanly | `test_s3_logstore_blocked_kv_uploads_across_rebalance_start` (chaos, VPC endpoint policy) | ✅ |
 | B | download volume force-detached from its accelerator mid-download → re-attach or redeploy + retry | `test_accelerator_volume_detached_during_download` (chaos) | ✅ |
 | B | dp-accelerator agent crashes mid-download | `test_dp_accelerator_crash_during_download` | ⬜ — needs SSM on the accelerator (`pkill` over SSM). Whether the accelerator AMI runs the SSM agent with a permitting instance profile is untested; nothing in the suite establishes it |
-| B | S3 download throttled below the log-file lease TTL → leases expire mid-download → fusion must not complete; a DCP fallback (a shard never reaches a KV node) is flagged as an ERROR (support-call condition). Assumes a 1h lease; the CP has requested 8h since AV-139239 | `test_download_rate_limit_expires_lease_falls_back_to_dcp` (chaos) | ✅ — `accelerator.download.rateLimit` on the fusion support config; ~25 GiB at 2.5 MiB/s against a 1-hour lease |
+| B | S3 download throttled past the CP's snapshot lease → the CP stops 90s before validTill, invalidates the manifest, tears the accelerators down and fails the rebalance (ErrFusionSnapshotLeaseExpired, scaleFailed); no DCP fallback; the next rebalance prepares a new plan and completes | `test_download_rate_limit_outlasts_lease_fails_rebalance` (chaos) | ✅ — 30-minute lease via `fusion_snapshot_lifetime_sec` (snapshot.lifetimeSec, AV-155177); needs couchbase-cloud 588e294+ on the CP |
 | B→C | EBS attach to KV node stalls | `test_ebs_pause_io_during_hydration` (FIS) | **blocked** — `FISLib.create_ebs_mount_failure_experiment` and `simulate_volume_attach_failure` both raise NotImplementedError |
 | C | guest-volume files deleted after attach, before rebalance | `test_delete_guest_volumes_during_migration` | ⬜ |
 | C | guest-volume files corrupted (junk bytes) | `test_corrupt_guest_volume_files` | ⬜ |
@@ -226,7 +227,7 @@ memcached kill), seven AWS-infrastructure faults (accelerator terminated, accele
 stopped, download volume force-detached from its accelerator, and four S3 outages via
 FIS `aws:network:disrupt-connectivity`: one bounded outage, flapping outages and a
 lease-outlasting outage mid-download, plus a KV-node upload outage across rebalance start) and one config-only fault (B download
-throttled past the log-file lease). It subclasses
+throttled past the snapshot lease). It subclasses
 `FusionAcceleratorLifecycleTest`, so every `_validate_*` helper, the migration freeze/resume
 lever and the soft-fail `_stage` machinery are reused rather than reimplemented.
 
@@ -234,9 +235,8 @@ Every chaos test freezes background migration before injecting its fault. Guest 
 deleted per shard as migration completes, so without the freeze the resource the fault targets
 may already be gone — the freeze makes the fault land on a known, complete set of resources,
 and the test then resumes migration and asserts the cluster still reclaims everything. In the
-lease-expiry test the freeze serves the mirror-image purpose: nothing should reach a KV node at
-all, and the freeze is what makes "no guest volume was ever attached to one" — its verdict for
-whether the DCP path was taken — an observation rather than a poll-timing race.
+lease-expiry tests the freeze keeps handed-off guest volumes attached, so which shards reached a
+KV node before the CP failed the plan is an observation rather than a poll-timing race.
 
 Rows marked **blocked** above are not scheduling decisions — the primitive does not exist.
 Three need shell access to an accelerator (which this framework does not have) or an

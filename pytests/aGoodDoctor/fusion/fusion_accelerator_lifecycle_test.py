@@ -956,7 +956,11 @@ class FusionAcceleratorLifecycleTest(_FusionTestBase):
           fusion_download_rate_limit — accelerator.download.rateLimit in BYTES PER SECOND,
               the throttle on the accelerator agent's S3 download (phase 5). Unset/0 means
               unlimited. Lowering it stretches the download out in wall-clock time, which
-              is what test_download_rate_limit_expires_lease_falls_back_to_dcp needs.
+              is what test_download_rate_limit_outlasts_lease_fails_rebalance needs.
+          fusion_snapshot_lifetime_sec — snapshot.lifetimeSec, the snapshot lease the CP
+              requests on prepareRebalance (CP default 8h). Honoured from couchbase-cloud
+              588e294 (PR #62099, AV-155177); lets the lease tests reach expiry in a
+              practical run.
 
         The CP creates min(ceil(hostData / minSplitSize), maxSlots) shards per host, so
         between them the first two knobs decide whether extra data becomes more volumes or
@@ -968,13 +972,16 @@ class FusionAcceleratorLifecycleTest(_FusionTestBase):
         split = self.input.param("fusion_min_split_size_gb", None)
         slots = self.input.param("fusion_max_slots", None)
         rate = self.input.param("fusion_download_rate_limit", None)
+        lease = self.input.param("fusion_snapshot_lifetime_sec", None)
         return self._apply_fusion_config_overrides(
             min_split_size_gb=float(split) if split else None,
             max_slots=int(slots) if slots else None,
-            download_rate_limit=int(rate) if rate else None)
+            download_rate_limit=int(rate) if rate else None,
+            snapshot_lifetime_sec=int(lease) if lease else None)
 
     def _apply_fusion_config_overrides(self, min_split_size_gb=None, max_slots=None,
-                                       download_rate_limit=None):
+                                       download_rate_limit=None,
+                                       snapshot_lifetime_sec=None):
         """Apply fusion support-config overrides in ONE PUT; return (split_gb, max_slots).
 
         set_fusion_config replaces the whole config, so every override must go in the same
@@ -990,7 +997,8 @@ class FusionAcceleratorLifecycleTest(_FusionTestBase):
         manifest.*: it does not change how the data is split, only how fast the agent is
         allowed to pull each shard out of S3.
         """
-        if not min_split_size_gb and not max_slots and not download_rate_limit:
+        if not (min_split_size_gb or max_slots or download_rate_limit
+                or snapshot_lifetime_sec):
             self.log.info(
                 "No fusion config overrides requested — leaving the config alone (CP "
                 "defaults: minSplitSize 50 GB, maxSlots 22, download rate unlimited)")
@@ -1008,7 +1016,8 @@ class FusionAcceleratorLifecycleTest(_FusionTestBase):
         CapellaAPI.set_fusion_config(
             self.pod, self.tenant, self.cluster.id,
             min_split_size=min_split_bytes, max_slots=max_slots,
-            download_rate_limit=download_rate_limit)
+            download_rate_limit=download_rate_limit,
+            snapshot_lifetime_sec=snapshot_lifetime_sec)
         self._fusion_config_modified = True
         self._fusion_min_split_size_gb = min_split_size_gb
         self._fusion_max_slots = max_slots
@@ -1019,7 +1028,9 @@ class FusionAcceleratorLifecycleTest(_FusionTestBase):
             f"maxSlots={max_slots}, "
             f"download rateLimit={download_rate_limit} B/s"
             + (f" ({download_rate_limit / (1024 ** 2):.2f} MiB/s)"
-               if download_rate_limit else ""))
+               if download_rate_limit else "")
+            + (f", snapshot lifetimeSec={snapshot_lifetime_sec}"
+               if snapshot_lifetime_sec else ""))
 
         # Read back so the run log records what the CP actually stored.
         try:
@@ -1040,6 +1051,14 @@ class FusionAcceleratorLifecycleTest(_FusionTestBase):
                     f"Fusion config read-back shows minSplitSize="
                     f"{manifest.get('minSplitSize')}, expected {min_split_bytes} "
                     f"({min_split_size_gb} GB)")
+            if snapshot_lifetime_sec is not None:
+                stored = (applied.get("snapshot") or {}).get("lifetimeSec")
+                self.assertEqual(
+                    stored, snapshot_lifetime_sec,
+                    f"Fusion config read-back shows snapshot.lifetimeSec={stored}, "
+                    f"expected {snapshot_lifetime_sec} — the CP did not keep the lease "
+                    f"override (needs couchbase-cloud 588e294 / AV-155177 or later), so "
+                    f"it will still request its 8h default")
             if max_slots is not None:
                 self.assertEqual(
                     manifest.get("maxSlots"), max_slots,
