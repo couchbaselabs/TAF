@@ -9,8 +9,36 @@ from Jython_tasks.java_loader_tasks import SiriusCouchbaseLoader
 
 import os
 import json
+import time
 
 class ColumnarOnPremBase(CBASBaseTest):
+
+    def _init_node_paths(self, server):
+        """
+        The first data path change on a fresh analytics node restarts
+        ns_server, and can get a 503 although the change is saved.
+        Retry on 503 and return the last result to the caller.
+        """
+        max_attempts = 6
+        for attempt in range(1, max_attempts + 1):
+            start = time.time()
+            status, content = super(
+                ColumnarOnPremBase, self)._init_node_paths(server)
+            if status:
+                break
+            self.log.warning(
+                f"{server.ip}: node init failed after "
+                f"{time.time() - start:.1f}s "
+                f"(attempt {attempt}/{max_attempts}): {content}")
+            if "temporarily unavailable" not in str(content).lower():
+                self.log.error(f"{server.ip}: not a 503, not retrying")
+                break
+            if attempt == max_attempts:
+                self.log.error(
+                    f"{server.ip}: still 503 after {max_attempts} attempts")
+                break
+            self.sleep(10, "Wait for ns_server before retrying node init")
+        return status, content
 
     def setUp(self):
         super(ColumnarOnPremBase, self).setUp()

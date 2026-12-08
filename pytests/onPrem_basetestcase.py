@@ -1285,6 +1285,19 @@ class OnPremBaseTest(CouchbaseBaseTest):
         finally:
             shell.disconnect()
 
+    def _init_node_paths(self, server):
+        """
+        POST the data/index/cbas/eventing paths to the node.
+        Returns (status, content).
+        """
+        return ClusterRestAPI(server).initialize_node(
+            server.rest_username,
+            server.rest_password,
+            data_path=server.data_path,
+            index_path=server.index_path,
+            cbas_path=server.cbas_path,
+            eventing_path=server.eventing_path)
+
     def _initialize_nodes(self, task, cluster, disabled_consistent_view=None,
                           rebalance_index_waiting_disabled=None,
                           rebalance_index_pausing_disabled=None,
@@ -1327,13 +1340,7 @@ class OnPremBaseTest(CouchbaseBaseTest):
                 # For Linux servers, prepare paths (chattr, clean, mkdir, chown)
                 self._prepare_node_paths(server)
 
-            status, content = ClusterRestAPI(server).initialize_node(
-                server.rest_username,
-                server.rest_password,
-                data_path=server.data_path,
-                index_path=server.index_path,
-                cbas_path=server.cbas_path,
-                eventing_path=server.eventing_path)
+            status, content = self._init_node_paths(server)
             if not status:
                 self.log.error(f"Init node failed: {content}")
                 self.log.error(f"Data path: {server.data_path}")
