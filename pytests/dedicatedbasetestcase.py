@@ -25,6 +25,7 @@ from table_view import TableView
 import random
 import string
 import threading
+from types import SimpleNamespace
 import global_vars
 from sdk_client3 import SDKClientPool
 
@@ -105,6 +106,9 @@ class CapellaBaseTest(CouchbaseBaseTest):
             "analytics": self.input.param("cbas_iops", 3000),
             "eventing": self.input.param("eventing_iops", 3000)
             }
+        # What the test asked for, before raising to the size minimum:
+        # rebalance_config() starts from this again when disks change size
+        self.requested_iops = dict(self.iops)
         self.disk = {
             "data": self.input.param("kv_disk", 200),
             "query": self.input.param("n1ql_disk", 200),
@@ -339,12 +343,17 @@ class ProvisionedBaseTestCase(CapellaBaseTest):
         self.prefix = self.input.param("cluster_name_prefix", "")
         if self.prefix:
             self.prefix = self.prefix + "_"
+        # Every DeployCloud task started below. tearDown destroys any cluster
+        # these created that never got registered in tenant.clusters (failed
+        # deploy, or setUp aborted before registering it).
+        self.deploy_tasks = list()
         try:
             if cluster_ids:
                 cluster_ids = cluster_ids.split(",")
                 self.__get_existing_cluster_details(self.tenants, cluster_ids)
             else:
                 tasks = list()
+                self.deploy_tasks = tasks
                 conf_file = self.input.param("conf_file", "")
                 conf_label = conf_file.split("/")[-1].rsplit(".", 1)[0] if conf_file else ""
                 for tenant in self.tenants:
@@ -385,9 +394,18 @@ class ProvisionedBaseTestCase(CapellaBaseTest):
                         tasks.append(deploy_task)
                         self.sleep(5)
                 self.generate_cluster_config()
+                # Wait for every deploy before failing on any of them, so each
+                # created cluster has its ID recorded and tearDown can delete
+                # it. Failing on the first bad task used to leave the later
+                # ones running and leak their clusters.
                 for task in tasks:
                     self.task_manager.get_task_result(task)
-                    self.assertTrue(task.result, "Cluster deployment failed!")
+                failed = [task for task in tasks if not task.result]
+                self.assertFalse(
+                    failed, "Cluster deployment failed! Failed deploys: {}"
+                    .format(["{} ({})".format(task.name, task.cluster_id)
+                             for task in failed]))
+                for task in tasks:
                     CapellaUtils.create_db_user(
                         self.pod, task.tenant, task.cluster_id,
                         self.rest_username, self.rest_password)
@@ -471,7 +489,10 @@ class ProvisionedBaseTestCase(CapellaBaseTest):
 
         if not TestInputSingleton.input.capella.get("clusters", None):
             th = list()
+            registered = set()
             for tenant in self.tenants:
+                for cluster in tenant.clusters + tenant.xdcr_clusters:
+                    registered.add(cluster.id)
                 for cluster in tenant.clusters:
                     self.log.info("Destroying cluster: {}".format(cluster.id))
                     delete_th = threading.Thread(
@@ -479,6 +500,19 @@ class ProvisionedBaseTestCase(CapellaBaseTest):
                         args=(self.pod, tenant, cluster))
                     delete_th.start()
                     th.append(delete_th)
+            # Clusters created by setUp but never registered above
+            for task in getattr(self, "deploy_tasks", list()):
+                if not task.cluster_id or task.cluster_id in registered:
+                    continue
+                registered.add(task.cluster_id)
+                self.log.info("Destroying unregistered cluster {} ({})"
+                              .format(task.cluster_id, task.name))
+                delete_th = threading.Thread(
+                    target=CapellaUtils.destroy_cluster, name=task.cluster_id,
+                    args=(self.pod, task.tenant,
+                          SimpleNamespace(id=task.cluster_id)))
+                delete_th.start()
+                th.append(delete_th)
             for delete_th in th:
                 delete_th.join()
 

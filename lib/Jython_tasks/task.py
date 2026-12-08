@@ -264,6 +264,11 @@ class DeployCloud(Task):
         self.pod = pod
         self.tenant = tenant
         self.timeout = timeout
+        # Set as soon as Capella accepts the create request, even if the
+        # deploy later fails, so the test can still destroy the cluster.
+        self.cluster_id = None
+        self.srv = None
+        self.servers = None
 
     def call(self):
         try:
@@ -276,6 +281,7 @@ class DeployCloud(Task):
             self.result = True
         except Exception as e:
             self.log.error(e)
+            self.cluster_id = getattr(e, "cluster_id", None)
             self.result = False
         return self.result
 

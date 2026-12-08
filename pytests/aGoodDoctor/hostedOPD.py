@@ -297,11 +297,16 @@ class hostedOPD(OPD):
             if provider == "aws":
                 aws_storage_range = [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000]
                 aws_min_iops = [3000, 4370, 5740, 7110, 8480, 9850, 11220, 12590, 13960, 15330, 16000]
+                min_iops = aws_min_iops[0]
                 for i, storage in enumerate(aws_storage_range):
                     if self.disk[service] >= storage:
-                        self.iops[service] = aws_min_iops[i+1]
-                    if self.disk[service] < 100:
-                        self.iops[service] = aws_min_iops[0]
+                        min_iops = aws_min_iops[i+1]
+                # Keep the requested IOPS (kv_iops etc.) when it is above the
+                # size minimum, as setUp does for the deploy. Without this a
+                # 512 GB kv_iops=16000 cluster dropped to 9,850 IOPS on its
+                # first rebalance.
+                requested = getattr(self, "requested_iops", {}).get(service, 3000)
+                self.iops[service] = max(min_iops, requested)
                 spec["disk"]["iops"] = self.iops[service]
             specs.append(spec)
 

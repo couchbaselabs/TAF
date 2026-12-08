@@ -194,6 +194,18 @@ class CapellaUtils(object):
 
         CapellaUtils.log.info("Cluster created with cluster ID: {}"\
                               .format(cluster_id))
+        try:
+            return CapellaUtils._finish_cluster_create(pod, tenant,
+                                                       cluster_id, timeout)
+        except Exception as e:
+            # The cluster exists in Capella even though it never became
+            # usable. Attach its ID so the caller can still destroy it;
+            # otherwise a failed deploy leaks the cluster (and its VPCs).
+            e.cluster_id = cluster_id
+            raise
+
+    @staticmethod
+    def _finish_cluster_create(pod, tenant, cluster_id, timeout):
         CapellaUtils.wait_until_done(pod, tenant, cluster_id,
                                      "Creating Cluster {}".format(cluster_id),
                                      timeout=timeout)

@@ -98,6 +98,14 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
         self.fusion_max_accelerator_lifetime = int(self.input.param(
             "fusion_max_accelerator_lifetime", self.fusion_infra_timeout))
         self.restore_timeout = self.input.param("restore_timeout", 3600)
+        # Give up on a rebalance's CP deployment job once CP reports this many
+        # attempts (FusionCPResourceMonitor.wait_for_deployment_job). 50 suits
+        # one cluster, but a single unhealthy node can make every attempt fail
+        # in ~40 s (10-cluster run #47 went from attempt 17 to 40 in ~14 min
+        # while a KV node rebooted), so large runs raise it and rely on
+        # rebalance_timeout instead. 0 disables the attempts check.
+        self.deploy_job_max_attempts = int(self.input.param(
+            "deploy_job_max_attempts", 50)) or None
         self.assert_crashes_on_load = self.input.param("assert_crashes_on_load",
                                                        True)
         self.num_of_datasets = self.input.param("num_datasets", 10)
@@ -577,7 +585,8 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
         cp_monitor = self._cp_monitor_for_tenant(tenant)
         deployment_job_thread = threading.Thread(
             target=lambda res, clus: res.update({"deployment_job_success": cp_monitor.wait_for_deployment_job(
-                self.pod, tenant, clus, rebalance_start_time_utc, timeout=self.rebalance_timeout)}),
+                self.pod, tenant, clus, rebalance_start_time_utc, timeout=self.rebalance_timeout,
+                max_job_attempts=self.deploy_job_max_attempts)}),
             args=(result, cluster), daemon=True)
         deployment_job_thread.start()
         threads.append(deployment_job_thread)
@@ -1417,7 +1426,8 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
         10% of that peak, and each cluster's peak (also per node).
         Observation only -- never fails the test.
 
-        :return: summary dict (label, total_peak, peak_at, near_peak_mins)
+        :return: summary dict (label, total_peak, peak_at, near_peak_mins,
+                 accelerator_hours)
         """
         state["stop"].set()
         state["thread"].join(timeout=max(120, self.peak_sample_interval * 2))
@@ -1428,14 +1438,19 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
         total_peak, peak_ts = max(((total, ts) for ts, total in complete), default=(0, None))
         near_peak = int(total_peak * 0.9)
         near_peak_secs = 0.0
+        accelerator_hours = 0.0
         for (prev_ts, prev_total), (ts, total) in zip(complete, complete[1:]):
             if total_peak and prev_total >= near_peak and total >= near_peak:
                 near_peak_secs += ts - prev_ts
+            # Trapezoid between samples; a gap from incomplete samples is
+            # bridged by the samples on either side
+            accelerator_hours += (prev_total + total) / 2 * (ts - prev_ts) / 3600
         peak_at = datetime.fromtimestamp(peak_ts).strftime("%Y-%m-%d %H:%M:%S") if peak_ts else "N/A"
 
         self.log.info(f"[peak-accelerators:{label}] all-cluster concurrent peak={total_peak} "
                       f"across {state['num_clusters']} cluster(s) at {peak_at}; "
                       f"within 10% of peak (>= {near_peak}) for {near_peak_secs / 60:.1f} min; "
+                      f"accelerator-hours={accelerator_hours:.0f}; "
                       f"{len(state['samples'])} samples")
         for cluster_id, peak in state["cluster_peak"].items():
             per_node = peak / nodes_per_cluster if nodes_per_cluster else 0
@@ -1446,7 +1461,8 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
                 self.log.info(f"[peak-accelerators:{label}] cluster {cluster_id} max guest-volume "
                               f"slots on a KV node so far={max(slot_peaks.values())}")
         return {"label": label, "total_peak": total_peak, "peak_at": peak_at,
-                "near_peak_mins": near_peak_secs / 60}
+                "near_peak_mins": near_peak_secs / 60,
+                "accelerator_hours": accelerator_hours}
 
     def _replace_compute_for_cycle(self, service, cycle, original_compute):
         """Instance type for replace cycle `cycle` (1-based).
@@ -1495,10 +1511,11 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
         Monitoring/validation per rebalance is identical to
         test_volume_scaling (rebalance_all_clusters), except the
         guest-volume max-slots assertion is not run. Accelerator counts are
-        observation only: each replace cycle samples live accelerators on
-        every cluster and logs the all-cluster concurrent peak, how long it
-        held within 10% of that peak, each cluster's peak (and per node) and
-        the max guest-volume slots seen on a KV node. Nothing about
+        observation only: the scale-out and each replace cycle sample live
+        accelerators on every cluster and log the all-cluster concurrent
+        peak, how long it held within 10% of that peak, the accelerator-hours,
+        each cluster's peak (and per node) and the max guest-volume slots
+        seen on a KV node. Nothing about
         accelerator counts fails the test.
 
         Params (besides the test_volume_scaling ones):
@@ -1530,18 +1547,23 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
         self.log_fusion_log_store_data_size()
         self.log_fusion_pending_bytes()
         self.PrintStep(f"Step 2: Scale all clusters from {initial_nodes} to {self.max_rebl_nodes} nodes")
+        peak_summaries = list()
         for group, service in rebl_service_keys:
             delta = self.max_rebl_nodes - self.num_nodes[service]
             if delta == 0:
                 self.log.info(f"{group} already at {self.max_rebl_nodes} nodes, no scale-up needed")
                 continue
             config = self.rebalance_config(group, delta)
-            self.rebalance_all_clusters(config)
+            sampler = self._start_accelerator_peak_sampler(f"scaleout-{service}")
+            try:
+                self.rebalance_all_clusters(config)
+            finally:
+                peak_summaries.append(
+                    self._stop_accelerator_peak_sampler(sampler, delta))
         self.test_cluster_on_off()
 
         # Steps 3-4: replace cycles -- change compute so every node is replaced
         original_compute = {service: self.compute[service] for _, service in rebl_service_keys}
-        peak_summaries = list()
         for cycle in range(1, self.replace_cycles + 1):
             self.log_fusion_log_store_data_size()
             self.log_fusion_pending_bytes()
@@ -1576,7 +1598,8 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
         for summary in peak_summaries:
             self.log.info(f"[peak-accelerators] {summary['label']}: all-cluster peak "
                           f"{summary['total_peak']} at {summary['peak_at']}, within 10% of "
-                          f"peak for {summary['near_peak_mins']:.1f} min")
+                          f"peak for {summary['near_peak_mins']:.1f} min, "
+                          f"{summary['accelerator_hours']:.0f} accelerator-hours")
 
     def normal_mutations(self, cluster, wait_for_completion=True):
         while self.mutations:
