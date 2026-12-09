@@ -178,6 +178,8 @@ class EnterpriseAnalyticsUpgrade(ColumnarOnPremBase):
             # (invoked by super().setUp() below) clusters them on
             # whatever version test_infra_runner actually installed -
             # see _reset_servers_to_pre_upgrade_version().
+            self.sleep(
+                120, "Wait for services restarted by the previous tearDown")
             self._reset_servers_to_pre_upgrade_version(
                 self.input.servers[:self.nodes_init], self.pre_upgrade_version)
 
@@ -1256,8 +1258,9 @@ class EnterpriseAnalyticsUpgrade(ColumnarOnPremBase):
             "sample_seed={}) are present in Metadata.Index for {}".format(
                 sample_size, sample_method, sample_seed,
                 self.analyze_collection_name))
-        self.sleep(
-            10, "Wait for Metadata.Index to be updated after ANALYZE COLLECTION")
+        if not self.cbas_util.is_analytics_running(self.cluster):
+            self.fail("Analytics service did not become ACTIVE before "
+                      "verifying SAMPLE statistics")
         if not self.cbas_util.verify_sample_present_in_Metadata(
                 self.cluster, self.analyze_collection_name, "Default",
                 sample_method=sample_method, sample_size=sample_size,
