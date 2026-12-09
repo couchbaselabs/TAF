@@ -15,7 +15,8 @@ Runs nightly as the Jenkins job `qe7-cost/qe7_daily_cost_report` (see
 |---|---|
 | EC2 instance-hours | CloudTrail `RunInstances`, `CreateFleet`, `TerminateInstances` for instances tagged `stack-env=qe-7`, plus the live inventory |
 | Node data disks | Real size/IOPS when seen live, else the size the test asked for (Jenkins log), else 1 TB at 16,000 IOPS |
-| Root and fusion guest volumes | 50 GB root per instance; guest volume 16,000 IOPS for ~10 min, then baseline for ~3 h |
+| Root volumes | 50 GB per instance |
+| Fusion guest volumes | CloudTrail `CreateVolume`/`ModifyVolume`/`DeleteVolume`: each 50 GB guest volume at the IOPS/throughput it was provisioned with (16,000 / 2,000 MB/s) until it is turned down or deleted. A day's guest volumes are shared equally by the accelerators launched that day in that region (CloudTrail hides the volume tags, so a volume cannot be tied to its cluster). Without these events, ~100 min at 16,000 IOPS per accelerator |
 | Sandbox baseline | $85/day (control plane, network), measured on idle days |
 | Unattached volumes | Live inventory at report time |
 
@@ -23,7 +24,10 @@ Not counted: S3, data transfer, NAT, EBS snapshots. Apptio's amortized
 figures include Savings Plan discounts, so on quiet days this report sits a
 little above Apptio. Instances are attributed by the Capella tenant-owner tag
 and, through the cluster id or `taf-dl-*` fleet name, to the Jenkins build
-whose console created them.
+whose console created them. A build that reuses existing clusters (a
+cluster id in a parameter whose name contains "cluster", such as TAF's
+`clusters=` resume) gets the instances launched while it ran; instances
+launched outside every known build window stay with the creating build.
 
 ## Alerts (report only, nothing is deleted)
 
@@ -65,7 +69,9 @@ ago are cached as done; the last, partial slice is fetched again next run.
 
 A busy day in us-east-1 means tens of thousands of CloudTrail events, which
 the LookupEvents rate limit (about 2 calls/s) turns into 20-60 minutes, so
-a nightly run with no cached events takes up to about 1-2 h.
+a nightly run with no cached events takes up to about 1-2 h. A large fusion
+run adds ~100k volume events (most of them throttled `CreateVolume`
+attempts), about 20-30 more minutes in that region.
 
 The role and external id default to qe-7's `jenkins-cp-cli` role; set
 `QE7_COST_ROLE_ARN` and `QE7_COST_EXTERNAL_ID` to use another account.

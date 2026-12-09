@@ -6,6 +6,12 @@ provisioning as <id>" for a restore clone), the spec it asked for, and the
 ``taf-dl-*`` name of any doc-loader fleet, so scanning the console of every
 qe-7 build gives cluster -> build, owner and requested disk.
 
+A later build can reuse a cluster without creating it (TAF's ``clusters=``
+resume parameter). Builds that name a cluster id in a parameter whose name
+contains "cluster" are recorded with their start/end times, so an instance
+is charged to the build that was running when it launched; instances
+launched outside every known build window stay with the creating build.
+
 Some jobs (test_suite_executor_cloud-TAF) keep builds for only a few days,
 so the mapping is saved in a JSON file carried from run to run rather than
 rebuilt from Jenkins.
@@ -24,6 +30,7 @@ CLUSTER_RE = re.compile(
 SPEC_RE = re.compile(r"Specs are (\[.*?\]) \. Provider is \w+\. Region is ([a-z0-9-]+)")
 DISK_RE = re.compile(r"'sizeInGb': (\d+)(?:, 'iops': (\d+))?")
 FLEET_RE = re.compile(r"\b(taf-dl-[0-9a-f]{10})\b")
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 KEEP_DAYS = 30     # forget clusters/fleets/builds not seen for this long
 
 
@@ -45,7 +52,8 @@ class JenkinsMap(object):
         self.log = log
         self.job_filter = job_filter or re.compile(
             r"fusion|volume|executor_cloud", re.I)
-        self.data = {"clusters": {}, "fleets": {}, "builds_scanned": {}}
+        self.data = {"clusters": {}, "fleets": {}, "builds_scanned": {},
+                     "cluster_builds": {}}
         self.today = dt.datetime.now(dt.timezone.utc).date().isoformat()
         if path:
             try:
@@ -68,6 +76,11 @@ class JenkinsMap(object):
         for name in ("clusters", "fleets", "builds_scanned"):
             self.data[name] = {k: v for k, v in self.data[name].items()
                                if v.get("seen", self.today) >= cutoff}
+        self.data["cluster_builds"] = {
+            cid: [b for b in builds if b.get("seen", self.today) >= cutoff]
+            for cid, builds in self.data["cluster_builds"].items()}
+        self.data["cluster_builds"] = {
+            k: v for k, v in self.data["cluster_builds"].items() if v}
 
     def save(self):
         self.prune()
@@ -75,8 +88,37 @@ class JenkinsMap(object):
             with open(self.path, "w") as f:
                 json.dump(self.data, f, indent=1, sort_keys=True)
 
-    def cluster(self, cid):
-        return self.data["clusters"].get(cid) or {}
+    def cluster(self, cid, at=None):
+        """Build info for a cluster. With ``at`` (an instance's launch time),
+        the build that was running then if one is known: the creating build
+        or a later one that reused the cluster."""
+        created = self.data["clusters"].get(cid) or {}
+        if at is None:
+            return created
+        best = None
+        for b in self.data["cluster_builds"].get(cid, []):
+            start = dt.datetime.fromisoformat(b["start"])
+            end = dt.datetime.fromisoformat(b["end"]) if b.get("end") else None
+            if start <= at and (end is None or at <= end) and \
+                    (best is None or start > best[0]):
+                best = (start, b)
+        if best is None:
+            return created
+        info = dict(created)
+        info.update(job=best[1]["job"], owner=best[1].get("owner")
+                    or created.get("owner"))
+        return info
+
+    def note_cluster_build(self, cid, label, owner, start, end):
+        """Remember that build ``label`` worked on cluster ``cid`` between
+        ``start`` and ``end`` (None while it runs)."""
+        builds = self.data["cluster_builds"].setdefault(cid, [])
+        entry = next((b for b in builds if b["job"] == label), None)
+        if entry is None:
+            entry = dict(job=label)
+            builds.append(entry)
+        entry.update(owner=owner, start=start.isoformat(),
+                     end=end.isoformat() if end else None, seen=self.today)
 
     def fleet(self, name):
         return self.data["fleets"].get(name) or {}
@@ -110,7 +152,7 @@ class JenkinsMap(object):
             owner = user.split("@")[0]
         return params, owner
 
-    def _scan_console(self, job, number, owner, region_default):
+    def _scan_console(self, job, number, owner, region_default, window=None):
         url = "%s/job/%s/%d/consoleText" % (
             self.url, urllib.parse.quote(job), number)
         spec, found = {}, 0
@@ -134,6 +176,8 @@ class JenkinsMap(object):
                                  seen=self.today)
                     entry.update({k: v for k, v in spec.items() if k != "region"})
                     self.data["clusters"].setdefault(cid, entry)
+                    if window:
+                        self.note_cluster_build(cid, label, owner, *window)
                     found += 1
                 for name in FLEET_RE.findall(line):
                     if name not in self.data["fleets"]:
@@ -163,6 +207,13 @@ class JenkinsMap(object):
                         "fusion" not in name:
                     continue
                 key = "%s#%d" % (name, build["number"])
+                label = "%s #%d" % (name, build["number"])
+                end = None if build.get("building") else \
+                    start + dt.timedelta(milliseconds=build.get("duration") or 0)
+                for pname, value in params.items():
+                    if "cluster" in pname.lower():
+                        for cid in UUID_RE.findall(value):
+                            self.note_cluster_build(cid, label, owner, start, end)
                 if build.get("building"):
                     running.append(dict(job=name, build=build["number"],
                                         owner=owner, started=start.isoformat()))
@@ -172,7 +223,8 @@ class JenkinsMap(object):
                     continue
                 try:
                     n = self._scan_console(name, build["number"], owner,
-                                           params.get("region"))
+                                           params.get("region"),
+                                           window=(start, end))
                 except Exception as e:
                     self.log("Jenkins: console %s unreadable (%s)" % (key, e))
                     continue

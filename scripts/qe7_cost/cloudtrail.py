@@ -27,7 +27,11 @@ except ImportError:          # unit tests run without TAF's requirements
         pass
 
 EVENT_NAMES = ("RunInstances", "CreateFleet", "TerminateInstances",
-               "CreateLaunchTemplate")
+               "CreateLaunchTemplate",
+               # fusion guest volumes (see events.load_volumes). On a busy
+               # fusion day CreateVolume is mostly throttled attempts (52k
+               # of 70k on 2026-12-08), which adds ~20 min of lookups
+               "CreateVolume", "ModifyVolume", "DeleteVolume")
 MIN_CALL_INTERVAL = 0.55     # seconds between calls, per region
 DELIVERY_LAG = dt.timedelta(minutes=20)   # CloudTrail events can arrive late
 

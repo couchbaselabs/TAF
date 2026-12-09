@@ -5,9 +5,12 @@ Costs are on-demand list prices:
   live inventory at report time.
 * EBS: each instance's 50 GB root volume; each Couchbase node's data disk at
   its real size/IOPS when seen live, else at what the test requested (Jenkins
-  log), else 1 TB at 16,000 IOPS (TAF's default for >= 1 TB); each fusion
-  accelerator's guest volume (16,000 IOPS for about 10 minutes, then baseline
-  until it is deleted about 3 hours later).
+  log), else 1 TB at 16,000 IOPS (TAF's default for >= 1 TB); fusion guest
+  volumes from their CloudTrail CreateVolume/ModifyVolume/DeleteVolume events
+  (exact provisioned IOPS/throughput over their life), shared equally across
+  the accelerators launched that day in that region (one guest volume per
+  accelerator; CloudTrail hides the tags that would name the cluster).
+  Without those events, a fixed per-accelerator estimate (GUEST_VOLUME_USD).
 * A fixed daily baseline for the sandbox itself (control plane, network):
   about $85/day, measured on idle days (7-8 Nov 2026).
 Not covered: S3, data transfer, NAT, EBS snapshots.
@@ -25,10 +28,11 @@ ENV_TAG = "qe-7"
 BASELINE_PER_DAY = 85.0
 ROOT_GB = 50
 DEFAULT_DATA_DISK = dict(size=1024, iops=16000, throughput=1000)
-# Guest volume: 50 GB at 16,000 IOPS / 2,000 MB/s for ~10 min, then baseline
-# until deleted ~3 h later (traced in CloudTrail, Nov 2026)
-GUEST_VOLUME_USD = (gp3_hourly(50, 16000, 2000) * 10 / 60
-                    + gp3_hourly(50) * 3)
+# Fallback when there are no volume events: a guest volume is 50 GB at
+# 16,000 IOPS / 2,000 MB/s from creation to deletion, ~100 min (median 99 min
+# over 17,160 volumes on 2026-12-08; the turn-down to baseline, when it
+# happens, comes minutes before the DeleteVolume)
+GUEST_VOLUME_USD = gp3_hourly(50, 16000, 2000) * 100 / 60
 LEDGER_KEEP_DAYS = 7      # history.json keeps the daily totals
 KEEP_TAGS = ("stack-env", "user-createdby", "couchbase-cloud-cluster-id",
              "couchbase-cloud-function", "couchbase-cloud-fusion-rebalance",
@@ -162,8 +166,10 @@ class Attributor(object):
         tags = item.get("tags", {})
         role = ev.role(tags)
         group = ev.group_key(tags)
+        # A cluster reused by later builds (clusters=... resume runs) belongs
+        # to the build that was running when the instance launched
         info = self.jmap.fleet(group) if role == "loader" else \
-            self.jmap.cluster(group)
+            self.jmap.cluster(group, at=parse(item.get("start")))
         # The tenant owner tag is authoritative for Capella resources; loader
         # fleets carry the owner of the launch template, so use the build's.
         if role == "loader":
@@ -185,10 +191,55 @@ def data_disk_hourly(item, spec):
     return gp3_hourly(disk["size"], disk.get("iops"), disk.get("throughput"))
 
 
-def day_rows(ledger, prices, attribute, day_start, day_end, now):
+def guest_volume_usd(vol, now):
+    """Cost of one guest volume over its whole life (or up to ``now``)."""
+    end = vol.get("end") or now
+    t, iops, tput = vol["start"], vol["iops"], vol["throughput"]
+    usd = 0.0
+    for when, new_iops, new_tput in vol.get("changes", []):
+        if when >= end:
+            break
+        if when > t:
+            usd += (when - t).total_seconds() / 3600 * gp3_hourly(
+                vol["size"], iops, tput)
+            t = when
+        iops, tput = new_iops or iops, new_tput or tput
+    if end > t:
+        usd += (end - t).total_seconds() / 3600 * gp3_hourly(
+            vol["size"], iops, tput)
+    return usd
+
+
+def guest_volume_pools(volumes, day_start, day_end, now):
+    """{region: (count, USD)} for guest volumes created in the window, each
+    costed over its whole life (as accelerators are charged on the day they
+    launch)."""
+    pools = {}
+    for vol in (volumes or {}).values():
+        if day_start <= vol["start"] < day_end:
+            n, usd = pools.get(vol["region"], (0, 0.0))
+            pools[vol["region"]] = (n + 1, usd + guest_volume_usd(vol, now))
+    return pools
+
+
+def day_rows(ledger, prices, attribute, day_start, day_end, now, volumes=None):
     """Cost rows for one window: one row per instance that overlapped it.
     Instances still running count up to ``now``, so a report for the
-    current day only covers the hours that have passed."""
+    current day only covers the hours that have passed.
+
+    ``volumes``: guest volumes from :func:`events.load_volumes`. Their cost
+    (volumes created in the window) is shared equally by the accelerators
+    launched in the window in the same region; a region with accelerators but
+    no guest volume events uses GUEST_VOLUME_USD per accelerator."""
+    pools = guest_volume_pools(volumes, day_start, day_end, now)
+    launched = collections.Counter()
+    for item in ledger.items.values():
+        if day_start <= parse(item["start"]) < day_end and \
+                item.get("tags", {}).get("couchbase-cloud-function") == \
+                "fusion-accelerator":
+            launched[item["region"]] += 1
+    per_accel = {r: pools[r][1] / launched[r]
+                 for r in pools if launched.get(r)}
     rows = []
     for iid, item in ledger.items.items():
         start = parse(item["start"])
@@ -205,11 +256,21 @@ def day_rows(ledger, prices, attribute, day_start, day_end, now):
         if a["role"] == "node":
             ebs += hours * data_disk_hourly(item, a["spec"])
         if a["role"] == "accel" and launched_today:
-            ebs += GUEST_VOLUME_USD
+            ebs += per_accel.get(item["region"], GUEST_VOLUME_USD)
         rows.append(dict(instance=iid, region=item["region"], type=item["type"],
                          role=a["role"], group=a["group"], run=a["run"],
                          owner=a["owner"], hours=round(hours, 3),
                          ec2=round(ec2, 4), ebs=round(ebs, 4)))
+    # Guest volumes with no accelerator launched that day in their region
+    # (should not happen) still cost money: report them on their own
+    for region, (n, usd) in sorted(pools.items()):
+        if not launched.get(region):
+            rows.append(dict(instance="%d guest volumes" % n, region=region,
+                             type="gp3", role="accel",
+                             group="fusion guest volumes",
+                             run="fusion guest volumes (no accelerator)",
+                             owner="untagged", hours=0.0, ec2=0.0,
+                             ebs=round(usd, 4)))
     return rows
 
 

@@ -1898,6 +1898,68 @@ class TestQe7CostModel(unittest.TestCase):
                                   unattached=[])
         self.assertEqual(found, [])
 
+    def test_guest_volumes_costed_from_events_and_shared_by_accelerators(self):
+        """Guest volumes cost their real provisioned IOPS/throughput until
+        deleted; the day's total is shared by that day's accelerators."""
+        self._write("us-east-2_CreateVolume_120806.jsonl", [
+            {"eventTime": "2026-12-08T10:00:00Z", "responseElements": {
+                "volumeId": "vol-g1", "size": "50", "iops": 16000, "throughput": 2000}},
+            {"eventTime": "2026-12-08T10:00:00Z", "responseElements": {
+                "volumeId": "vol-g2", "size": "50", "iops": 16000, "throughput": 2000}},
+            {"eventTime": "2026-12-08T10:00:00Z", "errorCode": "Client.RequestLimitExceeded"},
+            {"eventTime": "2026-12-08T10:00:00Z", "responseElements": {      # node data disk
+                "volumeId": "vol-d", "size": "512", "iops": 9850, "throughput": 615}}])
+        self._write("us-east-2_ModifyVolume_120806.jsonl", [
+            {"eventTime": "2026-12-08T11:00:00Z", "requestParameters": {"ModifyVolumeRequest": {
+                "VolumeId": "vol-g1", "Iops": 3000, "Throughput": 125}}}])
+        self._write("us-east-2_DeleteVolume_120806.jsonl", [
+            {"eventTime": "2026-12-08T12:00:00Z", "requestParameters": {"volumeId": "vol-g1"}},
+            {"eventTime": "2026-12-08T11:00:00Z", "requestParameters": {"volumeId": "vol-g2"}}])
+        vols = self.ev.load_volumes(self.tmp, "us-east-2")
+        self.assertEqual(set(vols), {"vol-g1", "vol-g2"})
+        hi, lo = self.pricing.gp3_hourly(50, 16000, 2000), self.pricing.gp3_hourly(50)
+        now = self.dt.datetime(2026, 12, 9, 1, tzinfo=self.utc)
+        self.assertAlmostEqual(self.model.guest_volume_usd(vols["vol-g1"], now), hi + lo)
+        self.assertAlmostEqual(self.model.guest_volume_usd(vols["vol-g2"], now), hi)
+
+        acc = {"stack-env": "qe-7", "couchbase-cloud-function": "fusion-accelerator",
+               "couchbase-cloud-cluster-id": "c1"}
+        ledger = self.model.Ledger()
+        ledger.items = {iid: dict(region="us-east-2", type="c8gb.4xlarge",
+                                  start="2026-12-08T10:05:00+00:00",
+                                  end="2026-12-08T10:35:00+00:00", tags=acc)
+                        for iid in ("i-a1", "i-a2")}
+        d0 = self.dt.datetime(2026, 12, 8, tzinfo=self.utc)
+        d1 = d0 + self.dt.timedelta(days=1)
+        prices = self.pricing.PriceBook()
+        rows = self.model.day_rows(ledger, prices, self._attribute, d0, d1, now,
+                                   volumes=vols)
+        root = 0.5 * self.pricing.gp3_hourly(self.model.ROOT_GB)
+        self.assertAlmostEqual(sum(r["ebs"] for r in rows), (2 * hi + lo) + 2 * root,
+                               places=3)
+        # No volume events: the fixed per-accelerator estimate
+        rows = self.model.day_rows(ledger, prices, self._attribute, d0, d1, now)
+        self.assertAlmostEqual(sum(r["ebs"] for r in rows),
+                               2 * (self.model.GUEST_VOLUME_USD + root), places=3)
+
+    def test_reused_cluster_charged_to_the_build_running_at_launch(self):
+        """A resume build (clusters=...) gets the instances launched while it
+        ran; earlier instances stay with the build that created the cluster."""
+        from scripts.qe7_cost.jenkins import JenkinsMap
+        jmap = JenkinsMap("http://jenkins.invalid")
+        jmap.data["clusters"]["c1"] = dict(job="vol #47", owner="o", disk_gb=512)
+        t = lambda h: self.dt.datetime(2026, 12, 8, h, tzinfo=self.utc)
+        jmap.note_cluster_build("c1", "vol #48", "o", t(13), t(20))
+        self.assertEqual(jmap.cluster("c1", at=t(10))["job"], "vol #47")
+        info = jmap.cluster("c1", at=t(14))
+        self.assertEqual((info["job"], info["disk_gb"]), ("vol #48", 512))
+        self.assertEqual(jmap.cluster("c1", at=t(21))["job"], "vol #47")
+        self.assertEqual(jmap.cluster("c1")["job"], "vol #47")
+        attribute = self.model.Attributor(jmap)
+        node = {"stack-env": "qe-7", "couchbase-cloud-cluster-id": "c1"}
+        self.assertEqual(attribute(dict(tags=node, start=t(14).isoformat()))["run"],
+                         "vol #48")
+
     def test_fallback_prices_are_not_saved(self):
         path = os.path.join(self.tmp, "prices.json")
         book = self.pricing.PriceBook(None, path, log=lambda *_: None)

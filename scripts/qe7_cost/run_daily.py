@@ -136,6 +136,13 @@ def main(argv=None):
                 "builds apart")
 
     ledger = model.Ledger(os.path.join(state, "ledger.json"))
+    volumes = {}
+    for region in regions:
+        found = ev.load_volumes(events_dir, region)
+        volumes.update(found)
+        if found:
+            log("%s: %d fusion guest volumes in events (%d deleted)"
+                % (region, len(found), sum(1 for v in found.values() if v["end"])))
     for region in regions:
         launches, terms, stats = ev.load(events_dir, region)
         added = ledger.merge_events(launches, terms)
@@ -176,7 +183,8 @@ def main(argv=None):
     for day in days:
         d0 = dt.datetime.combine(day, dt.time(), UTC)
         d1 = d0 + dt.timedelta(days=1)
-        rows = model.day_rows(ledger, prices, attribute, d0, d1, now)
+        rows = model.day_rows(ledger, prices, attribute, d0, d1, now,
+                              volumes=volumes)
         is_latest = day == days[-1]
         summary = model.summarise(rows, unattached if is_latest else [],
                                   baseline=args.baseline)

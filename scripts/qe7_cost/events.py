@@ -8,6 +8,9 @@
   names, which CreateLaunchTemplate recorded.
 * TerminateInstances: the end time. Accelerators often shut themselves down,
   which records no event; :mod:`model` infers those ends.
+* CreateVolume / ModifyVolume / DeleteVolume: fusion guest volumes, with the
+  IOPS/throughput they were provisioned at over their life (see
+  :func:`load_volumes`).
 """
 
 import datetime as dt
@@ -117,6 +120,59 @@ def load(events_dir, region):
             iid = item["instanceId"]
             terms[iid] = min(terms.get(iid, when), when)
     return launches, terms, stats
+
+
+# A fusion guest volume: created by the control plane (not through an instance
+# launch) at 50 GB with high IOPS/throughput, attached to an accelerator for
+# the download and then to the KV node, turned down to baseline (if at all)
+# just before it is deleted. Node data disks are bigger and are costed with
+# their node.
+GUEST_VOLUME_GB = 50
+
+
+def load_volumes(events_dir, region):
+    """Fusion guest volumes created in the downloaded events of one region.
+
+    Returns {volume_id: {"region", "start", "size", "iops", "throughput",
+    "changes": [(time, iops, throughput)], "end"}}; "end" is None while the
+    volume still exists (or its DeleteVolume is outside the window).
+    CloudTrail hides the tags of these calls, so a volume cannot be tied to
+    its cluster here; :mod:`model` shares the cost across that day's
+    accelerators."""
+    vols = {}
+    for event in _events(events_dir, region, "CreateVolume"):
+        resp = event.get("responseElements") or {}
+        vid = resp.get("volumeId")
+        try:
+            size = int(resp.get("size") or 0)
+            iops = int(resp.get("iops") or 3000)
+            tput = int(resp.get("throughput") or 125)
+        except (TypeError, ValueError):
+            continue
+        if not vid or size != GUEST_VOLUME_GB or (iops <= 3000 and tput <= 125):
+            continue
+        vols[vid] = dict(region=region, start=ts(event["eventTime"]), size=size,
+                         iops=iops, throughput=tput, changes=[], end=None)
+    for event in _events(events_dir, region, "ModifyVolume"):
+        req = (event.get("requestParameters") or {})
+        req = req.get("ModifyVolumeRequest") or req
+        vol = vols.get(req.get("VolumeId") or req.get("volumeId"))
+        if vol is None:
+            continue
+        try:
+            iops = int(req.get("Iops") or req.get("iops") or 0) or None
+            tput = int(req.get("Throughput") or req.get("throughput") or 0) or None
+        except (TypeError, ValueError):
+            continue
+        vol["changes"].append((ts(event["eventTime"]), iops, tput))
+    for event in _events(events_dir, region, "DeleteVolume"):
+        vol = vols.get((event.get("requestParameters") or {}).get("volumeId"))
+        if vol is not None:
+            when = ts(event["eventTime"])
+            vol["end"] = min(vol["end"] or when, when)
+    for vol in vols.values():
+        vol["changes"].sort(key=lambda c: c[0])
+    return vols
 
 
 def role(tags):
