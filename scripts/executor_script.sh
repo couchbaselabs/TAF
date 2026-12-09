@@ -129,7 +129,7 @@ if [[ "$load_docs_using" == "sirius_go_sdk" ]]; then
   export GO111MODULE=on
 fi
 # Set desired python env
-export PYENV_VERSION="3.14.10"
+export PYENV_VERSION="3.10.14"
 export PYENV_ROOT="$HOME/.pyenv"
 export PATH="$PYENV_ROOT/bin:$PATH"
 echo "Using pyenv python version: $PYENV_VERSION"
