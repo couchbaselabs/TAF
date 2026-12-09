@@ -235,8 +235,9 @@ class NodeInstaller(Thread):
                 installer.populate_debug_build_url()
             elif step == "check_url_status":
                 self.node_install_info.state = "checking_url_status"
-                installer.check_url_status(self.node_install_info.build_url)
-                if self.node_install_info.debug_build_url:
+                installer.result = installer.check_url_status(
+                    self.node_install_info.build_url)
+                if installer.result and self.node_install_info.debug_build_url:
                     installer.check_url_status(
                         self.node_install_info.debug_build_url)
             elif step == "local_download_build":

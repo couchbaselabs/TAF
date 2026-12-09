@@ -1,7 +1,10 @@
 import re
+import time
 
 from builds.build_query import BuildQuery
 from cb_constants import CbServer
+from cb_server_rest_util.cluster_nodes.cluster_nodes_api import \
+    ClusterRestAPI
 from global_vars import cluster_util
 from membase.api.rest_client import RestConnection
 from shell_util.remote_connection import RemoteMachineShellConnection
@@ -11,7 +14,7 @@ from testconstants import CB_REPO, CB_RELEASE_BUILDS, CB_VERSION_NAME
 import global_vars
 from ssh_util.install_util.install_lib.node_helper import NodeInstaller, NodeInstallInfo
 from ssh_util.install_util.install_lib.helper import InstallHelper
-from ssh_util.install_util.install import start_and_wait_for_threads, print_install_status
+from ssh_util.install_util.install import print_install_status
 
 
 class CbServerUpgrade(object):
@@ -66,7 +69,7 @@ class CbServerUpgrade(object):
     def install_version_on_nodes(self, nodes, version,
                                  vbuckets=CbServer.total_vbuckets,
                                  build_type="enterprise",
-                                 cluster_profile=None):
+                                 cluster_profile=None, timeout=900):
         """
         Installs required Couchbase-server version on the target nodes.
 
@@ -75,7 +78,8 @@ class CbServerUpgrade(object):
         :param vbuckets: Number of vbuckets with which the server comes up
         :param build_type: Build type. enterprise / community
         :param cluster_profile: serverless / dedicated
-        :return:
+        :param timeout: Seconds to wait for all nodes to finish installing
+        :return: None. Raises Exception if the install fails on any node
         """
         self.log.info("Installing {} on nodes {}"
                       .format(version, [node.ip for node in nodes]))
@@ -107,17 +111,8 @@ class CbServerUpgrade(object):
                                 version, edition,
                                 cluster_profile))
 
-        self.log.info("Starting install tasks")
-        install_server_threads = \
-                [NodeInstaller(self.log, node_helper, self.install_tasks)
-                                for node_helper in node_helpers]
-        okay = start_and_wait_for_threads(install_server_threads, 900)
-        if not okay:
-            self.log.error("Install tasks failed")
-        else:
-            self.log.info(f"Install tasks: {self.install_tasks} completed")
-
-        print_install_status(install_server_threads, self.log)
+        self._run_install_tasks(nodes, node_helpers, self.install_tasks,
+                                version, edition, timeout)
 
     def offline(self, node_to_upgrade, version,
                 rebalance_required=True, is_downgrade=False,
@@ -172,8 +167,15 @@ class CbServerUpgrade(object):
     def new_install_version_on_all_nodes(self, nodes, version,
                                          edition="enterprise",
                                          cluster_profile="default",
-                                         install_tasks=None):
+                                         install_tasks=None, timeout=900):
+        """
+        Runs install_tasks on all nodes in parallel.
 
+        :param timeout: Seconds to wait for all nodes to finish, shared by
+                        the nodes (not per node)
+        :return: None. Raises Exception if any node fails, does not finish
+                 within timeout, or does not come up on the target version
+        """
         self.log.info("Installing using ssh_util install method")
 
         if install_tasks is None:
@@ -184,7 +186,7 @@ class CbServerUpgrade(object):
 
         self.log.info("Node health check")
         if not self.helper.check_server_state(nodes):
-            return 1
+            raise Exception("Node health check failed")
 
         # Populate valid couchbase version and validate the input version
         try:
@@ -193,7 +195,7 @@ class CbServerUpgrade(object):
             self.log.warning("Error while reading couchbase version: {}".format(e))
         if version[:3] not in BuildUrl.CB_VERSION_NAME.keys():
             self.log.critical("Version '{}' not yet supported".format(version[:3]))
-            return 1
+            raise Exception(f"Version '{version[:3]}' not yet supported")
 
         node_helpers = list()
         for node in nodes:
@@ -204,14 +206,72 @@ class CbServerUpgrade(object):
                                 version, edition,
                                 cluster_profile))
 
-        self.log.info("Starting install tasks")
-        install_server_threads = \
-                [NodeInstaller(self.log, node_helper, install_tasks)
-                                for node_helper in node_helpers]
-        okay = start_and_wait_for_threads(install_server_threads, 300)
-        if not okay:
-            self.log.info("Install tasks failed")
-        else:
-            self.log.info(f"Install tasks: {self.install_tasks} completed")
+        self._run_install_tasks(nodes, node_helpers, install_tasks,
+                                version, edition, timeout)
 
-        print_install_status(install_server_threads, self.log)
+    def _run_install_tasks(self, nodes, node_helpers, install_tasks,
+                           version, edition, timeout):
+        """
+        Runs the NodeInstaller threads and raises unless every node
+        finished all tasks within timeout. When the tasks include
+        'install', also checks that every node reports the target
+        version and edition.
+        """
+        self.log.info(f"Starting install tasks: {install_tasks}")
+        install_threads = [NodeInstaller(self.log, node_helper, install_tasks)
+                           for node_helper in node_helpers]
+        for install_thread in install_threads:
+            install_thread.start()
+
+        # One deadline for all nodes. Joining each thread with the full
+        # timeout would let the total wait grow with the node count
+        end_time = time.time() + timeout
+        for install_thread in install_threads:
+            install_thread.join(max(0, end_time - time.time()))
+        print_install_status(install_threads, self.log)
+
+        errors = []
+        for install_thread in install_threads:
+            node_info = install_thread.node_install_info
+            if install_thread.is_alive():
+                errors.append(f"{node_info.server.ip}: still running "
+                              f"'{node_info.state}' after {timeout}s")
+            elif not install_thread.result:
+                errors.append(f"{node_info.server.ip}: failed during "
+                              f"'{node_info.state}'")
+        if errors:
+            raise Exception(f"Install of {version} failed: {errors}")
+
+        if "install" in install_tasks:
+            self._validate_installed_version(nodes, version, edition)
+        self.log.info(f"Install tasks: {install_tasks} completed")
+
+    def _validate_installed_version(self, nodes, version, edition,
+                                    timeout=300):
+        """
+        Waits for ns_server on each node and checks that it reports the
+        target version and edition. The installer threads only check that
+        their shell commands ran, not which build is actually running
+        """
+        expected = version.split("-")
+        errors = []
+        for node in nodes:
+            if not global_vars.cluster_util.is_ns_server_running(node,
+                                                                 timeout):
+                errors.append(f"{node.ip}: ns_server not healthy "
+                              f"after {timeout}s")
+                continue
+            status, content = ClusterRestAPI(node).cluster_info()
+            running = content.get("implementationVersion", "") \
+                if status and isinstance(content, dict) else ""
+            parts = running.split("-")
+            version_ok = parts[:len(expected)] == expected
+            edition_ok = edition not in ("enterprise", "community") \
+                or parts[-1] == edition
+            if not (version_ok and edition_ok):
+                errors.append(f"{node.ip}: running '{running}', "
+                              f"expected {version} {edition}")
+            else:
+                self.log.info(f"{node.ip}: running {running}")
+        if errors:
+            raise Exception(f"Install of {version} not running: {errors}")

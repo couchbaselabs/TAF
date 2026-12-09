@@ -37,10 +37,8 @@ class Linux(LinuxConstants):
         f_name = build_url.split("/")[-1]
         cmd = cmd.replace("buildpath", "{}/{}"
                           .format(self.download_dir, f_name))
-        self.shell.execute_command(cmd)
-
         output, err = self.shell.execute_command(cmd)
-        if output[0] == '1':
+        if output and output[0] == '1':
             return True
         self.shell.log.critical("Output: {}, Error: {}".format(output, err))
         return False
@@ -57,7 +55,7 @@ class Linux(LinuxConstants):
             return True
 
         output, err = self.shell.execute_command(cmd)
-        if output[0] == '1':
+        if output and output[0] == '1':
             return True
 
         self.shell.log.critical("Output: {}, Error: {}".format(output, err))
@@ -66,7 +64,7 @@ class Linux(LinuxConstants):
 
         self.shell.log.critical("Retrying post_install steps")
         output, err = self.shell.execute_command(retry_cmd)
-        if output[0] == '1':
+        if output and output[0] == '1':
             return True
         self.shell.log.critical("Output: {}, Error: {}".format(output, err))
         return False
