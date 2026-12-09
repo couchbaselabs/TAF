@@ -262,7 +262,8 @@ hooks, or TB-scale / multi-region setups). Listed so the gap is explicit:
 | | | `test_terminate_kv_node_during_guest_volume_mounting` | ✅ |
 | | | `test_terminate_kv_node_after_guest_volumes_attached` | ✅ |
 | | | `test_restart_accelerator_node_mid_download` | ✅ |
-| | | `test_delete_s3_log_file_accelerator_cli_failure` | ✅ |
+| | | `test_delete_s3_log_file_fails_rebalance` | ✅ |
+| | | `test_delete_s3_checkpoint_log_fails_rebalance_early` | 🆕 not yet run |
 | | | `test_kill_memcached_during_rebalance` (ns_server loses PlanUUID / ErrFusionPlanNotFound) | ✅ |
 | | | `test_corrupt_log_files_on_guest_volumes` | ✅ |
 | | | `test_delete_log_files_from_guest_volumes_after_attachment` | ✅ |

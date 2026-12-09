@@ -256,30 +256,11 @@ a KV node. fusion_download_rate_limit widens the window the same single-value wa
 test_dp_accelerator_crash_during_download — see that test's docstring for why a
 low-then-high pair does not work (mid-flight rate changes have no effect).
 
-test_delete_s3_log_file_accelerator_cli_failure automates COVERAGE.md §9's "Delete log
-file from S3 -> accelerator-cli failure" row — a FOURTH accelerator-side fault, but
-unlike the three above (process kill, instance reboot/terminate) it never touches the
-accelerator at all: the accelerator process and instance are both healthy, but an object
-its manifest told it to download from S3 is simply gone, so accelerator-cli itself fails
-to read it. Uses FusionAWSUtil.corrupt_fusion_log_store (also used by
-fusion_cluster_destroy_test.py's test_destroy_in_scale_failed_state) with num_folders=0,
-which deletes only individual file objects rather than whole vBucket/shard folders — i.e.
-"a log file" (singular, matching the row title), not "a shard's whole log store". That
-distinction matters: a missing individual file is the narrower fault the CP's per-shard
-DCP fallback is expected to actually recover from, whereas a missing whole folder wipes a
-shard's data with nothing to fall back to. COVERAGE.md's separate "Delete S3 bucket -> CP
-disables fusion, DCP fallback" row is a different, much larger-blast-radius scenario (the
-entire bucket, expected to disable fusion outright) and is intentionally NOT what this
-test does.
+test_delete_s3_log_file_fails_rebalance automates COVERAGE.md §9's "Delete log file from S3 -> accelerator-cli failure" row — a FOURTH accelerator-side fault, but unlike the three above (process kill, instance reboot/terminate) it never touches the accelerator at all: the accelerator process and instance are both healthy, but an object its manifest told it to download from S3 is simply gone, so accelerator-cli itself fails to read it. Uses FusionAWSUtil.corrupt_fusion_log_store (also used by fusion_cluster_destroy_test.py's test_destroy_in_scale_failed_state) with num_folders=0, which deletes only individual file objects, never a whole shard folder.
 
-KNOWN RISK carried over directly from test_destroy_in_scale_failed_state's own findings:
-corrupting the log store before a rebalance has not reliably been observed to make the CP
-transition to a failed state — it can sit in "scaling" indefinitely instead of ever
-detecting the missing objects (deleting the ENTIRE bucket was worse still: Jenkins build
-16485 saw the CP hot-loop "Replacing Node" forever). Where the destroy test treats that as
-a non-issue (its actual point is validating destroy-time cleanup regardless of outcome),
-that exact hang IS the failure mode this test exists to catch, so it is a hard failure
-here rather than a soft/informational one.
+EXPECTED OUTCOME (Rohan Suri and James Lee, 2026-12-09): the rebalance FAILS. There is no DCP fallback for a missing log file. accelerator-cli retries and then exits non-zero, the control plane's deploy job retries the deployment (up to 144 attempts at 10 minutes, about 24 hours) until it hits its fatal limit, and the cluster ends in a failed state (scaleFailed/rebalanceFailed). An earlier version of this test expected a per-shard DCP fallback and a healthy cluster; that was wrong. Failure is the only accepted outcome: a healthy cluster means the deleted objects were not in this rebalance's manifest (or the product silently fell back), and still being in "scaling" after s3_log_corruption_recovery_timeout means the control plane hung without ever reaching its fatal limit. Neither is a pass.
+
+The checkpoint-log case is test_delete_s3_checkpoint_log_fails_rebalance_early: deleting each kvstore's checkpoint log (the file prepareRebalance names as logManifestName) fails the rebalance EARLY, while the control plane expands the manifest and before any accelerator launches. This test deletes arbitrary log-file objects, so it exercises the LATE failure (accelerator download) only.
 
 test_kill_memcached_during_rebalance automates STAGE_TEST_MATRIX.md §Negative boundary D's
 "ns_server loses PlanUUID (ErrFusionPlanNotFound)" row, previously a gap. It kills
@@ -2424,52 +2405,110 @@ class FusionCPResiliencyTest(FusionAcceleratorLifecycleTest):
     # Delete a log file from S3 (Phase 5) -> accelerator-cli failure
     # ------------------------------------------------------------------
 
-    def test_delete_s3_log_file_accelerator_cli_failure(self):
+    _JOB_FINAL_FAILED_STATUSES = ("skippedDueToFatal", "killed")
+
+    def _latest_deploy_job_failed_fatally(self):
+        """The cluster's newest deployment job if the CP has given up on it, else None.
+
+        The v2 cluster API reports ScaleFailed as "scaling" (couchbase-cloud
+        internal/clusters/cluster.go, AV-54601), so the cluster state alone cannot
+        tell a failed scale from one still retrying. The deployment job can:
+        status "failed" is also shown between the 10-minute retries, so it counts
+        only when the last error is fatal, the job's children were skipped because
+        of a fatal error, or the status is skippedDueToFatal / killed. Only the
+        newest job counts, so an older failure cannot make a running scale look
+        failed.
+        """
+        try:
+            entries = CapellaAPI.get_deployment_jobs(
+                self.pod, self.tenant, self.cluster.id)
+        except Exception as e:
+            self.log.warning(f"Could not read deployment jobs: {e}")
+            return None
+        jobs = [(entry or {}).get("job") or {} for entry in entries or []]
+        if not jobs:
+            return None
+        job = max(jobs, key=lambda j: str(j.get("createdAt") or ""))
+        status = job.get("status")
+        if status in self._JOB_FINAL_FAILED_STATUSES:
+            return job
+        if status != "failed":
+            return None
+        errors = job.get("errors") or []
+        last = str((errors[-1] or {}).get("error", "")) if errors else ""
+        if last.startswith("fatal error"):
+            return job
+        if any((child or {}).get("status") == "skippedDueToFatal"
+               for child in job.get("j") or []):
+            return job
+        return None
+
+    def _cluster_has_failed(self, state):
+        """True if the cluster is in a failed state, including scaleFailed that the
+        v2 API reports as "scaling" (see _latest_deploy_job_failed_fatally). The
+        failed job, if that is how it was detected, is kept in
+        self._failed_deploy_job for the caller to report."""
+        self._failed_deploy_job = None
+        if not state:
+            return False
+        if state.lower() in {s.lower() for s in self._FAILED_STATES}:
+            return True
+        if state.lower() == "scaling":
+            self._failed_deploy_job = self._latest_deploy_job_failed_fatally()
+            return self._failed_deploy_job is not None
+        return False
+
+    def _record_how_rebalance_failed(self, label):
+        """Record the fatal deployment-job error behind a masked scaleFailed."""
+        job = getattr(self, "_failed_deploy_job", None)
+        if not job:
+            return
+        errors = job.get("errors") or []
+        last = str((errors[-1] or {}).get("error", "")) if errors else ""
+        reason = ("snapshot lease expired" if "snapshot lease" in last
+                  else "deployment fatal limit or other fatal error")
+        self._record_issue(
+            f"{label}: how the rebalance failed (informational)",
+            f"v2 state 'scaling' with deployment job {job.get('id')} "
+            f"status={job.get('status')} attempts={job.get('attempts')} "
+            f"({reason}); last error: {last[:600]}", severity="INFO")
+
+    def test_delete_s3_log_file_fails_rebalance(self):
         """
         Delete a large chunk of individual log-file objects (NOT whole shard folders)
-        from the fusion S3 log store before triggering a rebalance, so accelerator-cli
-        hits a read failure trying to download whichever shard(s) those objects belonged
-        to, and assert the CP falls back to DCP for the affected shard(s) instead of
-        failing or hanging the whole rebalance — no orphan guest volumes or accelerator
-        instances survive, and the cluster ends up healthy.
+        from the fusion S3 log store before triggering a rebalance, and assert the
+        rebalance FAILS: accelerator-cli cannot download the missing objects, the control
+        plane retries until its deployment fatal limit, and the cluster ends in a failed
+        state. No DCP fallback, no hang, no orphan accelerator resources.
 
         COVERAGE.md §9 "Delete log file from S3 -> accelerator-cli failure". See the
-        module docstring for how this differs from every other accelerator-side fault in
-        this file (it never touches the accelerator process or instance at all) and from
-        COVERAGE.md's separate, much bigger "Delete S3 bucket -> CP disables fusion" row
-        (out of scope here), plus the known real risk of the CP simply never reacting to
-        a corrupted log store, carried over from fusion_cluster_destroy_test.py's
-        test_destroy_in_scale_failed_state.
+        module docstring for the product team's expected behaviour (Rohan Suri and James
+        Lee, 2026-12-09) and for the checkpoint-log case this test does not cover.
 
         SIZING s3_log_files_to_delete. A real run's S3 log store held 256 objects for one
         bucket at this conf's data size — 2 log files per vBucket across the default 128
-        vBuckets. A given accelerator only ever downloads the vBuckets that landed in ITS
-        shard (per _load_above_threshold's sibling docstrings, roughly a quarter of the
-        keyspace moves on a 3->4 node scale-out), so deleting only a couple of files out
-        of 256 gives a low chance of ever landing on a vBucket actually in this
-        rebalance's manifest — most likely outcome would be a clean, unaffected rebalance
-        that proves nothing. Deleting around HALF of them (default 128) makes it very
-        likely at least one deleted object falls inside whatever subset of vBuckets this
-        run's shard(s) actually cover, regardless of exactly which vBuckets those turn
-        out to be. Recompute this default against the S3 object count logged by
-        _capture_s3_log_store_baseline/_wait_for_log_store_sync if create_end, collections,
-        or the vBucket count differ from this conf.
+        vBuckets. A given accelerator only downloads the vBuckets in ITS shard, so deleting
+        only a couple of files gives a low chance of landing on one this rebalance needs.
+        Deleting around HALF (default 128) makes a hit very likely. Recompute against the
+        S3 object count logged by _capture_s3_log_store_baseline if create_end,
+        collections, or the vBucket count differ from this conf.
 
         Sequence:
           1. load data above the fusion threshold, wait for the S3 log store to sync
-          2. delete a few individual log-file objects from S3 (num_folders=0 — never a
-             whole shard folder)
-          3. trigger a rebalance, confirm the fusion path is taken (accelerators launch
-             and start downloading against a log store now missing those objects)
-          4. wait for the rebalance to resolve — healthy is the ONLY accepted outcome; a
-             failed rebalance or a hang past s3_log_corruption_recovery_timeout both fail
-             this test (unlike the more permissive KV-node chaos tests elsewhere in this
-             file, a single missing log file is expected to be a fully recoverable,
-             per-shard DCP fallback, not something that should take the whole rebalance
-             down or stall it)
-          5. full teardown validation (_validate_teardown): no orphan guest volumes,
-             ASGs, or accelerator instances; no migration failures; cluster healthy with
-             fusion still enabled; S3 log store intact; reads succeed
+          2. delete individual log-file objects from S3 (num_folders=0)
+          3. trigger a rebalance, confirm the fusion path is taken (accelerators launch)
+          4. poll until the cluster reaches a failed state. Healthy is a FAIL (deleted
+             objects not needed, or silent fallback); no failed state within
+             s3_log_corruption_recovery_timeout is a FAIL (hang). The time taken is logged
+             because the retry budget (up to 145 attempts) is not known in advance.
+             The v2 API shows scaleFailed as "scaling", so "scaling" with a fatally
+             failed latest deployment job also counts as failed. On qe-7 the 8-hour
+             snapshot lease runs out before the retry budget: the first attempt that
+             starts after the lease fails fatally ("past its snapshot lease"), so
+             s3_log_corruption_recovery_timeout must cover the lease plus one
+             10-minute attempt (the conf uses 9 hours). Build 59 of
+             fusion_volume_subhra (10 Dec 2026) gave up 2 minutes before that attempt.
+          5. accelerators and guest volumes are torn down after the failure (no orphans)
         """
         self._enable_fusion_feature_flags(self.tenant, self.cluster.id)
         self._ensure_fusion_state(self.tenant, self.cluster, "enabled")
@@ -2529,26 +2568,311 @@ class FusionCPResiliencyTest(FusionAcceleratorLifecycleTest):
                 f"downloading against a log store missing {num_files} "
                 f"object(s)")
 
-        with self._stage(
-                "S3L3: CP falls back to DCP and the rebalance completes healthy"):
-            self.wait_for_rebalances([rebalance_task], timeout=recovery_timeout)
-            CapellaAPI.wait_until_done(
-                self.pod, self.tenant, self.cluster.id, timeout=1800)
-            state = CapellaAPI.get_cluster_state(
-                self.pod, self.tenant, self.cluster.id)
-            self.assertEqual(
-                state.lower(), "healthy",
-                f"Cluster is not healthy after deleting {num_files} S3 "
-                f"log-file object(s) and rebalancing: {state}. If the "
-                f"rebalance is still 'scaling' rather than failed, the CP "
-                f"never detected the missing object and is hung — the exact "
-                f"risk documented in this test's docstring. Raise "
-                f"s3_log_corruption_recovery_timeout if the CP just needs "
-                f"more time, otherwise this is the bug this test exists to "
-                f"catch.")
+        with self._stage("S3L3: rebalance fails after accelerator-cli retries"):
+            started = time.time()
+            state = None
+            while time.time() - started < recovery_timeout:
+                state = CapellaAPI.get_cluster_state(
+                    self.pod, self.tenant, self.cluster.id)
+                if self._cluster_has_failed(state):
+                    break
+                if state and state.lower() == "healthy":
+                    self.fail(
+                        f"Rebalance completed healthy after {num_files} S3 log-file "
+                        f"object(s) were deleted ({int(time.time() - started)}s). "
+                        f"Per the product team a missing log file fails the rebalance "
+                        f"with no DCP fallback, so either none of the deleted objects "
+                        f"were in this rebalance's manifest (raise "
+                        f"s3_log_files_to_delete) or the control plane silently fell "
+                        f"back to DCP, which is a product bug.")
+                self.log.info(
+                    f"[S3L3] cluster state '{state}' "
+                    f"{int(time.time() - started)}s after the rebalance started; "
+                    f"waiting for the failure")
+                self.sleep(60)
+            else:
+                self.fail(
+                    f"Cluster still '{state}' {recovery_timeout}s after deleting "
+                    f"{num_files} S3 log-file object(s): the control plane never "
+                    f"reached its deployment fatal limit. This is the hang this test "
+                    f"exists to catch, unless the retry budget (up to 145 attempts) "
+                    f"simply needs longer: raise s3_log_corruption_recovery_timeout.")
+            self.log.info(
+                f"[S3L3] cluster reached failed state '{state}' "
+                f"{int(time.time() - started)}s after the rebalance started")
+            self._record_how_rebalance_failed("S3L3")
 
-        with self._stage("S3L4: no orphans, migration clean, cluster healthy"):
-            self._validate_teardown(s3_bucket_name)
+        with self._stage("S3L4: accelerators and guest volumes torn down after failure"):
+            deadline = time.time() + 900
+            while True:
+                try:
+                    self._assert_no_orphan_accelerator_resources(
+                        label="after failed rebalance")
+                    break
+                except AssertionError:
+                    if time.time() > deadline:
+                        raise
+                    self.sleep(30, "Waiting for accelerator teardown after the failure")
+
+        self._assert_no_stage_issues()
+
+    # ------------------------------------------------------------------
+    # Delete the checkpoint log file in S3: early failure (manifest expansion)
+    # ------------------------------------------------------------------
+
+    _METADATA_DUMP = "/opt/couchbase/bin/fusion/metadata_dump"
+
+    def _read_checkpoint_log_ids(self, bucket_uuid, vbuckets, instance_id,
+                                 batch=128):
+        """{vbucket: checkpoint log file name} read with metadata_dump over SSM.
+
+        metadata_dump prints a volume's metadata as JSON; `checkpoint.logID` is already the
+        log FILE name (`log-<term>.<seqno>`, fusion metadata/volume_state.cc), and the
+        volume ID is `kv/<bucket_uuid>/kvstore-<vb>` (kv_engine fusion_utilities.h). The
+        vBuckets are read in batches in one SSM call each, and only "<vb> <logID>" comes
+        back, so the output stays well under the SSM stdout limit. A vBucket with no
+        checkpoint (nothing synced yet) maps to "".
+        """
+        ids = {}
+        for start in range(0, len(vbuckets), batch):
+            chunk = " ".join(str(v) for v in vbuckets[start:start + batch])
+            cmd = (
+                f"for vb in {chunk}; do "
+                f"out=$(sudo {self._METADATA_DUMP} --uri chronicle://localhost:8091 "
+                f"--volume-id kv/{bucket_uuid}/kvstore-$vb 2>/dev/null); "
+                "id=$(printf '%s' \"$out\" | python3 -c "
+                "'import sys,json; d=json.load(sys.stdin); "
+                "print((d.get(\"checkpoint\") or {}).get(\"logID\", \"\"))' 2>/dev/null); "
+                "echo \"CKPT $vb ${id:--}\"; done")
+            result = self.fusion_aws_util.ec2.run_shell_command(
+                instance_id, cmd, timeout=900)
+            if not result.get("success"):
+                raise Exception(
+                    f"metadata_dump batch from vb {vbuckets[start]} failed on "
+                    f"{instance_id}: rc={result.get('return_code')} "
+                    f"stderr={result.get('stderr', '')[:500]!r}")
+            for line in (result.get("stdout") or "").splitlines():
+                parts = line.split()
+                if len(parts) == 3 and parts[0] == "CKPT":
+                    ids[int(parts[1])] = "" if parts[2] == "-" else parts[2]
+        return ids
+
+    def _get_memcached_global(self, key):
+        """Read one global memcached setting; None if unreadable."""
+        try:
+            self.fusion_monitor.set_admin_credentials(self.cluster)
+            status, content = ClusterRestAPI(
+                self.cluster.master).manage_global_memcached_setting()
+            if status and isinstance(content, dict):
+                return content.get(key)
+        except Exception as e:
+            self.log.warning(f"Could not read memcached setting {key}: {e}")
+        return None
+
+    def test_delete_s3_checkpoint_log_fails_rebalance_early(self):
+        """
+        Delete the CHECKPOINT log file of every kvstore from the S3 log store, then
+        rebalance, and assert the rebalance fails EARLY: while the control plane expands
+        the manifest, before a single accelerator is launched.
+
+        Recipe from Rohan Suri (2026-12-10): pause sync, use metadata_dump to find the log
+        checkpoint ID of every kvstore that will move and delete it, start the rebalance.
+
+        Why it fails early (from source): prepareRebalance only reads chronicle metadata
+        and returns, per moved volume, `logManifestName` = that volume's checkpoint log. The
+        control plane expands the plan itself (fusiontools.SplitManifest in
+        internal/cb/fusiontools/accelerator.go, called from accelerator.splitParts) by
+        reading each checkpoint log's summary from S3. With the checkpoint log gone that
+        read fails after its retries, the split fails, and no accelerator is ever needed.
+        Any other missing log file only fails later, on the accelerator download
+        (test_delete_s3_log_file_fails_rebalance).
+
+        Pausing sync: the memcached setting fusion_sync_rate_limit=0 pauses sync; 0 means
+        paused, not unlimited (ns_server menelaus_web_mcd_settings.erl, fusion
+        fusionfs_impl.cc "Cannot sync as rate limit is 0"), and the checkpoint only moves
+        on a sync. Without the pause the next sync writes a new checkpoint and the deleted
+        file is no longer the one the plan names. ns_server sets the rate to 0 itself only
+        once its rebalance runs, which is too late for this. The original value is
+        restored in `finally`.
+
+        Every vBucket's checkpoint is deleted, not just the moved ones, because which
+        vBuckets move is only known once the control plane has prepared the plan.
+
+        Stages:
+          CK1 pause sync and wait for the checkpoints to stop moving (two identical reads)
+          CK2 delete each kvstore's checkpoint log object
+              (kv/<bucket_uuid>/kvstore-<vb>/<logID>); each must exist before and be gone
+              after
+          CK3 trigger the rebalance; for `checkpoint_no_accelerator_window` seconds no
+              accelerator may launch and the cluster may not go healthy
+          CK4 the cluster reaches a failed state within `checkpoint_failure_timeout`.
+              Healthy fails the test (a DCP fallback, or the files were not needed).
+              The deploy job retries each failed attempt (up to 144 attempts at 10 min,
+              about 24 h, internal/clusters/jobs/deploy.go setMaxAttempts), so the time
+              to the failed state is logged
+          CK5 no accelerator resources left behind
+        """
+        self._enable_fusion_feature_flags(self.tenant, self.cluster.id)
+        self._ensure_fusion_state(self.tenant, self.cluster, "enabled")
+        self._apply_fusion_config_from_params()
+        self._apply_fusion_sync_threshold()
+        s3_bucket_name, _ = self._capture_s3_log_store_baseline()
+        self.assertIsNotNone(
+            s3_bucket_name,
+            "Fusion S3 URI not available — ensure fusion is enabled and a bucket exists")
+        self._load_above_threshold()
+
+        settle = int(self.input.param("checkpoint_settle_secs", 120))
+        no_accel_window = int(self.input.param("checkpoint_no_accelerator_window", 1800))
+        failure_timeout = int(self.input.param("checkpoint_failure_timeout", 21600))
+
+        bucket = self.cluster.buckets[0]
+        info = RestConnection(self.cluster.master).get_bucket_details(
+            bucket_name=bucket.name)
+        bucket.bucket_uuid = getattr(bucket, "bucket_uuid", None) or info.get("uuid")
+        self.assertIsNotNone(
+            bucket.bucket_uuid, f"Could not resolve UUID for bucket {bucket.name}")
+        vb_map = ((info.get("vBucketServerMap") or {}).get("vBucketMap")) or []
+        num_vbuckets = len(vb_map) or int(self.input.param("num_vbuckets", 128))
+        vbuckets = list(range(num_vbuckets))
+
+        instance_ids = self.fusion_monitor.get_current_instance_ids(self.cluster)
+        self.assertTrue(instance_ids,
+                        f"No running KV instance found for cluster {self.cluster.id}")
+        node = instance_ids[0]
+
+        prior_rate = self._get_memcached_global("fusion_sync_rate_limit")
+        restore_rate = prior_rate if prior_rate not in (None, 0, "0") else 78643200
+        try:
+            with self._stage("CK1: pause sync, checkpoints stop moving"):
+                self.assertTrue(
+                    self.fusion_monitor.set_memcached_global_setting(
+                        self.cluster, "fusion_sync_rate_limit", 0),
+                    "Could not set fusion_sync_rate_limit=0 to pause sync")
+                self.sleep(settle, "Let any in-flight sync finish before reading the "
+                                   "checkpoints")
+                first = self._read_checkpoint_log_ids(bucket.bucket_uuid, vbuckets, node)
+                self.sleep(60, "Re-read the checkpoints to prove they no longer move")
+                second = self._read_checkpoint_log_ids(bucket.bucket_uuid, vbuckets, node)
+                moved = sorted(v for v in vbuckets if first.get(v) != second.get(v))
+                self.assertFalse(
+                    moved,
+                    f"Checkpoint log ID still changing with sync paused for vBuckets "
+                    f"{moved[:20]}: {[(v, first.get(v), second.get(v)) for v in moved[:5]]}")
+                checkpoints = {v: c for v, c in second.items() if c}
+                missing = sorted(set(vbuckets) - set(second))
+                self.assertFalse(
+                    missing,
+                    f"metadata_dump returned nothing for vBuckets {missing[:20]} — check "
+                    f"the tool path {self._METADATA_DUMP} and the volume ID format")
+                self.assertTrue(
+                    checkpoints,
+                    "No kvstore has a checkpoint log yet — the log store has not synced, "
+                    "so there is nothing to delete")
+                self.log.info(
+                    f"[CK1] {len(checkpoints)} of {num_vbuckets} kvstores have a checkpoint "
+                    f"log, e.g. {dict(list(checkpoints.items())[:3])}")
+
+            with self._stage("CK2: delete each kvstore's checkpoint log from S3"):
+                prefix = f"kv/{bucket.bucket_uuid}/"
+                keys_before = {o["Key"] for o in self.fusion_aws_util.s3.list_files_in_bucket(
+                    s3_bucket_name, prefix=prefix)}
+                targets = [f"{prefix}kvstore-{v}/{c}" for v, c in sorted(checkpoints.items())]
+                absent = [k for k in targets if k not in keys_before]
+                self.assertFalse(
+                    absent,
+                    f"{len(absent)} checkpoint log object(s) named by metadata_dump are not "
+                    f"in s3://{s3_bucket_name}, e.g. {absent[:5]} — the key layout "
+                    f"assumption kv/<bucket_uuid>/kvstore-<vb>/<logID> is wrong")
+                deleted = self.fusion_aws_util.s3.delete_multiple_files(
+                    s3_bucket_name, targets)
+                failed = [k for k, ok in (deleted or {}).items() if not ok]
+                self.assertFalse(failed, f"Could not delete {len(failed)} checkpoint log "
+                                         f"object(s), e.g. {failed[:5]}")
+                keys_after = {o["Key"] for o in self.fusion_aws_util.s3.list_files_in_bucket(
+                    s3_bucket_name, prefix=prefix)}
+                still_there = [k for k in targets if k in keys_after]
+                self.assertFalse(still_there,
+                                 f"Checkpoint log object(s) still present after delete: "
+                                 f"{still_there[:5]}")
+                self.log.info(f"[CK2] deleted {len(targets)} checkpoint log object(s)")
+
+            self._trigger_rebalance()
+            started = time.time()
+
+            with self._stage("CK3: no accelerator launches, cluster does not go healthy"):
+                state = None
+                failed = False
+                while time.time() - started < no_accel_window:
+                    accels = self._list_accelerator_instances_by_tag(log="CK3")
+                    self.assertFalse(
+                        accels,
+                        f"{len(accels)} accelerator(s) launched "
+                        f"{int(time.time() - started)}s after the rebalance started "
+                        f"although every checkpoint log was deleted: the manifest "
+                        f"expansion did not fail early "
+                        f"({[a.get('InstanceId') for a in accels]})")
+                    state = CapellaAPI.get_cluster_state(
+                        self.pod, self.tenant, self.cluster.id)
+                    if state and state.lower() == "healthy":
+                        self.fail(
+                            f"Rebalance completed healthy "
+                            f"{int(time.time() - started)}s after every checkpoint log was "
+                            f"deleted, without accelerators: the data moved over DCP. A "
+                            f"DCP fallback is always a human decision, so this is a "
+                            f"product bug")
+                    if self._cluster_has_failed(state):
+                        failed = True
+                        break
+                    self.log.info(f"[CK3] cluster '{state}' "
+                                  f"{int(time.time() - started)}s in, no accelerators")
+                    self.sleep(60)
+
+            with self._stage("CK4: the rebalance fails"):
+                while not failed:
+                    if time.time() - started > failure_timeout:
+                        self.fail(
+                            f"Cluster still '{state}' {failure_timeout}s after the "
+                            f"rebalance started with every checkpoint log deleted. The "
+                            f"deploy job retries up to 144 attempts (about 24 h) or until "
+                            f"the snapshot lease (8 h on qe-7) runs out; raise "
+                            f"checkpoint_failure_timeout to tell a long retry loop from a "
+                            f"hang")
+                    if self._list_accelerator_instances_by_tag(log="CK4"):
+                        self._record_issue(
+                            "CK4: accelerator launched",
+                            "an accelerator appeared after the no-accelerator window "
+                            "although every checkpoint log was deleted")
+                    self.sleep(60)
+                    state = CapellaAPI.get_cluster_state(
+                        self.pod, self.tenant, self.cluster.id)
+                    if state and state.lower() == "healthy":
+                        self.fail(
+                            f"Rebalance completed healthy after every checkpoint log was "
+                            f"deleted ({int(time.time() - started)}s): DCP fallback")
+                    failed = self._cluster_has_failed(state)
+                self.log.info(f"[CK4] cluster reached '{state}' "
+                              f"{int(time.time() - started)}s after the rebalance started")
+                self._record_how_rebalance_failed("CK4")
+
+            with self._stage("CK5: no accelerator resources left behind"):
+                deadline = time.time() + 900
+                while True:
+                    try:
+                        self._assert_no_orphan_accelerator_resources(
+                            label="after the early failure")
+                        break
+                    except AssertionError:
+                        if time.time() > deadline:
+                            raise
+                        self.sleep(30, "Waiting for accelerator teardown")
+        finally:
+            if not self.fusion_monitor.set_memcached_global_setting(
+                    self.cluster, "fusion_sync_rate_limit", restore_rate):
+                self._record_issue(
+                    "CK cleanup: sync not resumed",
+                    f"could not restore fusion_sync_rate_limit={restore_rate}; sync is "
+                    f"still paused on cluster {self.cluster.id}")
 
         self._assert_no_stage_issues()
 
