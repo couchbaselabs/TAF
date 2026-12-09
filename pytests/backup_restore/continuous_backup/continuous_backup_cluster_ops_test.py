@@ -1264,9 +1264,19 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
                         lambda node: key_log(
                             node, since, "keys in use, will drop later"),
                         timeout=90, poll_interval=10)
-                    held = self._bucket_encryption_info()
-                    self.log.info(f"encryptionAtRestInfo with uploads "
-                                  f"blocked: {held}")
+                    # dekNumber sums the nodes' heartbeats (every 5 s; a new
+                    # DEK doesn't force one), so it trails the drop by a few
+                    # seconds. Poll while uploads are still blocked.
+                    end_time = time.time() + 30
+                    while True:
+                        held = self._bucket_encryption_info()
+                        self.log.info(f"encryptionAtRestInfo with uploads "
+                                      f"blocked: {held}")
+                        if held.get("dekNumber", 0) >= 2 * len(nodes) \
+                                or time.time() > end_time:
+                            break
+                        self.sleep(3, "Waiting for every node's heartbeat "
+                                      "to report its new DEK")
                     if held.get("dekNumber", 0) < 2 * len(nodes):
                         self.fail(f"Old bucket DEKs were dropped while backup "
                                   f"files still used them (MB-74976): "
