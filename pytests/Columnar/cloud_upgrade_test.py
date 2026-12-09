@@ -14,6 +14,7 @@ import gc
 
 from cb_server_rest_util.cluster_nodes.cluster_nodes_api import ClusterRestAPI
 from Columnar.columnar_base import ColumnarBaseTest
+from TestInput import TestInputSingleton
 from datetime import datetime, timedelta
 
 # Kafka related imports
@@ -29,15 +30,54 @@ from sirius_client_framework.sirius_constants import SiriusCodes
 class ColumnarCloudUpgrade(ColumnarBaseTest):
 
     def setUp(self):
+        # ColumnarBaseTest deploys the instance on the ini's
+        # capella.columnar_image. Let the columnar_image test param (set per
+        # upgrade path in the suite config) override it, so the instance is
+        # deployed on the image we are going to upgrade from.
+        capella_input = TestInputSingleton.input.capella
+        columnar_image = TestInputSingleton.input.param("columnar_image", None)
+        if columnar_image:
+            if not capella_input.get("override_key"):
+                self.fail(
+                    "columnar_image is set but override_key is empty, so the "
+                    "image override would be dropped and the latest build "
+                    "deployed. Provide override_key to the job.")
+            capella_input["columnar_image"] = columnar_image
+        if TestInputSingleton.input.param("upgrade_only", False):
+            # The upgrade needs only the Columnar instance. The conf sets
+            # num_clusters=1 (for the remote cluster of the full flow), which
+            # would also deploy a provisioned operational cluster.
+            TestInputSingleton.input.test_params["num_clusters"] = "0"
         super(ColumnarCloudUpgrade, self).setUp()
 
         # Since all the test cases are being run on 1 cluster only
         self.columnar_cluster = self.tenant.columnar_instances[0]
-        self.remote_cluster = self.tenant.clusters[0]
 
         # Initial number of docs to be loaded in external DB collections,
         # remote collections and standalone collections.
         self.initial_doc_count = self.input.param("initial_doc_count", 100)
+
+        # self.columnar_image is the image the instance was deployed on;
+        # post_upgrade_image is the image it will be upgraded to.
+        self.post_upgrade_image = self.input.param("post_upgrade_image")
+
+        columnar_provider = self.input.param("columnar_provider", "aws")
+        self.provider = {
+            "aws": "hostedAWS",
+            "gcp": "hostedGCP",
+            "azure": "hostedAzure"
+        }.get(columnar_provider, "hostedAWS")
+
+        # When True, test_end_to_end_upgrade only performs the cluster
+        # upgrade. Mongo, Kafka and doc loader setup/cleanup is skipped,
+        # so their params are not needed.
+        self.upgrade_only = self.input.param("upgrade_only", False)
+        if self.upgrade_only:
+            self.log_setup_status(self.__class__.__name__, "Finished",
+                                  stage=self.setUp.__name__)
+            return
+
+        self.remote_cluster = self.tenant.clusters[0]
 
         # Initialize sirius doc loader utils
         self.mongo_util = MongoUtil(
@@ -146,14 +186,6 @@ class ColumnarCloudUpgrade(ColumnarBaseTest):
         if not self.columnar_spec_name:
             self.columnar_spec_name = "full_template"
 
-        self.upgrade_version = self.input.param("upgrade_version")
-
-        columnar_provider = self.input.param("columnar_provider", "aws")
-        self.provider = {
-            "aws": "hostedAWS",
-            "gcp": "hostedGCP",
-            "azure": "hostedAzure"
-        }.get(columnar_provider, "hostedAWS")
 
         self.log_setup_status(self.__class__.__name__, "Finished",
                               stage=self.setUp.__name__)
@@ -161,6 +193,12 @@ class ColumnarCloudUpgrade(ColumnarBaseTest):
     def tearDown(self):
         self.log_setup_status(self.__class__.__name__, "Started",
                               stage=self.tearDown.__name__)
+        if self.upgrade_only:
+            super(ColumnarCloudUpgrade, self).tearDown()
+            self.log_setup_status(self.__class__.__name__, "Finished",
+                                  stage="Teardown")
+            return
+
         delete_msk_dlq_topic = self.msk_util.kafka_cluster_util.delete_topic_by_topic_prefix(
                 self.kafka_topic_prefix)
 
@@ -474,14 +512,104 @@ class ColumnarCloudUpgrade(ColumnarBaseTest):
 
     def get_expected_version_post_upgrade(self, image_name):
         version_match = re.match(
-            r"^enterprise-analytics-(\d+)[.-](\d+)[.-](\d+)-v?(\d+)[.-]",
+            r"^(enterprise-analytics|operational-insights)-"
+            r"(\d+)[.-](\d+)[.-](\d+)-v?(\d+)[.-]",
             image_name)
         if not version_match:
             self.fail(f"Unable to parse expected version from upgrade "
                       f"image name - {image_name}")
 
-        major, minor, patch, build = version_match.groups()
-        return f"{major}.{minor}.{patch}-{build}-enterprise-analytics"
+        product, major, minor, patch, build = version_match.groups()
+        # Nodes report operational-insights builds with an underscore
+        # (e.g. 3.0.2-1341-operational_insights), enterprise-analytics with
+        # a hyphen.
+        product = product.replace("operational-insights",
+                                  "operational_insights")
+        return f"{major}.{minor}.{patch}-{build}-{product}"
+
+    def upgrade_cluster(self, run_parallel_queries=True):
+        """
+        Schedules the columnar cluster upgrade, waits for the maintenance
+        job to finish, and validates the instance is healthy and all nodes
+        are on the expected version.
+        """
+        self.log.info("Scheduling columnar cluster upgrades")
+        upgrade_start_time = datetime.utcnow() + timedelta(minutes=1)
+        queue_time = upgrade_start_time + timedelta(minutes=2)
+        upgrade_end_time = upgrade_start_time + timedelta(hours=2)
+        resp = self.capellaAPI.schedule_cluster_upgrade(
+            current_images=[self.columnar_image],
+            new_image=self.post_upgrade_image,
+            start_datetime=upgrade_start_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            end_datetime=upgrade_end_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            queue_datetime=queue_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            provider=self.provider,
+            cluster_ids=[self.columnar_cluster.cluster_id])
+        if resp.status_code == 202:
+            ungrade_info = resp.json()
+        else:
+            self.fail(f"Failed to schedule columnar upgrade. Error - "
+                      f"{resp.content}")
+
+        self.log.info("Waiting for columnar cluster upgrades to finish")
+
+        # add actions here to trigger the issue: https://jira.issues.couchbase.com/browse/MB-64676
+        # running DMLS, DDLS and queries on the instance
+        jobs = Queue()
+        maintenance_job = Queue()
+        maintenance_result = []
+        results = []
+        if run_parallel_queries:
+            jobs.put((self.run_queries_on_datasets, {"timeout": 1200}))
+
+        maintenance_job.put((self.columnar_utils.wait_for_maintenance_job_to_complete,
+                  {"pod": self.pod, "tenant": self.tenant, "project_id": self.tenant.project_id,
+                   "instance": self.columnar_cluster, "maintenance_job_id": ungrade_info["id"], "timeout": 7200}))
+
+        if run_parallel_queries:
+            self.cbas_util.run_jobs_in_parallel(jobs, results, 1, True)
+        self.cbas_util.run_jobs_in_parallel(maintenance_job, maintenance_result, 1, True)
+        if run_parallel_queries:
+            while not jobs.empty() or len(results) != 1:
+                if not all(results):
+                    self.log.error("Operations failed during upgrade")
+
+        while not maintenance_job.empty() or len(maintenance_result) != 1:
+            pass
+
+        if not all(maintenance_result):
+            self.fail("Upgrade failed")
+
+        if not self.columnar_utils.wait_for_instance_to_be_healthy(
+                pod=self.pod, tenant=self.tenant,
+                instance=self.columnar_cluster):
+            self.fail("Cluster is not healthy after upgrade")
+
+        self.columnar_utils.update_columnar_instance_obj(
+            self.pod, self.tenant, self.columnar_cluster)
+
+        self.log.info("Validating server version post upgrade")
+        rest = ClusterRestAPI(self.columnar_cluster.master)
+        status, content = rest.cluster_details()
+        if not status:
+            self.fail(
+                "Error while fetching pools/default using connection string")
+
+        node_versions = set()
+        for node_info in content["nodes"]:
+            node_versions.add(node_info["version"])
+
+        if len(node_versions) > 1:
+            self.fail(f"Post upgrade cluster has nodes with different "
+                      f"versions - {node_versions}")
+        else:
+            expected_version_post_upgrade = (
+                self.get_expected_version_post_upgrade(self.post_upgrade_image))
+            actual_version_post_upgrade = node_versions.pop()
+            if actual_version_post_upgrade != expected_version_post_upgrade:
+                self.fail(f"Incorrect Server version post upgrade. Expected "
+                          f"version {expected_version_post_upgrade}, "
+                          f"Actual version {actual_version_post_upgrade}")
 
     def test_end_to_end_upgrade(self):
         """
@@ -505,7 +633,15 @@ class ColumnarCloudUpgrade(ColumnarBaseTest):
         17. Turn off the cluster - Done
         18. Turn on the cluster - Done
         19. Validate all entities and data is present. - Done
+
+        Pass upgrade_only=True to only perform the cluster upgrade and
+        skip everything else.
         """
+        if self.upgrade_only:
+            self.log.info("upgrade_only=True, performing only cluster upgrade")
+            self.upgrade_cluster(run_parallel_queries=False)
+            return
+
         self.setup_infra_for_mongo()
 
         self.setup_infra_for_remote_cluster()
@@ -645,80 +781,7 @@ class ColumnarCloudUpgrade(ColumnarBaseTest):
                 instance=self.columnar_cluster):
             self.fail("Scaling operation before upgrade failed")
 
-        self.log.info("Scheduling columnar cluster upgrades")
-        upgrade_start_time = datetime.utcnow() + timedelta(minutes=1)
-        queue_time = upgrade_start_time + timedelta(minutes=2)
-        upgrade_end_time = upgrade_start_time + timedelta(hours=2)
-        resp = self.capellaAPI.schedule_cluster_upgrade(
-            current_images=[self.columnar_image],
-            new_image=self.upgrade_version,
-            start_datetime=upgrade_start_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            end_datetime=upgrade_end_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            queue_datetime=queue_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            provider=self.provider,
-            cluster_ids=[self.columnar_cluster.cluster_id])
-        if resp.status_code == 202:
-            ungrade_info = resp.json()
-        else:
-            self.fail(f"Failed to schedule columnar upgrade. Error - "
-                      f"{resp.content}")
-
-        self.log.info("Waiting for columnar cluster upgrades to finish")
-
-        # add actions here to trigger the issue: https://jira.issues.couchbase.com/browse/MB-64676
-        # running DMLS, DDLS and queries on the instance
-        jobs = Queue()
-        maintenance_job = Queue()
-        maintenance_result = []
-        results = []
-        jobs.put((self.run_queries_on_datasets, {"timeout": 1200}))
-
-        maintenance_job.put((self.columnar_utils.wait_for_maintenance_job_to_complete,
-                  {"pod": self.pod, "tenant": self.tenant, "project_id": self.tenant.project_id,
-                   "instance": self.columnar_cluster, "maintenance_job_id": ungrade_info["id"], "timeout": 7200}))
-
-        self.cbas_util.run_jobs_in_parallel(jobs, results, 1, True)
-        self.cbas_util.run_jobs_in_parallel(maintenance_job, maintenance_result, 1, True)
-        while not jobs.empty() or len(results) != 1:
-            if not all(results):
-                self.log.error("Operations failed during upgrade")
-
-        while not maintenance_job.empty() or len(maintenance_result) != 1:
-            pass
-
-        if not all(maintenance_result):
-            self.fail("Upgrade failed")
-
-        if not self.columnar_utils.wait_for_instance_to_be_healthy(
-                pod=self.pod, tenant=self.tenant,
-                instance=self.columnar_cluster):
-            self.fail("Cluster is not healthy after upgrade")
-
-        self.columnar_utils.update_columnar_instance_obj(
-            self.pod, self.tenant, self.columnar_cluster)
-
-        self.log.info("Validating server version post upgrade")
-        rest = ClusterRestAPI(self.columnar_cluster.master)
-        status, content = rest.cluster_details()
-        if not status:
-            self.fail(
-                "Error while fetching pools/default using connection string")
-
-        node_versions = set()
-        for node_info in content["nodes"]:
-            node_versions.add(node_info["version"])
-
-        if len(node_versions) > 1:
-            self.fail(f"Post upgrade cluster has nodes with different "
-                      f"versions - {node_versions}")
-        else:
-            expected_version_post_upgrade = (
-                self.get_expected_version_post_upgrade(self.upgrade_version))
-            actual_version_post_upgrade = node_versions.pop()
-            if actual_version_post_upgrade != expected_version_post_upgrade:
-                self.fail(f"Incorrect Server version post upgrade. Expected "
-                          f"version {expected_version_post_upgrade}, "
-                          f"Actual version {actual_version_post_upgrade}")
+        self.upgrade_cluster(run_parallel_queries=True)
 
         status, error = self.cbas_util.perform_metadata_validation_for_all_entities(
             self.columnar_cluster, cbas_entities_before_upgrade)

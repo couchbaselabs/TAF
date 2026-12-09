@@ -139,8 +139,8 @@ class OnOff(ColumnarBaseTest):
         self.mongo_util = MongoUtil(
             task_manager=self.task_manager,
             hostname=self.input.param("mongo_hostname"),
-            username=self.input.param("mongo_username"),
-            password=self.input.param("mongo_password")
+            username=self.input.param("mongo_user", "Administrator"),
+            password=self.input.param("mongo_password", "password")
         )
 
         # Initialize variables for Kafka
@@ -968,8 +968,8 @@ class OnOff(ColumnarBaseTest):
         self.mongo_util = MongoUtil(
             task_manager=self.task_manager,
             hostname=self.input.param("mongo_hostname"),
-            username=self.input.param("mongo_username"),
-            password=self.input.param("mongo_password")
+            username=self.input.param("mongo_user", "Administrator"),
+            password=self.input.param("mongo_password", "password")
         )
 
         # Initialize variables for Kafka
