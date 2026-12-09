@@ -89,6 +89,8 @@ class DeltaLakeUtils:
             .set("spark.hadoop.fs.s3a.session.token", aws_session_token if aws_session_token else "")
             .set("spark.sql.shuffle.partitions", str(self.sql_partitions))
             .set("spark.databricks.delta.retentionDurationCheck.enabled", "false")
+            # Default is 50 partitions for log replay; far too many for local[2]
+            .set("spark.databricks.delta.snapshotPartitions", str(self.cores_to_use))
             .setMaster(f"local[{self.cores_to_use}]")
         )
 
@@ -115,6 +117,8 @@ class DeltaLakeUtils:
             .set("spark.hadoop.google.cloud.auth.service.account.enable", "true")
             .set("spark.sql.shuffle.partitions", str(self.sql_partitions))
             .set("spark.databricks.delta.retentionDurationCheck.enabled", "false")
+            # Default is 50 partitions for log replay; far too many for local[2]
+            .set("spark.databricks.delta.snapshotPartitions", str(self.cores_to_use))
             .set("spark.driver.extraJavaOptions", "-Djava.net.preferIPv4Stack=true")
             .set("spark.executor.extraJavaOptions", "-Djava.net.preferIPv4Stack=true")
             .set("spark.jars.excludes", "org.apache.httpcomponents:httpcore")

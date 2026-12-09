@@ -4,6 +4,7 @@ Created on 8-November-2024
 @author: umang.agrawal
 """
 
+import atexit
 import concurrent.futures
 import json
 import os
@@ -21,15 +22,27 @@ from gcs import GCS
 
 gcs_certificate = os.getenv('gcp_access_file')
 
+
 class DeltaLakeDatasets(ColumnarBaseTest):
+    # use_custom_spark_cache() overrides HOME, so resolve the original HOME
+    # only once, otherwise the cache dir nests deeper on every test.
+    _original_home = None
+    _spark_cache_cleaned = False
 
     def use_custom_spark_cache(self, clean=False):
-        self.base_dir = Path(os.getenv("HOME", tempfile.gettempdir())) / "taf-spark-cache"
+        if DeltaLakeDatasets._original_home is None:
+            DeltaLakeDatasets._original_home = os.getenv(
+                "HOME", tempfile.gettempdir())
+        self.base_dir = Path(
+            DeltaLakeDatasets._original_home) / "taf-spark-cache"
         ivy_dir = self.base_dir / ".ivy2"
         ivy_cache_dir = ivy_dir / "cache"
 
-        if clean:
+        # Clean only once per process: the Spark session is reused across
+        # tests and its jars live in base_dir.
+        if clean and not DeltaLakeDatasets._spark_cache_cleaned:
             shutil.rmtree(self.base_dir, ignore_errors=True)
+            DeltaLakeDatasets._spark_cache_cleaned = True
 
         for path in (ivy_cache_dir, ivy_dir / "jars", self.base_dir / ".m2" / "repository"):
             path.mkdir(parents=True, exist_ok=True)
@@ -46,7 +59,6 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         })
 
         self.log.info(f"Using custom Spark cache directory: {self.base_dir}")
-
 
     def setUp(self):
         super(DeltaLakeDatasets, self).setUp()
@@ -76,12 +88,15 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         # Create delta lake util object and initialise spark session which
         # will be used to perform operation on Delta Lake table.
         if self.link_type == "gcs":
-            self.delta_lake_util = DeltaLakeUtils("gcs",{"gcs_service_account_path": gcs_certificate})
+            self.delta_lake_util = DeltaLakeUtils(
+                "gcs", {"gcs_service_account_path": gcs_certificate})
         elif self.link_type == "s3":
             self.delta_lake_util = DeltaLakeUtils("s3", {"aws_access_key": self.aws_access_key,
-                                                         "aws_secret_key":self.aws_secret_key,
-                                                         "aws_session_token":self.aws_session_token,
-                                                         "region":self.aws_region})
+                                                         "aws_secret_key": self.aws_secret_key,
+                                                         "aws_session_token": self.aws_session_token,
+                                                         "region": self.aws_region})
+            # Spark session is reused across tests; stop it at process exit.
+            atexit.register(self.delta_lake_util.close_spark_session)
 
         self.log_setup_status(self.__class__.__name__, "Finished",
                               stage=self.setUp.__name__)
@@ -89,13 +104,33 @@ class DeltaLakeDatasets(ColumnarBaseTest):
     def tearDown(self):
         self.log_setup_status(self.__class__.__name__, "Started",
                               stage=self.tearDown.__name__)
-        for bucket in self.delta_table_info:
+        for bucket in getattr(self, "delta_table_info", {}):
             self.blob_object.delete_bucket(bucket)
 
         super(DeltaLakeDatasets, self).tearDown()
-        shutil.rmtree(self.base_dir)
         self.log_setup_status(self.__class__.__name__, "Finished",
                               stage="Teardown")
+
+    def write_docs_to_delta_table(
+            self, blob_bucket_name, delta_table_path, num_docs, doc_size=1024,
+            batch_size=10000, **doc_kwargs):
+        """
+        Generate num_docs docs and append them to the delta table. Every
+        write is a separate Spark job + Delta commit to object storage, so
+        use few, large batches (default: all docs in a single write).
+        """
+        doc_kwargs.setdefault("include_reviews_field", False)
+        for start in range(0, num_docs, batch_size):
+            batch = min(batch_size, num_docs - start)
+            data_to_write = [
+                self.cbas_util.generate_docs(
+                    document_size=doc_size, **doc_kwargs)
+                for _ in range(batch)]
+            if not self.delta_lake_util.write_data_into_table(
+                    data=data_to_write, bucket_name=blob_bucket_name,
+                    delta_table_path=delta_table_path):
+                self.fail(f"Failed to write data into delta table "
+                          f"{blob_bucket_name}/{delta_table_path}")
 
     def setup_delta_lake_infra(
             self, num_blob_bucket=1, num_delta_tables_per_bucket=1,
@@ -107,7 +142,8 @@ class DeltaLakeDatasets(ColumnarBaseTest):
                 int(time.time()))
             for j in range(5):
                 try:
-                    self.log.info(f"Creating {self.link_type} bucket {blob_bucket_name}")
+                    self.log.info(
+                        f"Creating {self.link_type} bucket {blob_bucket_name}")
                     if self.link_type == "gcs":
                         if self.blob_object.create_bucket(
                                 blob_bucket_name):
@@ -122,40 +158,21 @@ class DeltaLakeDatasets(ColumnarBaseTest):
                     self.log.error(
                         "Creating {0} bucket - {1} in region {2}. "
                         "Failed.".format(self.link_type,
-                            blob_bucket_name, self.aws_region))
+                                         blob_bucket_name, self.aws_region))
                     self.log.error(str(e))
-            # If load_data is False, this will just create dummy entries in 
-            # the self.delta_table_info dict, actual table will be created when 
+            # If load_data is False, this will just create dummy entries in
+            # the self.delta_table_info dict, actual table will be created when
             # we write data.
             for k in range(0, num_delta_tables_per_bucket):
                 delta_table_name = f"delta_table_{k}/"
-                self.delta_table_info[blob_bucket_name].append(delta_table_name)
+                self.delta_table_info[blob_bucket_name].append(
+                    delta_table_name)
                 if load_data:
-                    # Write in batches of 1000 docs for faster execution and
-                    # to prevent overloading memory.
-                    start = 0
-                    end = 1000
-                    while end <= num_docs:
-                        data_to_write = list()
-                        for l in range(start, end):
-                            data_to_write.append(self.cbas_util.generate_docs(
-                                document_size=doc_size,
-                                include_reviews_field=False,
-                                include_date_time_fields=include_date_time_fields,
-                                include_decimal_field=include_decimal
-                            ))
-                        self.delta_lake_util.write_data_into_table(
-                            data=data_to_write,
-                            bucket_name=blob_bucket_name,
-                            delta_table_path=delta_table_name)
-                        start = end
-                        doc_remaining = num_docs - end
-                        if doc_remaining > 1000:
-                            end += 1000
-                        elif 0 < doc_remaining < 1000:
-                            end += doc_remaining
-                        else:
-                            break
+                    self.write_docs_to_delta_table(
+                        blob_bucket_name, delta_table_name, num_docs,
+                        doc_size,
+                        include_date_time_fields=include_date_time_fields,
+                        include_decimal_field=include_decimal)
 
     def perform_CRUD_on_data_in_delta_table(
             self, blob_bucket_name, delta_table_path, num_docs_to_create=0,
@@ -175,27 +192,9 @@ class DeltaLakeDatasets(ColumnarBaseTest):
                 update_condition=update_condition)
 
         if num_docs_to_create:
-            # Write in batches of 1000 docs for faster execution and
-            # to prevent overloading memory.
-            start = 0
-            end = 1000
-            while end <= num_docs_to_create:
-                data_to_write = list()
-                for l in range(start, end):
-                    data_to_write.append(self.cbas_util.generate_docs(
-                        document_size=doc_size,
-                        include_reviews_field=False))
-                self.delta_lake_util.write_data_into_table(
-                    data=data_to_write, bucket_name=blob_bucket_name,
-                    delta_table_path=delta_table_path)
-                start = end
-                doc_remaining = num_docs_to_create - end
-                if doc_remaining > 1000:
-                    end += 1000
-                elif 0 < doc_remaining < 1000:
-                    end += doc_remaining
-                else:
-                    break
+            self.write_docs_to_delta_table(
+                blob_bucket_name, delta_table_path, num_docs_to_create,
+                doc_size)
 
     def test_create_query_drop_external_datasets_on_delta_lake_table(self):
         self.setup_delta_lake_infra(
@@ -209,7 +208,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         )
         # Update columnar spec based on conf file params
         dataset_properties = deepcopy(self.columnar_spec["external_dataset"][
-                                          "external_dataset_properties"][0])
+            "external_dataset_properties"][0])
         self.columnar_spec["external_dataset"][
             "external_dataset_properties"] = list()
         for blob_bucket in self.delta_table_info:
@@ -228,7 +227,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         for dataset in datasets:
             status, _, errors, results, _, _ = self.cbas_util.execute_statement_on_cbas_util(
                 self.cluster, f"select value ds from {dataset.full_name} as "
-                              f"ds")
+                f"ds")
             if status != "success":
                 self.fail(f"Unable to query dataset {dataset.full_name}. "
                           f"Error - {errors}")
@@ -256,7 +255,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         )
         # Update columnar spec based on conf file params
         dataset_properties = deepcopy(self.columnar_spec["external_dataset"][
-                                          "external_dataset_properties"][0])
+            "external_dataset_properties"][0])
         self.columnar_spec["external_dataset"][
             "external_dataset_properties"] = list()
         for blob_bucket in self.delta_table_info:
@@ -275,7 +274,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         for dataset in datasets:
             status, _, errors, results, _, _ = self.cbas_util.execute_statement_on_cbas_util(
                 self.cluster, f"select value ds from {dataset.full_name} as "
-                              f"ds")
+                f"ds")
             if status != "success":
                 self.fail(f"Unable to query dataset {dataset.full_name}. "
                           f"Error - {errors}")
@@ -307,8 +306,10 @@ class DeltaLakeDatasets(ColumnarBaseTest):
                     self.perform_CRUD_on_data_in_delta_table,
                     dataset.dataset_properties["external_container_name"],
                     dataset.dataset_properties["path_on_external_container"],
-                    self.input.param("num_docs", 1000), "free_parking = false",
-                    "free_parking = true", {"price": "price + 10"}
+                    num_docs_to_create=self.input.param("num_docs", 1000),
+                    delete_condition="free_parking = false",
+                    update_condition="free_parking = true",
+                    updated_values={"price": "price + 10"}
                 )
 
                 # Collect results
@@ -343,7 +344,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         )
         # Update columnar spec based on conf file params
         dataset_properties = deepcopy(self.columnar_spec["external_dataset"][
-                                          "external_dataset_properties"][0])
+            "external_dataset_properties"][0])
         self.columnar_spec["external_dataset"][
             "external_dataset_properties"] = list()
         for blob_bucket in self.delta_table_info:
@@ -362,7 +363,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         for dataset in datasets:
             status, _, errors, results, _, _ = self.cbas_util.execute_statement_on_cbas_util(
                 self.cluster, f"select value ds from {dataset.full_name} as "
-                              f"ds")
+                f"ds")
             if status != "success":
                 self.fail(f"Unable to query dataset {dataset.full_name}. "
                           f"Error - {errors}")
@@ -393,7 +394,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
             )
             status, _, errors, results, _, _ = self.cbas_util.execute_statement_on_cbas_util(
                 self.cluster, f"select value ds from {dataset.full_name} as "
-                              f"ds")
+                f"ds")
             if status != "success":
                 self.fail(f"Unable to query dataset {dataset.full_name}. "
                           f"Error - {errors}")
@@ -421,7 +422,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         )
         # Update columnar spec based on conf file params
         dataset_properties = deepcopy(self.columnar_spec["external_dataset"][
-                                          "external_dataset_properties"][0])
+            "external_dataset_properties"][0])
         self.columnar_spec["external_dataset"][
             "external_dataset_properties"] = list()
         for blob_bucket in self.delta_table_info:
@@ -440,7 +441,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         for dataset in datasets:
             status, _, errors, results, _, _ = self.cbas_util.execute_statement_on_cbas_util(
                 self.cluster, f"select value ds from {dataset.full_name} as "
-                              f"ds")
+                f"ds")
             if status != "success":
                 self.fail(f"Unable to query dataset {dataset.full_name}. "
                           f"Error - {errors}")
@@ -471,7 +472,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
             )
             status, _, errors, results, _, _ = self.cbas_util.execute_statement_on_cbas_util(
                 self.cluster, f"select value ds from {dataset.full_name} as "
-                              f"ds")
+                f"ds")
             if status != "success":
                 self.fail(f"Unable to query dataset {dataset.full_name}. "
                           f"Error - {errors}")
@@ -501,7 +502,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
 
             status, _, errors, results, _, _ = self.cbas_util.execute_statement_on_cbas_util(
                 self.cluster, f"select value ds from {dataset.full_name} as "
-                              f"ds")
+                f"ds")
             if status != "success":
                 self.fail(f"Unable to query dataset {dataset.full_name}. "
                           f"Error - {errors}")
@@ -529,7 +530,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         )
         # Update columnar spec based on conf file params
         dataset_properties = deepcopy(self.columnar_spec["external_dataset"][
-                                          "external_dataset_properties"][0])
+            "external_dataset_properties"][0])
         self.columnar_spec["external_dataset"][
             "external_dataset_properties"] = list()
         for blob_bucket in self.delta_table_info:
@@ -554,7 +555,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
 
             status, _, errors, results, _, _ = self.cbas_util.execute_statement_on_cbas_util(
                 self.cluster, f"select value ds from {dataset.full_name} as "
-                              f"ds")
+                f"ds")
             if status != "success":
                 self.fail(f"Unable to query dataset {dataset.full_name}. "
                           f"Error - {errors}")
@@ -583,7 +584,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         )
         # Update columnar spec based on conf file params
         dataset_properties = deepcopy(self.columnar_spec["external_dataset"][
-                                          "external_dataset_properties"][0])
+            "external_dataset_properties"][0])
         self.columnar_spec["external_dataset"][
             "external_dataset_properties"] = list()
         for blob_bucket in self.delta_table_info:
@@ -602,7 +603,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         for dataset in datasets:
             status, _, errors, results, _, _ = self.cbas_util.execute_statement_on_cbas_util(
                 self.cluster, f"select value ds from {dataset.full_name} as "
-                              f"ds")
+                f"ds")
             if status != "success":
                 self.fail(f"Unable to query dataset {dataset.full_name}. "
                           f"Error - {errors}")
@@ -668,7 +669,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         )
         # Update columnar spec based on conf file params
         dataset_properties = deepcopy(self.columnar_spec["external_dataset"][
-                                          "external_dataset_properties"][0])
+            "external_dataset_properties"][0])
         self.columnar_spec["external_dataset"][
             "external_dataset_properties"] = list()
         for blob_bucket in self.delta_table_info:
@@ -687,7 +688,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         for dataset in datasets:
             status, _, errors, results, _, _ = self.cbas_util.execute_statement_on_cbas_util(
                 self.cluster, f"select value ds from {dataset.full_name} as "
-                              f"ds")
+                f"ds")
             if status != "success":
                 self.fail(f"Unable to query dataset {dataset.full_name}. "
                           f"Error - {errors}")
@@ -726,12 +727,15 @@ class DeltaLakeDatasets(ColumnarBaseTest):
             # The test validates that the query either succeeds (if it completes before deletion)
             # or fails appropriately (if the table gets deleted during query execution)
             if query_result[0] == "success":
-                self.log.info(f"Query completed successfully before table deletion for dataset {dataset.full_name}")
+                self.log.info(
+                    f"Query completed successfully before table deletion for dataset {dataset.full_name}")
                 # Verify that we got some results
                 if not query_result[3]:
-                    self.fail(f"Query returned no results for dataset {dataset.full_name}")
+                    self.fail(
+                        f"Query returned no results for dataset {dataset.full_name}")
             else:
-                self.log.info(f"Query failed as expected when table was deleted during execution for dataset {dataset.full_name}")
+                self.log.info(
+                    f"Query failed as expected when table was deleted during execution for dataset {dataset.full_name}")
                 # Verify that the error is related to the table not being found
                 error_str = str(query_result[2])
                 expected_error_patterns = [
@@ -739,13 +743,14 @@ class DeltaLakeDatasets(ColumnarBaseTest):
                     "KernelEngineException"
                 ]
                 if not any(pattern in error_str for pattern in expected_error_patterns):
-                    self.fail(f"Unexpected error when table was deleted: {query_result[2]}")
+                    self.fail(
+                        f"Unexpected error when table was deleted: {query_result[2]}")
 
     def test_error_condition_for_with_flags(self):
         self.setup_delta_lake_infra()
         # Update columnar spec based on conf file params
         dataset_properties = deepcopy(self.columnar_spec["external_dataset"][
-                                          "external_dataset_properties"][0])
+            "external_dataset_properties"][0])
         self.columnar_spec["external_dataset"][
             "external_dataset_properties"] = list()
         for blob_bucket in self.delta_table_info:
@@ -853,11 +858,12 @@ class DeltaLakeDatasets(ColumnarBaseTest):
                 if status == "fatal":
                     if testcase["expected_error"] not in errors[0]["msg"]:
                         self.fail(
-                        f"Expected Error - {testcase['expected_error']}, "
-                        f"Actual Error - {errors[0]['msg']}")
+                            f"Expected Error - {testcase['expected_error']}, "
+                            f"Actual Error - {errors[0]['msg']}")
             if testcase.get("delta_table_missing", False):
-                 dataset_properties['path_on_external_container'] = delta_table_name
-            self.log.info(f"Scenario completed successfully - {testcase['description']}")
+                dataset_properties['path_on_external_container'] = delta_table_name
+            self.log.info(
+                f"Scenario completed successfully - {testcase['description']}")
 
     def test_decimal_to_double_flag(self):
         decimal_to_double = self.input.param("decimal_to_double", True)
@@ -873,7 +879,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         )
         # Update columnar spec based on conf file params
         dataset_properties = deepcopy(self.columnar_spec["external_dataset"][
-                                          "external_dataset_properties"][0])
+            "external_dataset_properties"][0])
         self.columnar_spec["external_dataset"][
             "external_dataset_properties"] = list()
         for blob_bucket in self.delta_table_info:
@@ -896,12 +902,13 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         for dataset in datasets:
             status, _, errors, results, _, _ = self.cbas_util.execute_statement_on_cbas_util(
                 self.cluster, f"select value ds from {dataset.full_name} as "
-                              f"ds")
+                f"ds")
             if status == "success":
                 data_in_delta_table = self.delta_lake_util.read_data_from_table(
                     dataset.dataset_properties["external_container_name"],
                     dataset.dataset_properties["path_on_external_container"])
-                diff = DeepDiff(results, data_in_delta_table, ignore_order=True)
+                diff = DeepDiff(results, data_in_delta_table,
+                                ignore_order=True)
                 if diff:
                     self.fail(
                         f"Data mismatch between Delta lake table "
@@ -931,7 +938,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         )
         # Update columnar spec based on conf file params
         dataset_properties = deepcopy(self.columnar_spec["external_dataset"][
-                                          "external_dataset_properties"][0])
+            "external_dataset_properties"][0])
         self.columnar_spec["external_dataset"][
             "external_dataset_properties"] = list()
         for blob_bucket in self.delta_table_info:
@@ -984,7 +991,7 @@ class DeltaLakeDatasets(ColumnarBaseTest):
         )
         # Update columnar spec based on conf file params
         dataset_properties = deepcopy(self.columnar_spec["external_dataset"][
-                                          "external_dataset_properties"][0])
+            "external_dataset_properties"][0])
         self.columnar_spec["external_dataset"][
             "external_dataset_properties"] = list()
         for blob_bucket in self.delta_table_info:
