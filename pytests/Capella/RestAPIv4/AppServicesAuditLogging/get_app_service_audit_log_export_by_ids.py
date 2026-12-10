@@ -17,7 +17,11 @@ class GetAuditLogExports(GetAppService):
             "start": self.get_utc_datetime(-60),
             "end": self.get_utc_datetime(-20),
             "id": "to be changed after creation",
-            "download_id": None,  
+            "download_id": None,
+            # Returned by the API (null until the export completes);
+            # validate_api_response fails on any response key missing here.
+            "export_expires": None,
+            "download_expires": None,
             "status": None,
             "appServiceId": self.app_service_id,
             "tenantId": self.organisation_id,
