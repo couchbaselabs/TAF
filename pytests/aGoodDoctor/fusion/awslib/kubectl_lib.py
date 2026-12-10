@@ -462,6 +462,46 @@ class KubectlLib:
             return None
         return token or None
 
+    def get_pod_logs(self, pod_name: str, since: str = None, context: str = None,
+                     namespace: str = None, timeout: int = None) -> str:
+        """
+        Run `kubectl logs <pod_name>` and return the raw output.
+
+        :param since: relative window, e.g. "15m" (optional)
+        :return: the log text, or "" on failure
+        """
+        cmd = ["kubectl", "logs", pod_name]
+        if since:
+            cmd += [f"--since={since}"]
+        if context:
+            cmd += ["--context", context]
+        if namespace:
+            cmd += ["-n", namespace]
+        success, stdout, _ = self._run(cmd, timeout=timeout)
+        return stdout if success else ""
+
+    def delete_pod(self, pod_name: str, force: bool = False, context: str = None,
+                   namespace: str = None) -> bool:
+        """
+        Run `kubectl delete pod <pod_name>`.
+
+        :param force: kill the containers immediately (--grace-period=0
+                      --force) instead of a graceful shutdown, so the process
+                      gets no chance to finish its in-flight work
+        :return: True on success, False otherwise
+        """
+        cmd = ["kubectl", "delete", "pod", pod_name, "--wait=false"]
+        if force:
+            cmd += ["--grace-period=0", "--force"]
+        if context:
+            cmd += ["--context", context]
+        if namespace:
+            cmd += ["-n", namespace]
+        success, _, stderr = self._run(cmd)
+        if not success:
+            self.last_error = stderr.strip()
+        return success
+
     def start_port_forward(self, pod_name: str, local_port: int, remote_port: int,
                             context: str = None, namespace: str = None,
                             ready_timeout: int = None) -> Optional[subprocess.Popen]:

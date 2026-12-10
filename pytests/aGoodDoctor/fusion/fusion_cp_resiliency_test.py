@@ -315,6 +315,8 @@ done, not that phase 6 (transfer to a KV node) has happened yet.
 """
 
 import datetime
+import json
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -326,6 +328,8 @@ from cb_server_rest_util.fusion.fusion_api import FusionRestAPI
 from membase.api.rest_client import RestConnection
 
 from .fusion_accelerator_lifecycle_test import FusionAcceleratorLifecycleTest
+from .fusion_aws_util import FUSION_ASSUME_ROLE_NAME
+from .kubectl_cp_db_util import KubectlCPDBUtil
 
 
 class FusionCPResiliencyTest(FusionAcceleratorLifecycleTest):
@@ -746,6 +750,77 @@ class FusionCPResiliencyTest(FusionAcceleratorLifecycleTest):
             time.sleep(5)
         return None
 
+    _CP_SANDBOX_SLUG_RE = re.compile(r"(qe|sbx|dev)-\d+")
+
+    def _cp_kubectl(self):
+        """
+        KubectlLib pointed at this pod's CP EKS cluster (e.g. qe-7-cp-eks),
+        connected once and cached. Same derivation as fusion_billing_volume.py:
+        the EKS name comes from the pod URL's sandbox slug and the role is
+        jenkins-cp-cli in the [capella] account_id; both can be overridden with
+        cp_eks_cluster_name / cp_role_arn. Base credentials are left to IAMLib's
+        own default so it can assume the role from a clean session.
+        """
+        if getattr(self, "_cp_kubectl_lib", None):
+            return self._cp_kubectl_lib
+        cluster_name = self.input.param("cp_eks_cluster_name", None)
+        if not cluster_name:
+            match = self._CP_SANDBOX_SLUG_RE.search(self.pod.url_public)
+            cluster_name = f"{match.group(0)}-cp-eks" if match else None
+        role_arn = self.input.param("cp_role_arn", None)
+        if not role_arn:
+            account_id = getattr(self.tenant, "account_id", None) \
+                or self.input.capella.get("account_id")
+            role_arn = (f"arn:aws:iam::{account_id}:role/{FUSION_ASSUME_ROLE_NAME}"
+                        if account_id else None)
+        if not cluster_name or not role_arn:
+            self.fail(
+                f"Cannot reach the CP EKS cluster: no sandbox slug in "
+                f"'{self.pod.url_public}' and/or no account_id -- pass "
+                f"cp_eks_cluster_name and cp_role_arn")
+        util = KubectlCPDBUtil(region=self.input.param("cp_eks_region", "us-east-1"))
+        external_id = self.input.param(
+            "cp_external_id",
+            self.input.param("jenkins_cpcli_role_external_id", None))
+        if not util.connect(cluster_name, role_arn, external_id):
+            self.fail(f"Could not connect kubectl to CP EKS cluster "
+                      f"{cluster_name}: {util.kubectl.last_error}")
+        self._cp_kubectl_lib = util.kubectl
+        return self._cp_kubectl_lib
+
+    def _find_cp_jobs_pod_for_job(self, job_id, timeout=120):
+        """
+        Return the cp-jobs pod that most recently logged `job_id`, or None.
+        cp-jobs logs every job it picks up with a "jobId" field, so the pod
+        whose latest line for this job is newest is the one running it now.
+        """
+        kubectl = self._cp_kubectl()
+        namespace = self.input.param("cp_namespace", None)
+        selector = self.input.param("cp_jobs_label_selector", "app=cp-jobs")
+        needle = f'"jobId":"{job_id}"'
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            best_pod, best_ts = None, -1.0
+            pods = kubectl.get_pods(label_selector=selector, namespace=namespace)
+            for pod in pods:
+                logs = kubectl.get_pod_logs(pod, since="20m", namespace=namespace,
+                                            timeout=120)
+                for line in logs.splitlines():
+                    if needle not in line:
+                        continue
+                    try:
+                        ts = float(json.loads(line).get("ts", 0))
+                    except (ValueError, AttributeError):
+                        ts = 0.0
+                    if ts > best_ts:
+                        best_pod, best_ts = pod, ts
+            self.log.info(f"[cp-jobs-pod] job {job_id}: checked {len(pods)} "
+                          f"cp-jobs pod(s), latest log line on {best_pod}")
+            if best_pod:
+                return best_pod
+            time.sleep(10)
+        return None
+
     def test_kill_cp_job_during_scaling(self):
         """
         Kill the CP job driving a fusion rebalance once, while it is actively
@@ -803,6 +878,17 @@ class FusionCPResiliencyTest(FusionAcceleratorLifecycleTest):
         "killed") or the CP mints a brand NEW job id for the same target; CPJ3 accepts
         both and only records whichever happened, since neither is confirmed to be more
         "correct" than the other ahead of time.
+
+        KILL MODE (cp_job_kill_mode). "pod" (default) crashes the cp-jobs pod
+        that is running the job (kubectl delete --grace-period=0 --force), which
+        is what a real CP failure looks like: the job's SQS message is not
+        deleted, so another cp-jobs replica picks it up again and the rebalance
+        must resume or fail cleanly (CPJ4). CPJ3 is not needed in this mode.
+        "api" is the support kill endpoint described above. By design
+        (couchbase-cloud internal/jobs/runner/processor.go, AV-43305) a killed
+        job is dropped without moving the cluster out of Scaling, so in that
+        mode the cluster stays in "scaling" and CPJ4 fails (seen on qe-7,
+        10 Dec 2026).
         """
         self._enable_fusion_feature_flags(self.tenant, self.cluster.id)
         self._ensure_fusion_state(self.tenant, self.cluster, "enabled")
@@ -814,6 +900,13 @@ class FusionCPResiliencyTest(FusionAcceleratorLifecycleTest):
         processing_wait_timeout = int(
             self.input.param("cp_job_processing_wait_timeout", 300))
         post_kill_settle = int(self.input.param("cp_job_post_kill_settle_secs", 30))
+        kill_mode = str(self.input.param("cp_job_kill_mode", "pod")).lower()
+        if kill_mode not in ("pod", "api"):
+            self.fail(f"cp_job_kill_mode must be 'pod' or 'api', got {kill_mode}")
+        if kill_mode == "pod":
+            # Connect before the rebalance starts so a kubectl/IAM problem
+            # fails fast instead of after the job is already running.
+            self._cp_kubectl()
 
         rebalance_task = self._trigger_rebalance()
         since_time = getattr(rebalance_task, "since_time", None) or \
@@ -855,6 +948,33 @@ class FusionCPResiliencyTest(FusionAcceleratorLifecycleTest):
                     f"[cp-job-kill] job {job_id} reached status="
                     f"{job.get('status')} before the kill could land — "
                     f"nothing left in flight to kill")
+            elif job and kill_mode == "pod":
+                pod_name = self._find_cp_jobs_pod_for_job(job_id)
+                self.assertIsNotNone(
+                    pod_name,
+                    f"No cp-jobs pod logged job {job_id} -- cannot tell which "
+                    f"pod to kill")
+                ok = self._cp_kubectl().delete_pod(
+                    pod_name, force=True,
+                    namespace=self.input.param("cp_namespace", None))
+                self.assertTrue(
+                    ok, f"kubectl delete pod {pod_name} failed: "
+                        f"{self._cp_kubectl().last_error}")
+                kills_done += 1
+                self.log.info(
+                    f"[cp-jobs-pod] force-deleted {pod_name} while it was "
+                    f"processing job {job_id} (attempts={job.get('attempts')})")
+                time.sleep(post_kill_settle)
+                after = self._newest_job_since(
+                    since_time, label="CPJ2: after the pod kill")
+                self._record_issue(
+                    "CPJ2: pod kill outcome (informational)",
+                    f"force-deleted cp-jobs pod {pod_name} running job {job_id}; "
+                    f"before: status={job.get('status')} "
+                    f"attempts={job.get('attempts')}; after: "
+                    + (f"id={after.get('id')} status={after.get('status')} "
+                       f"attempts={after.get('attempts')}" if after else "no job"),
+                    severity="INFO")
             elif job:
                 attempts_before = job.get("attempts")
                 try:
@@ -892,7 +1012,11 @@ class FusionCPResiliencyTest(FusionAcceleratorLifecycleTest):
         self.log.info(f"[cp-job-kill] performed {kills_done} kill(s) on job {job_id}")
 
         with self._stage("CPJ3: no-op deploy to un-stick a job the CP killed"):
-            if kills_done == 0:
+            if kill_mode != "api":
+                self.log.info(
+                    f"cp_job_kill_mode={kill_mode}: the job is redelivered "
+                    f"by SQS, nothing to un-stick")
+            elif kills_done == 0:
                 self.log.info(
                     "No kill actually landed (kills_done=0) — nothing to "
                     "un-stick, skipping the no-op deploy")
