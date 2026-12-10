@@ -95,6 +95,11 @@ class FusionAcceleratorLifecycleTest(_FusionTestBase):
             except Exception:
                 pass
         self.cluster.buckets = []
+        # A reused cluster keeps whatever size the previous test left it at. On 8.5.0-1510 a
+        # 3-node cluster was reused for kv_nodes=4 / rebalance_type=out entries: the "out"
+        # spec was 3 nodes, identical to the live topology, so the CP had nothing to move,
+        # no guest volume ever appeared, and every stage check failed downstream.
+        self._reconcile_kv_node_count_with_conf()
         self.create_buckets(self.pod, self.tenant, self.cluster)
         if self.cluster.buckets:
             bucket = self.cluster.buckets[0]
@@ -168,8 +173,17 @@ class FusionAcceleratorLifecycleTest(_FusionTestBase):
     # ------------------------------------------------------------------
 
     def _accelerator_filter(self):
-        """Return EC2 filters scoped to fusion accelerators on this cluster."""
-        return self.fusion_aws_util._cluster_filter(self.cluster.id)
+        """Return EC2 filters scoped to fusion accelerators on this cluster.
+
+        Matches the accelerator function tag as well as the cluster id. The cluster-id
+        tag alone also matches the KV nodes; callers going through
+        list_accelerator_instances() never noticed because its IOPS filter drops KV
+        nodes, but a raw list_instances() call (the public-IP check) returned the KV
+        nodes (3 of the 4 instances flagged on 8.5.0-1510, job 19911).
+        """
+        return self.fusion_aws_util._cluster_filter(
+            self.cluster.id,
+            [{"Name": "tag:couchbase-cloud-function", "Values": ["fusion-accelerator"]}])
 
     # ------------------------------------------------------------------
     # Observability: query logging + soft-fail issue collection
@@ -1222,6 +1236,29 @@ class FusionAcceleratorLifecycleTest(_FusionTestBase):
             "swap": "swap",
         }.get(rtype, "in")
 
+    def _reconcile_kv_node_count_with_conf(self):
+        """Scale the (possibly reused) cluster to the conf's kv_nodes before the test body.
+
+        Runs with no buckets, so the resize is cheap. Fails, rather than carrying on, if the
+        cluster cannot be brought to kv_nodes: every node-count-dependent stage would
+        otherwise test a topology the conf never asked for.
+        """
+        wanted = int(self.initial_kv_nodes)
+        actual = self._resync_kv_node_count()
+        if actual == wanted:
+            return
+        self.log.warning(
+            f"Reused cluster {self.cluster.id} has {actual} KV node(s); the conf asks for "
+            f"kv_nodes={wanted}. Rebalancing to {wanted} before the test body.")
+        self.wait_for_rebalances([self.task.async_rebalance_capella(
+            self.pod, self.tenant, self.cluster,
+            self.rebalance_config("data", wanted - actual),
+            timeout=self.rebalance_timeout)], timeout=self.rebalance_timeout)
+        actual = self._resync_kv_node_count()
+        if actual != wanted:
+            self.fail(f"Could not bring cluster {self.cluster.id} to kv_nodes={wanted} before "
+                      f"the test (ns_server reports {actual} KV node(s))")
+
     def _trigger_rebalance(self, rebalance_type=None):
         """Trigger a fusion-eligible rebalance of the requested type; return the async task.
 
@@ -1234,6 +1271,10 @@ class FusionAcceleratorLifecycleTest(_FusionTestBase):
         """
         rtype = rebalance_type or self._default_rebalance_type()
         delta = int(self.input.param("rebalance_delta", 1))
+        # Build the spec from the live KV count, not the booked one: after an aborted or
+        # failed rebalance the booked count is the topology that was requested, and a spec
+        # computed from it can equal the live topology (a no-op rebalance).
+        self._resync_kv_node_count()
 
         if rtype in ("in", "scale_out", "rebalance_in"):
             config = self.rebalance_config("data", +delta)

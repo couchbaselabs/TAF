@@ -1232,6 +1232,52 @@ class FusionMonitorUtil():
         except Exception as e:
             self.log.warning(f"[disk-activity] could not read EBS metrics for {cluster.id}: {e}")
 
+    def snapshot_fusion_s3_objects(self, cluster, bucket_name: str):
+        """Record the fusion log-store objects of a bucket as {(key, etag)} with their location.
+
+        Taken before a restore so verify_pre_restore_fusion_objects_purged() can check that
+        cleanFusionBucket removed them, independent of whatever fusion re-uploads afterwards.
+
+        :return: dict(s3_bucket, prefix, objects) or None if the fusion URI cannot be read
+        """
+        uri = self.get_fusion_s3_uri(cluster, bucket_name)
+        if not uri:
+            self.log.warning(f"No fusion S3 URI for cluster {cluster.id}, bucket {bucket_name}")
+            return None
+        parts = uri.split("?")[0].replace("s3://", "").split("/", 1)
+        s3_bucket, prefix = parts[0], (parts[1] if len(parts) > 1 else "")
+        objects = {(f["Key"], f["ETag"])
+                   for f in self.fusion_aws_util.s3.list_files_in_bucket(s3_bucket, prefix=prefix)}
+        self.log.info(f"Fusion S3 snapshot {s3_bucket}/{prefix}: {len(objects)} object(s) "
+                      f"(cluster {cluster.id}, bucket {bucket_name})")
+        return {"s3_bucket": s3_bucket, "prefix": prefix, "objects": objects}
+
+    def verify_pre_restore_fusion_objects_purged(self, snapshot, timeout: int = 300) -> bool:
+        """True once none of the objects in a pre-restore snapshot remain (same key AND etag).
+
+        Objects fusion uploads after the restore (fusion is re-enabled and re-syncs the
+        restored data) are new objects and are ignored; a same-named re-upload has a
+        different etag. Requiring the whole prefix to be empty instead races that re-sync.
+        """
+        s3_bucket, prefix = snapshot["s3_bucket"], snapshot["prefix"]
+        deadline = time.time() + timeout
+        leftover = set()
+        while True:
+            current = {(f["Key"], f["ETag"])
+                       for f in self.fusion_aws_util.s3.list_files_in_bucket(s3_bucket, prefix=prefix)}
+            leftover = snapshot["objects"] & current
+            self.log.info(f"Fusion S3 {s3_bucket}/{prefix}: {len(current)} object(s) now, "
+                          f"{len(leftover)} of {len(snapshot['objects'])} pre-restore object(s) "
+                          f"still present")
+            if not leftover:
+                return True
+            if time.time() >= deadline:
+                break
+            time.sleep(30)
+        self.log.error(f"{len(leftover)} pre-restore fusion object(s) still in {s3_bucket}/{prefix} "
+                       f"after {timeout}s, e.g. {sorted(k for k, _ in leftover)[:5]}")
+        return False
+
     def verify_fusion_bucket_empty_after_restore(self, cluster, bucket_name: str, timeout: int = 300) -> bool:
         """
         Verify the fusion S3 log-store bucket is empty after a restore operation.

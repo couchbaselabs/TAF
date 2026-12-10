@@ -410,6 +410,10 @@ class FusionClusterOnOffTest(_FusionTestBase):
         turn_off_timeout = self.input.param("turn_off_timeout", 600)
         turn_on_timeout = self.input.param("turn_on_timeout", 1200)
         detach_wait_timeout = self.input.param("detach_wait_timeout", 1800)
+        # The CP deletes a guest volume ~3s after it detaches from the KV node (8.5.0-1510,
+        # job 19941), so a 5s poll mostly missed the window. Poll fast, and count
+        # 'detaching' as well as 'available': both mean "released by KV, not yet deleted".
+        detach_poll_interval = float(self.input.param("detach_poll_interval", 1))
 
         # Phase 1: Wait for the post-CBS-rebalance detach window.
         #
@@ -443,22 +447,22 @@ class FusionClusterOnOffTest(_FusionTestBase):
             # CBS has released the volumes — check AWS state
             all_volumes = self._guest_volumes_in_aws(self.cluster)
             available_volumes = [
-                v for v in all_volumes if v.get("State") == "available"
+                v for v in all_volumes if v.get("State") in ("detaching", "available")
             ]
             if available_volumes:
                 volume_ids = [v.get("VolumeId") for v in available_volumes]
                 self.log.info(
                     f"Detected {len(available_volumes)} guest volume(s) in AWS "
-                    f"'available' state — detached from CBS/KV instances post-CBS-rebalance, "
-                    f"not yet deleted by CP: {volume_ids}")
+                    f"'detaching'/'available' state — released by CBS/KV instances "
+                    f"post-CBS-rebalance, not yet deleted by CP: {volume_ids}")
                 break
-            time.sleep(5)
+            time.sleep(detach_poll_interval)
 
         self.assertGreater(
             len(available_volumes), 0,
-            "No guest volumes were observed in AWS 'available' state after CBS rebalance — "
-            "the post-CBS-rebalance detach window was not caught; "
-            "try increasing detach_wait_timeout")
+            "No guest volumes were observed in AWS 'detaching'/'available' state after CBS "
+            "rebalance — the post-CBS-rebalance detach window was not caught; try lowering "
+            "detach_poll_interval or increasing detach_wait_timeout")
 
         orphaned_ids = {v.get("VolumeId") for v in available_volumes}
 
@@ -879,7 +883,8 @@ class FusionClusterOnOffTest(_FusionTestBase):
         4.  Cluster turns back on; guest volumes are still attached to KV nodes.
         5.  Cloud snapshot backup completes; EBS guest-volume snapshots are tagged.
         6.  In-place restore completes; cluster returns to healthy.
-        7.  Fusion S3 log-store bucket is empty after restore (cleanFusionBucket ran).
+        7.  Every pre-restore fusion S3 object is gone after restore (cleanFusionBucket ran);
+            objects fusion re-uploads after the restore are expected.
         8.  Item count per bucket is non-zero after restore.
         9.  Fusion reaches a stable 'enabled' state after restore (see AV-145977).
         10. tearDown's post-test scale-down (back to the initial KV node count)
@@ -997,6 +1002,20 @@ class FusionClusterOnOffTest(_FusionTestBase):
             self.log.info(
                 f"Guest-volume EBS snapshots verified for backup {backup_id}")
 
+        # Record the fusion log-store objects now. After the restore fusion is re-enabled
+        # and re-uploads the restored data, so "bucket empty" is never true by the time
+        # it is checked (8.5.0-1510, job 19941); what cleanFusionBucket guarantees is that
+        # these pre-restore objects are gone.
+        pre_restore_s3 = {}
+        if verify_fusion_bucket_clean:
+            for bucket in self.cluster.buckets:
+                snap = self.fusion_monitor.snapshot_fusion_s3_objects(self.cluster, bucket.name)
+                self.assertTrue(
+                    snap and snap["objects"],
+                    f"No fusion S3 objects found for {self.cluster.id}/{bucket.name} before "
+                    f"the restore — nothing for cleanFusionBucket to purge, so the check "
+                    f"would prove nothing")
+                pre_restore_s3[bucket.name] = snap
         # ------------------------------------------------------------------
         # Phase 4: in-place restore to the same cluster
         # ------------------------------------------------------------------
@@ -1133,17 +1152,15 @@ class FusionClusterOnOffTest(_FusionTestBase):
         # Phase 6: verify fusion S3 log-store bucket was purged on restore
         # ------------------------------------------------------------------
         if verify_fusion_bucket_clean:
-            for bucket in self.cluster.buckets:
-                clean = self.fusion_monitor.verify_fusion_bucket_empty_after_restore(
-                    self.cluster, bucket.name)
+            for bucket_name, snap in pre_restore_s3.items():
+                purged = self.fusion_monitor.verify_pre_restore_fusion_objects_purged(snap)
                 self.assertTrue(
-                    clean,
-                    f"Fusion S3 bucket not empty after in-place restore on "
-                    f"{self.cluster.id}/{bucket.name} — cleanFusionBucket must "
-                    f"have run")
+                    purged,
+                    f"Pre-restore fusion S3 objects still present after in-place restore on "
+                    f"{self.cluster.id}/{bucket_name} — cleanFusionBucket did not purge them")
                 self.log.info(
-                    f"Fusion S3 bucket confirmed empty on "
-                    f"{self.cluster.id}/{bucket.name} after restore")
+                    f"All {len(snap['objects'])} pre-restore fusion S3 object(s) purged on "
+                    f"{self.cluster.id}/{bucket_name}")
 
         self.log.info(
             "test_cluster_off_on_snapshot_backup_restore_same_cluster complete")

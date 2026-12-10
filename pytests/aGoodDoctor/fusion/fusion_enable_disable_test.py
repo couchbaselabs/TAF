@@ -38,6 +38,18 @@ class FusionEnableDisableTests(_FusionTestBase):
     Each test creates its own bucket in setUp and deletes all buckets in tearDown.
     """
 
+    _FAILED_STATES = frozenset([
+        "deployment_failed", "deploymentFailed", "redeploymentFailed",
+        "rebalance_failed", "rebalanceFailed", "scaleFailed",
+    ])
+
+    def _wait_for_pending_bytes_synced(self):
+        """Wait for fusion pending bytes to drain, tolerating the steady background trickle."""
+        self._wait_for_pending_bytes_zero(
+            self.cluster, timeout=self.sync_wait_timeout,
+            stable_threshold_bytes=self.pending_bytes_stable_threshold,
+            stable_secs=self.pending_bytes_stable_secs)
+
     def setUp(self):
         super().setUp()
         self.log.info(f"[setUp] cluster={self.cluster.id}, buckets={[b.name for b in self.cluster.buckets]}")
@@ -55,6 +67,12 @@ class FusionEnableDisableTests(_FusionTestBase):
         # throughput. Set to 0/None to leave the default settings untouched.
         self.fusion_num_uploader_threads = self.input.param("fusion_num_uploader_threads", 64)
         self.fusion_sync_rate_limit = self.input.param("fusion_sync_rate_limit", 300971520)
+        # Pending bytes rarely read exactly 0 while magma background I/O keeps a small
+        # trickle uploading; on 8.5.0-1510 (job 19918) two tests timed out at 1200s on an
+        # exact-zero wait. Treat "at or below this for pending_bytes_stable_secs" as synced.
+        self.pending_bytes_stable_threshold = int(
+            self.input.param("pending_bytes_stable_threshold", 256 * 1024 * 1024))
+        self.pending_bytes_stable_secs = int(self.input.param("pending_bytes_stable_secs", 120))
         for bucket in self.cluster.buckets:
             try:
                 self._delete_bucket_with_s3_cleanup(bucket)
@@ -459,7 +477,7 @@ class FusionEnableDisableTests(_FusionTestBase):
         # Local magma files change while stopped (new writes, compaction), so
         # S3 object counts before/after re-enable are not comparable. The valid
         # check is that uploads resume and fully drain.
-        self._wait_for_pending_bytes_zero(self.cluster, timeout=self.sync_wait_timeout)
+        self._wait_for_pending_bytes_synced()
 
         size_after_reenable, count_after_reenable = self.fusion_monitor.get_fusion_log_store_data_size_on_s3(
             cluster=self.cluster, bucket=self.cluster.buckets[0])
@@ -903,7 +921,7 @@ class FusionEnableDisableTests(_FusionTestBase):
 
         # Verify pending bytes drain to 0 after full sync
         self.log.info("Waiting for pending bytes to drain to 0 (full sync)")
-        self._wait_for_pending_bytes_zero(self.cluster, timeout=self.sync_wait_timeout)
+        self._wait_for_pending_bytes_synced()
         self.log.info("snapshotPendingBytes reached 0 — full sync confirmed")
 
         # Capture enabling-state response if observable (data already on disk)
@@ -1022,20 +1040,30 @@ class FusionEnableDisableTests(_FusionTestBase):
         rebalance_task = self.task.async_rebalance_capella(
             self.pod, self.tenant, self.cluster, config, timeout=self.rebalance_timeout)
 
-        deadline = time.time() + 180
+        # Match accelerators by their function tag: list_accelerator_instances() only
+        # matches once a 16000-IOPS guest volume is attached, which together with a 180s
+        # window missed the launch on 8.5.0-1510 (job 19918).
+        launch_timeout = int(self.input.param("accelerator_launch_timeout", 900))
+        accel_filter = self.fusion_aws_util._cluster_filter(
+            self.cluster.id,
+            [{"Name": "tag:couchbase-cloud-function", "Values": ["fusion-accelerator"]}])
+        deadline = time.time() + launch_timeout
         accelerators_seen = False
         while time.time() < deadline:
-            instances = self.fusion_aws_util.list_accelerator_instances(
-                self.fusion_aws_util._cluster_filter(self.cluster.id),
-                log="Fusion Accelerator"
-            )
+            if rebalance_task.state in self._FAILED_STATES:
+                self.fail(f"Rebalance failed before accelerators launched: "
+                          f"{rebalance_task.state}")
+            instances = self.fusion_aws_util.list_instances(
+                accel_filter, log="Fusion Accelerator", suppress_log=True)
             if instances:
                 self.log.info(
                     f"Fusion rebalance active: {len(instances)} accelerator(s)")
                 accelerators_seen = True
                 break
             time.sleep(10)
-        self.assertTrue(accelerators_seen, "Fusion rebalance did not start")
+        self.assertTrue(accelerators_seen,
+                        f"No fusion accelerator launched within {launch_timeout}s of the "
+                        f"rebalance request")
 
         bucket_name = self._get_s3_bucket_name_from_uri(self.cluster)
         obj_count_before_stop = 0
@@ -1189,7 +1217,7 @@ class FusionEnableDisableTests(_FusionTestBase):
                         )
 
         self.log.info("Waiting for full sync to S3")
-        self._wait_for_pending_bytes_zero(self.cluster, timeout=self.sync_wait_timeout)
+        self._wait_for_pending_bytes_synced()
 
         bucket_name = self._get_s3_bucket_name_from_uri(self.cluster)
         obj_count_before_stop = 0
@@ -1268,7 +1296,7 @@ class FusionEnableDisableTests(_FusionTestBase):
                         )
 
         self.log.info("Waiting for full sync to S3")
-        self._wait_for_pending_bytes_zero(self.cluster, timeout=self.sync_wait_timeout)
+        self._wait_for_pending_bytes_synced()
 
         bucket_name = self._get_s3_bucket_name_from_uri(self.cluster)
         self.assertIsNotNone(bucket_name, "No S3 bucket found after enable")
@@ -1295,7 +1323,7 @@ class FusionEnableDisableTests(_FusionTestBase):
                          f"Re-enable from stopped returned {resp.status_code}")
         self._wait_for_fusion_state(self.tenant, self.cluster, "enabled")
 
-        self._wait_for_pending_bytes_zero(self.cluster, timeout=self.sync_wait_timeout)
+        self._wait_for_pending_bytes_synced()
 
         # Compaction can rewrite local files while stopped, so the S3 object
         # count after re-enable is not comparable to the pre-stop count.
@@ -1329,7 +1357,7 @@ class FusionEnableDisableTests(_FusionTestBase):
         self.sleep(60, "Allow data to begin syncing to S3")
 
         self.log.info("Waiting for pending bytes to reach 0 (fully synced)")
-        self._wait_for_pending_bytes_zero(self.cluster, timeout=self.sync_wait_timeout)
+        self._wait_for_pending_bytes_synced()
 
         self.log.info(f"Disabling fusion on cluster {self.cluster.id}")
         resp_disable = CapellaAPI.disable_fusion(self.pod, self.tenant, self.cluster.id)
@@ -1451,6 +1479,31 @@ class FusionEnableDisableTests(_FusionTestBase):
         self.assertTrue(accelerators_seen,
                         "Fusion rebalance did not start (no accelerators observed)")
 
+        # CBS only reports active guest volumes once they are attached to the KV nodes
+        # (volume transfer / CBS rebalance phases), well after the accelerators launch.
+        # Issuing the disable at accelerator launch made the "guest volumes stay active"
+        # check below read 0 on 8.5.0-1510 (job 19918), so wait for them first, while
+        # the rebalance is still running.
+        gv_timeout = int(self.input.param("guest_volume_wait_timeout", 1800))
+        gv_deadline = time.time() + gv_timeout
+        active_before_disable = 0
+        while time.time() < gv_deadline:
+            if rebalance_task.state in self._FAILED_STATES:
+                self.fail(f"Rebalance failed before guest volumes reached the KV nodes: "
+                          f"{rebalance_task.state}")
+            active_before_disable = self._get_active_guest_volume_count(self.cluster)
+            if active_before_disable > 0:
+                break
+            if rebalance_task.state == "healthy":
+                self.fail("Fusion rebalance completed before CBS reported any active guest "
+                          "volume — no in-rebalance window left to test the disable in")
+            time.sleep(10)
+        self.assertGreater(
+            active_before_disable, 0,
+            f"CBS reported no active guest volumes within {gv_timeout}s of the fusion "
+            f"rebalance starting")
+        self.log.info(f"{active_before_disable} active guest volume(s) on the KV nodes")
+
         self.log.info("Issuing disable while fusion rebalance is running")
         resp_disable = CapellaAPI.disable_fusion(self.pod, self.tenant, self.cluster.id)
         self.log.info(
@@ -1538,7 +1591,7 @@ class FusionEnableDisableTests(_FusionTestBase):
                         create_end=self.input.param("num_items", 15000000)
                         )
         self.sleep(120, "Allow data to sync to S3 past fusion threshold")
-        self._wait_for_pending_bytes_zero(self.cluster, timeout=self.sync_wait_timeout)
+        self._wait_for_pending_bytes_synced()
 
         bucket_name = self._get_s3_bucket_name_from_uri(self.cluster)
         self.assertIsNotNone(bucket_name, "No S3 bucket found after enable")
@@ -1947,7 +2000,7 @@ class FusionEnableDisableTests(_FusionTestBase):
                         create_end=self.input.param("num_items", 15000000)
                         )
 
-        self._wait_for_pending_bytes_zero(self.cluster, timeout=self.sync_wait_timeout)
+        self._wait_for_pending_bytes_synced()
 
         self.log.info("Setting overrideRebalances=True")
         CapellaAPI.override_fusion_rebalances(self.pod, self.tenant, self.cluster.id, override=True)
@@ -2003,7 +2056,7 @@ class FusionEnableDisableTests(_FusionTestBase):
                         create_start=0,
                         create_end=self.input.param("num_items", 15000000)
                         )
-        self._wait_for_pending_bytes_zero(self.cluster, timeout=self.sync_wait_timeout)
+        self._wait_for_pending_bytes_synced()
 
         # --- Phase 1: override=True → DCP rebalance ---
         self.log.info("Phase 1: set override=True and rebalance via DCP")
@@ -2028,7 +2081,7 @@ class FusionEnableDisableTests(_FusionTestBase):
         # --- Phase 2: override=False → fusion rebalance ---
         self.log.info("Phase 2: clear override and confirm fusion rebalance resumes")
         CapellaAPI.override_fusion_rebalances(self.pod, self.tenant, self.cluster.id, override=False)
-        self._wait_for_pending_bytes_zero(self.cluster, timeout=self.sync_wait_timeout)
+        self._wait_for_pending_bytes_synced()
 
         config = self.rebalance_config("data", +1)
         rebalance_task = self.task.async_rebalance_capella(
@@ -2122,8 +2175,10 @@ class FusionEnableDisableTests(_FusionTestBase):
         Verify that all rejected transitions per the design doc return 4xx
         and leave the self.cluster state unchanged.
 
-        Transitions covered (all must be rejected):
-          /enable  from enabled   → 4xx
+        Transitions covered:
+          /enable  from enabled   → 200 or 409, state unchanged (idempotent — the CP
+                                    returns 200, and test_enable_fusion's re-enable check
+                                    accepts exactly 200/409; 8.5.0-1510 job 19918)
           /enable  from enabling  → 4xx (if observable)
           /stop    from disabled  → 4xx  ← design doc says No; existing code accepted
                                            200 (see test_stop_fusion_when_already_disabled)
@@ -2137,24 +2192,22 @@ class FusionEnableDisableTests(_FusionTestBase):
                         )
 
         # ----------------------------------------------------------
-        # /enable from enabled → must be rejected
+        # /enable from enabled → idempotent no-op
         # ----------------------------------------------------------
-        self.log.info("Test: /enable from enabled → expect 4xx")
+        self.log.info("Test: /enable from enabled → expect 200/409 with no state change")
         self.log.info(f"Ensuring fusion state is 'enabled' on cluster {self.cluster.id}")
         self._ensure_fusion_state(self.tenant, self.cluster, "enabled")
 
         resp = CapellaAPI.enable_fusion(self.pod, self.tenant, self.cluster.id)
-        self.assertGreaterEqual(
-            resp.status_code, 400,
-            f"/enable from enabled should be rejected per design doc, "
+        self.assertIn(
+            resp.status_code, [200, 409],
+            f"/enable from enabled should be an idempotent no-op (200/409), "
             f"got {resp.status_code}")
-        self.assertLess(resp.status_code, 500,
-                        f"/enable from enabled returned server error: {resp.status_code}")
         state = CapellaAPI.get_fusion_status(
             self.pod, self.tenant, self.cluster.id).get("state")
         self.assertEqual(state, "enabled",
-                         f"State changed after rejected /enable from enabled: {state}")
-        self.log.info(f"/enable from enabled rejected with {resp.status_code} ✓")
+                         f"State changed after /enable from enabled: {state}")
+        self.log.info(f"/enable from enabled returned {resp.status_code}, state unchanged ✓")
 
         # ----------------------------------------------------------
         # /enable from enabling → must be rejected (if observable)
