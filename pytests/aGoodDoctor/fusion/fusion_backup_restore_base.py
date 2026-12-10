@@ -52,6 +52,10 @@ class FusionBackupRestoreBase(FusionFailureLogsMixin, APIBase):
       deploy_timeout     : Cluster deploy poll timeout in seconds (default: 1800)
       backup_timeout     : Backup poll timeout in seconds (default: 3600)
       restore_timeout    : Restore poll timeout in seconds (default: 3600)
+      restore_healthy_timeout : How long the target may take to return to
+                           'healthy' after the restore record is complete
+                           (default: max(restore_timeout, 7200)). Covers the
+                           ~60 min restore-deploy hold of AV-153480.
       rebalance_timeout  : Rebalance poll timeout in seconds (default: 7200)
     """
 
@@ -185,6 +189,13 @@ class FusionBackupRestoreBase(FusionFailureLogsMixin, APIBase):
         self.deploy_timeout = int(_p("deploy_timeout", 1800))      # 30 min
         self.backup_timeout = int(_p("backup_timeout", 3600))      # 1 hour
         self.restore_timeout = int(_p("restore_timeout", 3600))    # 1 hour
+        # After the restore record says 'complete' the target stays
+        # 'rebalancing' until the CP restore deploy job finishes. While
+        # AV-153480 is open that job retries until dp-observer's hourly cert
+        # reload (~60 min), so a 3600s wait passes or fails by seconds
+        # (pipeline 49: 59m16s pass, 60m+ fail). Give it room.
+        self.restore_healthy_timeout = int(_p(
+            "restore_healthy_timeout", max(self.restore_timeout, 7200)))
         # Scaling/rebalance must not exceed 30 min.
         self.rebalance_timeout = int(_p("rebalance_timeout", 1800))  # 30 min
         # Poll cadence for the resilient CP wait loops, and how many CONSECUTIVE
@@ -1892,7 +1903,8 @@ class FusionBackupRestoreBase(FusionFailureLogsMixin, APIBase):
         return self._wait_for_cluster_healthy(
             clus_id, proj_id, timeout=self.deploy_timeout)
 
-    def _wait_for_cluster_healthy(self, cluster_id, project_id, timeout=1800):
+    def _wait_for_cluster_healthy(self, cluster_id, project_id, timeout=1800,
+                                  fail_hint=""):
         """Poll cluster state until healthy or timeout.
 
         Resilient to a flaky control plane: transient CP errors (wrapper
@@ -1952,8 +1964,8 @@ class FusionBackupRestoreBase(FusionFailureLogsMixin, APIBase):
             # 200 but still converging — this DOES count against the timeout.
             time.sleep(self._cp_poll_interval)
         self.fail(
-            "Cluster {} did not reach healthy within {}s".format(
-                cluster_id, timeout))
+            "Cluster {} did not reach healthy within {}s{}".format(
+                cluster_id, timeout, fail_hint))
 
     SOURCE_BUCKET_PREFIX = "fusion-bkt-"
 
@@ -3604,8 +3616,19 @@ class FusionBackupRestoreBase(FusionFailureLogsMixin, APIBase):
                 "record; falling back to cluster-health + bucket waits")
 
         time.sleep(30)
+        healthy_wait_start = time.time()
         self._wait_for_cluster_healthy(
-            target_cluster_id, project_id, timeout=self.restore_timeout)
+            target_cluster_id, project_id,
+            timeout=self.restore_healthy_timeout,
+            fail_hint=" after the restore record completed (restore deploy "
+                      "job still running; AV-153480 alone holds it ~60 min)")
+        healthy_wait = time.time() - healthy_wait_start
+        if healthy_wait > 1800:
+            self.log.warning(
+                f"Target {target_cluster_id} took {healthy_wait / 60:.0f} min "
+                "to return to healthy after the restore record completed "
+                "(known: AV-153480, restore deploy job waits for "
+                "dp-observer's hourly cert reload)")
 
         if expected_bucket_names:
             # Use restore_timeout, not a short fixed wait: a cross-region
