@@ -1138,6 +1138,45 @@ class EnterpriseAnalyticsUpgrade(ColumnarOnPremBase):
                     label, expected_version))
         return all_match
 
+    def _get_expected_prod_compat_version(self, target_version, node=None):
+        """
+        Return the prodCompatVersion the cluster is expected to report after
+        upgrading to target_version.
+
+        A build's compat level is not always equal to its own version (e.g.
+        a patch release may keep the previous COLUMNAR_COMPAT_VERSION), so
+        it is read from the build's manifest on the node:
+            <install_dir>/manifest.xml  ->  COLUMNAR_COMPAT_VERSION
+        install_dir depends on the product (Enterprise Analytics vs
+        Operational Insights, see _get_product_info()).
+
+        Falls back to the build version (without the build number) if the
+        manifest cannot be read.
+        """
+        build_version = target_version.split("-")[0]
+        if node is None:
+            node = self.cluster.master
+        manifest = "{}/manifest.xml".format(
+            self._get_product_info(target_version)["install_dir"])
+        cmd = ("sed -n 's/.*name=\"COLUMNAR_COMPAT_VERSION\" "
+               "value=\"\\([^\"]*\\)\".*/\\1/p' {}".format(manifest))
+        shell = RemoteMachineShellConnection(node)
+        try:
+            output, error = shell.execute_command(cmd)
+        finally:
+            shell.disconnect()
+        compat_version = output[0].strip() if output else ""
+        if not compat_version:
+            self.log.warning(
+                "Could not read COLUMNAR_COMPAT_VERSION from {} on {} "
+                "(error: {}), falling back to build version {}".format(
+                    manifest, node.ip, error, build_version))
+            return build_version
+        self.log.info(
+            "Expected prodCompatVersion for {} is {} (from {} on {})".format(
+                target_version, compat_version, manifest, node.ip))
+        return compat_version
+
     def _create_ea_upgrade_infra(self):
         """
         Creates (via a columnar spec) a standalone collection and an S3
@@ -1559,20 +1598,22 @@ class EnterpriseAnalyticsUpgrade(ColumnarOnPremBase):
                   "(expected {} nodes), last seen (host, membership, status): "
                   "{}".format(timeout, expected_nodes, summary))
 
-    def _offline_upgrade_node(self, node):
+    def _offline_upgrade_node(self, node, target_version=None):
         """
         Upgrade 'node' in place, keeping its cluster identity and data:
         back up its state (config, excluding data/logs), remove the old
         package, install the new build without starting it, restore the
         state, and start the service. The node then rejoins the cluster by
         itself - no failover/rebalance/add-node is involved.
+        Upgrades to target_version (default: self.upgrade_version).
         """
+        target_version = target_version or self.upgrade_version
         _, node_info = ClusterRestAPI(node).node_details()
         current_version = node_info.get("version") or self.pre_upgrade_version
         node_uuid = node_info.get("nodeUUID")
         data_path = node_info["storage"]["hdd"][0]["path"]
         old_product_info = self._get_product_info(current_version)
-        new_product_info = self._get_product_info(self.upgrade_version)
+        new_product_info = self._get_product_info(target_version)
 
         old_var_dir = old_product_info["install_dir"] + "/var"
         state_dir = old_var_dir + "/lib/couchbase"
@@ -1591,8 +1632,8 @@ class EnterpriseAnalyticsUpgrade(ColumnarOnPremBase):
 
         try:
             self.log.info("Step 1/5: Downloading build {} on {}"
-                          .format(self.upgrade_version, node.ip))
-            build_url, package_name = self._get_build_url(self.upgrade_version)
+                          .format(target_version, node.ip))
+            build_url, package_name = self._get_build_url(target_version)
             package_path = self._download_build(shell, build_url, package_name)
 
             self.log.info("Step 2/5: Backing up node state to {}"
@@ -1611,7 +1652,7 @@ class EnterpriseAnalyticsUpgrade(ColumnarOnPremBase):
                 "Remove old package")
 
             self.log.info("Step 4/5: Installing {} without starting it"
-                          .format(self.upgrade_version))
+                          .format(target_version))
             self._install_enterprise_analytics(
                 shell, package_path, new_product_info, start_server=False)
 
@@ -1644,15 +1685,72 @@ class EnterpriseAnalyticsUpgrade(ColumnarOnPremBase):
             "nodeUUID of {} changed across upgrade".format(node.ip))
         new_version = new_node_info.get("version", "")
         self.assertIn(
-            self.upgrade_version, new_version,
+            target_version, new_version,
             "Node {} reports version {}, expected {}"
-            .format(node.ip, new_version, self.upgrade_version))
+            .format(node.ip, new_version, target_version))
         new_data_path = new_node_info["storage"]["hdd"][0]["path"]
         self.assertEqual(
             new_data_path, data_path,
             "Data path of {} changed across upgrade".format(node.ip))
         self.log.info("Node {} upgraded in place to {}"
-                      .format(node.ip, self.upgrade_version))
+                      .format(node.ip, target_version))
+
+    def _inplace_upgrade_node(self, node, target_version):
+        """
+        Upgrade an Operational Insights node in place, as in the OI in-place
+        upgrade docs: install the new package over the old one, with no
+        uninstall first and without INSTALL_DONT_START_SERVER. The node keeps
+        its identity, configuration and data.
+        """
+        _, node_info = ClusterRestAPI(node).node_details()
+        node_uuid = node_info.get("nodeUUID")
+        data_path = node_info["storage"]["hdd"][0]["path"]
+        product_info = self._get_product_info(target_version)
+
+        shell = RemoteMachineShellConnection(node)
+        try:
+            build_url, package_name = self._get_build_url(target_version)
+            package_path = self._download_build(shell, build_url, package_name)
+            self._install_enterprise_analytics(
+                shell, package_path, product_info)
+            if not self._is_service_running(shell, product_info, max_wait=60):
+                self.fail("Node {} service not running after upgrade"
+                          .format(node.ip))
+        finally:
+            shell.disconnect()
+
+        self.assertTrue(
+            self.cluster_util.is_ns_server_running(node, 120),
+            "Node {} REST API not accessible after upgrade".format(node.ip))
+        _, new_node_info = ClusterRestAPI(node).node_details()
+        self.assertEqual(
+            new_node_info.get("nodeUUID"), node_uuid,
+            "nodeUUID of {} changed across upgrade".format(node.ip))
+        self.assertIn(
+            target_version, new_node_info.get("version", ""),
+            "Node {} is not on version {}".format(node.ip, target_version))
+        self.assertEqual(
+            new_node_info["storage"]["hdd"][0]["path"], data_path,
+            "Data path of {} changed across upgrade".format(node.ip))
+        self.log.info("Node {} upgraded in place to {}"
+                      .format(node.ip, target_version))
+
+    def _assert_var_symlink(self, node):
+        """
+        MB-76187: after EA -> OI, <OI install dir>/var must still be a symlink
+        to the EA var dir (the package upgrade used to remove it).
+        """
+        oi_var = self.PRODUCT_INFO["new"]["install_dir"] + "/var"
+        ea_var = self.PRODUCT_INFO["old"]["install_dir"] + "/var"
+        shell = RemoteMachineShellConnection(node)
+        try:
+            output, _ = shell.execute_command("readlink {}".format(oi_var))
+        finally:
+            shell.disconnect()
+        self.assertEqual(
+            [line.strip() for line in output], [ea_var],
+            "{} on {} is not a symlink to {}: {}"
+            .format(oi_var, node.ip, ea_var, output))
 
     def test_swap_rebalance_upgrade(self):
         """
@@ -1773,7 +1871,8 @@ class EnterpriseAnalyticsUpgrade(ColumnarOnPremBase):
                               .format(node.ip, node_version, self.upgrade_version))
 
         # Validate prodCompatVersion after upgrade
-        post_upgrade_version = self.upgrade_version.split("-")[0]
+        post_upgrade_version = self._get_expected_prod_compat_version(
+            self.upgrade_version)
         prod_compat_valid = self._validate_prod_compat_version(
             post_upgrade_version, label="Post-upgrade")
         self.assertTrue(
@@ -1963,7 +2062,8 @@ class EnterpriseAnalyticsUpgrade(ColumnarOnPremBase):
                               .format(node.ip, node_version, self.upgrade_version))
 
         # Validate prodCompatVersion after upgrade
-        post_upgrade_version = self.upgrade_version.split("-")[0]
+        post_upgrade_version = self._get_expected_prod_compat_version(
+            self.upgrade_version)
         prod_compat_valid = self._validate_prod_compat_version(
             post_upgrade_version, label="Post-upgrade")
         self.assertTrue(
@@ -2140,7 +2240,8 @@ class EnterpriseAnalyticsUpgrade(ColumnarOnPremBase):
                               .format(node.ip, node_version, self.upgrade_version))
 
         # Validate prodCompatVersion after upgrade
-        post_upgrade_version = self.upgrade_version.split("-")[0]
+        post_upgrade_version = self._get_expected_prod_compat_version(
+            self.upgrade_version)
         prod_compat_valid = self._validate_prod_compat_version(
             post_upgrade_version, label="Post-upgrade")
         self.assertTrue(
@@ -2191,3 +2292,29 @@ class EnterpriseAnalyticsUpgrade(ColumnarOnPremBase):
         self.log.info("Final cluster nodes: {}"
                       .format(", ".join(final_nodes)))
         self.log.info("=" * 60)
+
+    def test_ea_to_oi_next_upgrade(self):
+        """
+        MB-76187: a package upgrade must not remove the <OI install dir>/var
+        symlink left by the offline EA -> OI procedure.
+        Single node: pre_upgrade_version (EA) -> intermediate_version (OI,
+        offline EA -> OI procedure) -> post_upgrade_version (OI, in-place).
+        After each hop the var symlink, node UUID, data path and version
+        must be intact.
+        """
+        self.assertEqual(
+            len(self.cluster.nodes_in_cluster), 1,
+            "This test needs a single node cluster")
+        node = self.cluster.master
+        intermediate_version = self.input.param(
+            "intermediate_version", "3.0.0-1092")
+
+        self.log.info("Hop 1: offline EA -> OI, {} -> {}".format(
+            self.pre_upgrade_version, intermediate_version))
+        self._offline_upgrade_node(node, target_version=intermediate_version)
+        self._assert_var_symlink(node)
+
+        self.log.info("Hop 2: in-place OI upgrade, {} -> {}".format(
+            intermediate_version, self.upgrade_version))
+        self._inplace_upgrade_node(node, self.upgrade_version)
+        self._assert_var_symlink(node)
