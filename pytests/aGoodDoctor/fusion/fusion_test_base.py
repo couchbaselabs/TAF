@@ -483,6 +483,14 @@ class _FusionTestBase(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
         for bucket in cluster.buckets:
             uuid = getattr(bucket, "bucket_uuid", None)
             if not uuid:
+                try:
+                    info = RestConnection(cluster.master).get_bucket_details(
+                        bucket_name=bucket.name)
+                    uuid = bucket.bucket_uuid = info.get("uuid", None)
+                except Exception as e:
+                    self.log.warning(
+                        f"Could not fetch UUID for bucket {bucket.name}: {e}")
+            if not uuid:
                 self.log.warning(
                     f"Bucket '{bucket.name}' has no UUID — skipping S3 sync check")
                 continue

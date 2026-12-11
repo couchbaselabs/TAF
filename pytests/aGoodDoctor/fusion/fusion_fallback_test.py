@@ -367,11 +367,56 @@ class FusionFallbackInstanceTypeTests(_FusionTestBase):
             self.assertTrue(cluster.buckets,
                             f"skip_init=True but cluster {cluster.id} has no buckets")
         else:
+            self._apply_fusion_sync_threshold(cluster)
             create_end = int(self.input.param("num_items", 5000000))
             self.PrintStep(f"Loading {create_end} items for fusion rebalance on cluster {cluster.id}")
             self._load_data(cluster, create_start=0, create_end=create_end)
         self._wait_for_s3_uri(cluster)
         self._wait_for_s3_data_synced(cluster, timeout=self.sync_wait_timeout)
+        # Objects under kv/<uuid> only show the upload has started. A rebalance
+        # planned before the uploader catches up sees too little data and the
+        # CP runs a plain DCP rebalance, so wait for pending bytes to drain too.
+        self._wait_for_pending_bytes_zero(
+            cluster, timeout=self.sync_wait_timeout,
+            stable_threshold_bytes=int(self.input.param(
+                "pending_bytes_stable_threshold", 64 * 1024 * 1024)),
+            stable_secs=60)
+
+    def _apply_fusion_sync_threshold(self, cluster):
+        """
+        Set enableSyncThresholdMB from fusion_threshold_gib before the load.
+
+        The cluster default is 100 GB; data below the threshold is not synced to
+        the log store and the CP runs a DCP rebalance with no accelerators, so
+        no fusion ASG is created. Nothing is changed when the param is not set.
+        """
+        threshold_gib = self.input.param("fusion_threshold_gib", None)
+        if threshold_gib is None or str(threshold_gib) == "":
+            self.log.info("fusion_threshold_gib not set; leaving "
+                          "enableSyncThresholdMB as the cluster has it")
+            return
+        threshold_mb = int(float(threshold_gib) * 1024)
+        self.fusion_monitor.set_admin_credentials(cluster)
+        rest = FusionRestAPI(cluster.master)
+        status, current = rest.manage_fusion_settings()
+        self.assertTrue(status and isinstance(current, dict),
+                        f"GET /settings/fusion failed on {cluster.id}: {current}")
+        log_store_uri = current.get("logStoreURI")
+        status, content = rest.manage_fusion_settings(
+            log_store_uri=log_store_uri, enable_sync_threshold=threshold_mb)
+        self.assertTrue(status, f"POST /settings/fusion with enableSyncThresholdMB="
+                                f"{threshold_mb} failed on {cluster.id}: {content}")
+        status, applied = rest.manage_fusion_settings()
+        self.assertTrue(status and isinstance(applied, dict),
+                        f"GET /settings/fusion failed on {cluster.id}: {applied}")
+        self.assertEqual(applied.get("enableSyncThresholdMB"), threshold_mb,
+                         f"enableSyncThresholdMB read back as "
+                         f"{applied.get('enableSyncThresholdMB')}, expected {threshold_mb}")
+        self.assertEqual(applied.get("logStoreURI"), log_store_uri,
+                         f"logStoreURI changed while setting the threshold: was "
+                         f"{log_store_uri}, now {applied.get('logStoreURI')}")
+        self.log.info(f"enableSyncThresholdMB on {cluster.id}: "
+                      f"{current.get('enableSyncThresholdMB')} -> {threshold_mb}")
 
     def _rebalance_future(self, rebalance_task):
         """RebalanceTaskCapella never sets .completed; its future does."""
