@@ -100,6 +100,19 @@ class CBCluster(CouchbaseCluster):
             self.buckets.append(bucket_obj)
 
     def refresh_object(self, servers):
+        # Capella dedicated nodes carry a CapellaContext (server.capella)
+        # that CapellaClusterRestAPI / CapellaBucketHelper need. The servers
+        # passed in here are freshly built (eg: from get_nodes()), so carry
+        # the context over from the old node objects; otherwise every
+        # ClusterRestAPI(cluster.master) after a refresh raises
+        # CapellaContextMissing
+        capella_context = None
+        for node in [getattr(self, "master", None)] \
+                + list(getattr(self, "nodes_in_cluster", None) or []):
+            capella_context = getattr(node, "capella", None)
+            if capella_context is not None:
+                break
+
         self.kv_nodes = list()
         self.fts_nodes = list()
         self.cbas_nodes = list()
@@ -113,6 +126,9 @@ class CBCluster(CouchbaseCluster):
             server.type = self.type
             if self.type != "default":
                 server.memcached_port = "11207"
+            if capella_context is not None \
+                    and getattr(server, "capella", None) is None:
+                server.capella = capella_context
             if "Data" in server.services or "kv" in server.services:
                 self.kv_nodes.append(server)
             if "Query" in server.services or "n1ql" in server.services:
