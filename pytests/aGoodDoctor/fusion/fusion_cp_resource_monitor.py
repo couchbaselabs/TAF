@@ -422,6 +422,18 @@ class FusionCPResourceMonitor:
             if len(volumes) == 0:
                 self.log.info(f"No ebs volumes found for cluster {cluster.id}. CP has cleaned all the ebs guest volumes.")
                 return True
+            # A volume in 'deleting' has already been detached and DeleteVolume issued —
+            # the CP's part is done and the rest is up to EBS, which has been seen holding
+            # a 50 GiB guest volume in 'deleting' for over 75 minutes (cloud-TAF #20023,
+            # DeleteVolume issued 5 minutes after teardown started). Don't fail the CP
+            # cleanup on that; only volumes still in-use / available count as not cleaned.
+            if all(v.get('State') == 'deleting' for v in volumes):
+                self.log.warning(
+                    f"CP has cleaned all the ebs guest volumes on cluster {cluster.id}; "
+                    f"{len(volumes)} volume(s) still in EBS 'deleting' state "
+                    f"(DeleteVolume issued, waiting on AWS): "
+                    f"{sorted(v.get('VolumeId') for v in volumes)}")
+                return True
             table = PrettyTable()
             table.field_names = ["Volume ID", "Size (GiB)", "IOPS", "State", "Instance", "Public IP", "Create Time", "Fusion Rebalance"]
             for volume in sorted(volumes, key=lambda x: x.get('CreateTime') or ''):

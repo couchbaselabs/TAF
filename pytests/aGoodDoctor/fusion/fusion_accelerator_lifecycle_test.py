@@ -523,7 +523,13 @@ class FusionAcceleratorLifecycleTest(_FusionTestBase):
                 if fractions:
                     progress = 100.0 * sum(fractions) / len(fractions)
 
-        status, tasks = rest.cluster_tasks()
+        # On a dedicated cluster ClusterRestAPI is CapellaClusterRestAPI, whose
+        # cluster_tasks() reports a synthetic 'running' rebalance for as long as the
+        # Capella cluster is not healthy — i.e. through the CP-only phases 4-6 this
+        # method exists to tell apart. node_cluster_tasks() is /pools/default/tasks
+        # exactly as ns_server reports it.
+        tasks_fn = getattr(rest, "node_cluster_tasks", rest.cluster_tasks)
+        status, tasks = tasks_fn()
         if status and isinstance(tasks, list):
             for task in tasks:
                 if task.get("type") != "rebalance":
