@@ -298,6 +298,7 @@ done, not that phase 6 (transfer to a KV node) has happened yet.
 import datetime
 import json
 import re
+import shlex
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -2059,7 +2060,7 @@ class FusionCPResiliencyTest(FusionAcceleratorLifecycleTest):
         s3_bucket_name, _ = self._capture_s3_log_store_baseline()
         self._load_above_threshold()
 
-        low_rate = int(self.input.param("kv_terminate_migration_rate_limit", 1048576))
+        low_rate = int(self.input.param("kv_terminate_migration_rate_limit", 8388608))
         default_rate = int(self.input.param("fusion_migration_rate_limit", 78643200))
         migration_start_timeout = int(self.input.param("migration_start_timeout", 600))
         recovery_timeout = int(
@@ -2632,17 +2633,33 @@ class FusionCPResiliencyTest(FusionAcceleratorLifecycleTest):
         vBuckets are read in batches in one SSM call each, and only "<vb> <logID>" comes
         back, so the output stays well under the SSM stdout limit. A vBucket with no
         checkpoint (nothing synced yet) maps to "".
+
+        chronicle://localhost:8091 needs the cluster admin credentials: without them every
+        call gets "Unexpected HTTP status code 401" and no vBucket has a checkpoint. The
+        password goes in on stdin (--password-stdin) so it is not on the node's command
+        line. A vBucket whose metadata_dump fails is reported as an error with the tool's
+        own output, never as "no checkpoint".
         """
-        ids = {}
+        self.fusion_monitor.set_admin_credentials(self.cluster)
+        user = shlex.quote(self.cluster.master.rest_username)
+        password = shlex.quote(self.cluster.master.rest_password)
+        ids, errors = {}, {}
         for start in range(0, len(vbuckets), batch):
             chunk = " ".join(str(v) for v in vbuckets[start:start + batch])
             cmd = (
                 f"for vb in {chunk}; do "
-                f"out=$(sudo {self._METADATA_DUMP} --uri chronicle://localhost:8091 "
-                f"--volume-id kv/{bucket_uuid}/kvstore-$vb 2>/dev/null); "
+                f"out=$(printf '%s' {password} | sudo {self._METADATA_DUMP} "
+                f"--uri chronicle://localhost:8091 --username {user} --password-stdin "
+                f"--volume-id kv/{bucket_uuid}/kvstore-$vb 2>&1); rc=$?; "
+                "if [ $rc -ne 0 ]; then "
+                "echo \"CKERR $vb rc=$rc $(printf '%s' \"$out\" | tr '\\n' ' ' | cut -c1-200)\"; "
+                "continue; fi; "
                 "id=$(printf '%s' \"$out\" | python3 -c "
                 "'import sys,json; d=json.load(sys.stdin); "
-                "print((d.get(\"checkpoint\") or {}).get(\"logID\", \"\"))' 2>/dev/null); "
+                "print((d.get(\"checkpoint\") or {}).get(\"logID\", \"\"))' 2>&1); "
+                "if [ $? -ne 0 ]; then "
+                "echo \"CKERR $vb unparsable $(printf '%s' \"$out\" | tr '\\n' ' ' | cut -c1-200)\"; "
+                "continue; fi; "
                 "echo \"CKPT $vb ${id:--}\"; done")
             result = self.fusion_aws_util.ec2.run_shell_command(
                 instance_id, cmd, timeout=900)
@@ -2652,9 +2669,16 @@ class FusionCPResiliencyTest(FusionAcceleratorLifecycleTest):
                     f"{instance_id}: rc={result.get('return_code')} "
                     f"stderr={result.get('stderr', '')[:500]!r}")
             for line in (result.get("stdout") or "").splitlines():
-                parts = line.split()
+                parts = line.split(None, 2)
                 if len(parts) == 3 and parts[0] == "CKPT":
                     ids[int(parts[1])] = "" if parts[2] == "-" else parts[2]
+                elif len(parts) >= 2 and parts[0] == "CKERR":
+                    errors[int(parts[1])] = parts[2] if len(parts) == 3 else ""
+        if errors:
+            sample = dict(sorted(errors.items())[:3])
+            raise Exception(
+                f"metadata_dump failed for {len(errors)} of {len(vbuckets)} vBucket(s) on "
+                f"{instance_id}, e.g. {sample}")
         return ids
 
     def _get_memcached_global(self, key):
@@ -2743,6 +2767,7 @@ class FusionCPResiliencyTest(FusionAcceleratorLifecycleTest):
 
         prior_rate = self._get_memcached_global("fusion_sync_rate_limit")
         restore_rate = prior_rate if prior_rate not in (None, 0, "0") else 78643200
+        checkpoints = {}
         try:
             with self._stage("CK1: pause sync, checkpoints stop moving"):
                 self.assertTrue(
@@ -2772,6 +2797,13 @@ class FusionCPResiliencyTest(FusionAcceleratorLifecycleTest):
                 self.log.info(
                     f"[CK1] {len(checkpoints)} of {num_vbuckets} kvstores have a checkpoint "
                     f"log, e.g. {dict(list(checkpoints.items())[:3])}")
+
+            if not checkpoints:
+                # Nothing was found to delete, so a rebalance would only show the normal
+                # fusion path and report it as CK3/CK4 errors that mean nothing.
+                self._assert_no_stage_issues()
+                self.fail("CK1 found no checkpoint log to delete — not starting the "
+                          "rebalance")
 
             with self._stage("CK2: delete each kvstore's checkpoint log from S3"):
                 prefix = f"kv/{bucket.bucket_uuid}/"
