@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 from BucketLib.bucket import Bucket
 from TestInput import TestInputSingleton
 from cb_server_rest_util.backup.backup_api import BackupRestApi
+from cb_server_rest_util.buckets.buckets_api import BucketRestApi
+from cb_server_rest_util.cluster_nodes.cluster_nodes_api import ClusterRestAPI
 from global_vars import logger
 from couchbase_utils.cb_tools.cbbackupmgr import CbBackupMgr
 from couchbase_utils.cb_tools.cbcontbk import CbContBk
@@ -29,6 +31,10 @@ CLOUD_PROVIDER_CLASSES = {
 # cbbackup_test / cont_bkp_test values backed by a filesystem the cluster
 # nodes can see, and which is therefore created/removed over a shell.
 LOCAL_BACKUP_MODES = ("single_node", "NFS")
+
+MIB = 1024 * 1024
+# KV's default mem_high_wat: above it the item pager evicts
+MEM_HIGH_WATERMARK = 0.85
 
 
 class BackupLocation(object):
@@ -492,7 +498,10 @@ class ContinuousBackupUtil(object):
         Assumes the repo exists with a base backup (the base class sets this
         up when cont_bkp_test is set) and that loads have finished. Waits for
         the activity end to cover now, then restores "end". Fails on a
-        cbcontbk error or count mismatch. Restore buckets are kept.
+        cbcontbk error or count mismatch.
+
+        A passed restore bucket is dropped and any quota lent for it given
+        back (see _borrow_quota). A failed one is kept for inspection.
 
         Args:
             bucket_util: BucketUtil instance for bucket operations
@@ -534,6 +543,7 @@ class ContinuousBackupUtil(object):
         for bucket in to_restore:
             restore_bucket_name = f"restore_{bucket.name}"
             self.log.info(f"Performing continuous restore (PITR) for bucket: {bucket.name}")
+            loan = self._borrow_quota(bucket_util, cluster, bucket.ramQuotaMB)
             self._create_restore_bucket(bucket_util, cluster, restore_bucket_name, bucket)
             try:
                 cluster_host = f"http://{cluster.master.ip}:8091"
@@ -572,6 +582,7 @@ class ContinuousBackupUtil(object):
                 raise e
             except Exception as e:
                 raise AssertionError(f"Continuous restore verification failed for {bucket.name}: {e}\n{traceback.format_exc()}")
+            self._drop_restore_bucket(bucket_util, cluster, restore_bucket_name, loan)
 
         self.log.info("Backup and restore verification completed successfully")
         self.log.info("=" * 80)
@@ -590,6 +601,59 @@ class ContinuousBackupUtil(object):
                    for scope, collections in stats.items()
                    if isinstance(collections, dict) and scope != "_system"
                    for collection in collections.values())
+
+    def _borrow_quota(self, bucket_util, cluster, ram_quota_mb):
+        """
+        Free ram_quota_mb of KV quota per node for a restore bucket.
+
+        Specs often fill the node quota, and TAF's default KV quota
+        (mcdMemoryReserved, 80% of RAM) is ns_server's maximum on QE's small
+        VMs, so the shortfall is lent by the bucket that can spare most.
+        Returns (lender, its quota to give back), or None if the room was
+        already free.
+        """
+        _, pools = ClusterRestAPI(cluster.master).cluster_details()
+        ram = pools["storageTotals"]["ram"]
+        free_mb = (ram["quotaTotalPerNode"] - ram["quotaUsedPerNode"]) // MIB
+        short_mb = ram_quota_mb - free_mb
+        if short_mb <= 0:
+            return None
+
+        lender, spare_mb = max(
+            ((bucket, self._spare_quota_mb(cluster, bucket))
+             for bucket in cluster.buckets),
+            key=lambda lender_spare: lender_spare[1])
+        if spare_mb < short_mb:
+            raise AssertionError(
+                f"No room for a {ram_quota_mb} MB restore bucket: {free_mb} MB "
+                f"free per node, and {lender.name} can lend only {spare_mb} MB")
+        self.log.info(f"Lending {short_mb} MB per node of {lender.name}'s "
+                      f"quota to the restore bucket")
+        lender_quota_mb = lender.ramQuotaMB
+        bucket_util.update_bucket_property(
+            cluster.master, lender, ram_quota_mb=lender_quota_mb - short_mb)
+        return lender, lender_quota_mb
+
+    @staticmethod
+    def _spare_quota_mb(cluster, bucket):
+        """Per-node quota the bucket can lend while staying under its high
+        watermark, so lending evicts nothing."""
+        _, info = BucketRestApi(cluster.master).get_bucket_info(bucket.name)
+        mem_used_per_node = info["basicStats"]["memUsed"] / len(info["nodes"])
+        return int((info["quota"]["rawRAM"]
+                    - mem_used_per_node / MEM_HIGH_WATERMARK) // MIB)
+
+    def _drop_restore_bucket(self, bucket_util, cluster, restore_bucket_name,
+                             loan):
+        """Drop a passed restore bucket and give back the quota lent for it."""
+        restore_bucket = bucket_util.get_bucket_obj(cluster.buckets,
+                                                    restore_bucket_name)
+        if not bucket_util.delete_bucket(cluster, restore_bucket):
+            raise AssertionError(f"Failed to drop {restore_bucket_name}")
+        if loan:
+            lender, lender_quota_mb = loan
+            bucket_util.update_bucket_property(
+                cluster.master, lender, ram_quota_mb=lender_quota_mb)
 
     def _create_restore_bucket(self, bucket_util, cluster, restore_bucket_name, source_bucket):
         """Create the restore bucket like source_bucket. The source is kept:
