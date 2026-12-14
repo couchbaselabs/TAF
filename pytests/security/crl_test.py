@@ -4740,6 +4740,10 @@ class CRLTest(CRLBase):
         internal_cert_path = self._write_temp_pem(self.crl_utils.cert_to_pem(internal_cert))
         internal_key_path = self._write_temp_pem(self.crl_utils.key_to_pem(internal_key))
         internal_filename = "bypass_internal_identity.pem"
+        # Clear the race-fixture CRL first: same CA, and likely the same
+        # thisUpdate second, so it could be consulted instead of this one
+        # and report the internal cert as not revoked.
+        self._cleanup_created_files()
         status, content = self.crl_utils.revoke_and_upload(
             self.rest, self.ca_cert, self.ca_key, [internal_serial], internal_filename,
             crl_number=1,
