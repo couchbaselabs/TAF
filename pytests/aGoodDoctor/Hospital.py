@@ -170,9 +170,10 @@ class Murphy(BaseTestCase, OPD, WorkloadTemplateMixin):
         self.drBackup = None
         self.drContBackup = None
         self.continuous_backup_timestamps = list()
-        # Failed backup/restore attempts, reported by
-        # fail_on_backup_restore_failures() at the end of the test
-        self.backup_restore_failures = []
+        # Runs and retries backups/restores (built in setup_backup_tools()),
+        # keeping the failed attempts that fail_on_backup_restore_failures()
+        # reports at the end of the test
+        self.backup_retrier = None
 
         self.continuous_backup_strategy = self.input.param("continuous_backup_strategy", None)
         if self.continuous_backup_strategy not in [None, "incremental_backup"]:

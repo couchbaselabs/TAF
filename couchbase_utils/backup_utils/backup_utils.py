@@ -1,10 +1,13 @@
+import os
 import re
 import time
 import traceback
 from datetime import datetime, timedelta, timezone
+from typing import NamedTuple
 
 from BucketLib.bucket import Bucket
 from TestInput import TestInputSingleton
+from common_lib import sleep
 from cb_server_rest_util.backup.backup_api import BackupRestApi
 from cb_server_rest_util.buckets.buckets_api import BucketRestApi
 from cb_server_rest_util.cluster_nodes.cluster_nodes_api import ClusterRestAPI
@@ -913,6 +916,216 @@ class BackupMgrUtil(CbBackupMgr):
         cleanup_cmd = "rm -rf {0}/".format(archive)
         self.log.info("Manual cleanup with command: {}".format(cleanup_cmd))
         self.shellConn.execute_command(cleanup_cmd)
+
+
+class BackupRestoreFailure(NamedTuple):
+    """One failed backup/restore attempt (see BackupToolRetrier)."""
+    operation: str  # e.g. "cbcontbk restore to 2026-12-04T13:25:00Z"
+    attempt: int  # 1-based
+    flag: str  # "", "--resume" or "--purge"
+    time: str  # UTC start of the attempt
+    error: str
+    logs: tuple  # local paths of the logs collected right after it
+
+
+class BackupToolRetrier:
+    """
+    Runs cbbackupmgr/cbcontbk backups and restores, retrying a failure up
+    to RETRIES times with --resume, then as many times with --purge.
+
+    Every failed attempt is logged and kept in `failures`, with the tool's
+    collect-logs zip copied to logs_folder right after it, so a test can
+    fail at its end even when a retry made it good.
+    """
+    RETRIES = 5
+    RETRY_WAIT = 30  # seconds between attempts
+    # cbcontbk's restore staging dir (-d). Both tools' collect-logs zips go
+    # here too.
+    TMP_DIR = "/data/tmp"
+    # What holds the archive's lock while it runs, per tool. "[c]" keeps
+    # pgrep from matching the shell running it.
+    TOOL_PROCESS = {"cbbackupmgr": "[c]bbackupmgr (backup|restore)",
+                    "cbcontbk": "[c]bcontbk restore"}
+
+    def __init__(self, cbbackupmgr, cbcontbk, archive, cont_backup_location,
+                 logs_folder, collect_logs, exit_timeout, log=None):
+        """
+        cbbackupmgr, cbcontbk: CLI wrappers on the backup node
+            (BackupMgrUtil, CbContBk); cbcontbk is None without continuous
+            backup.
+        archive, cont_backup_location: what collect-logs reads.
+        collect_logs: collect logs after each failed attempt
+            (get-cbcollect-info).
+        exit_timeout: seconds to wait for a tool to exit after an attempt
+            raised.
+        """
+        self.managers = {"cbbackupmgr": cbbackupmgr, "cbcontbk": cbcontbk}
+        self.archive = archive
+        self.cont_backup_location = cont_backup_location
+        self.logs_folder = logs_folder
+        self.collect_logs = collect_logs
+        self.exit_timeout = exit_timeout
+        self.log = log or logger.get("test")
+        self.failures = []
+
+    @staticmethod
+    def tool_error(output, error):
+        """
+        Why a cbbackupmgr/cbcontbk command failed, or None if it succeeded.
+
+        The wrappers only log a failure and return (output, error). It shows
+        as stderr, no output, or an output line starting with "error". A
+        healthy run's summary table cells start with "|".
+        """
+        error_lines = [line.strip() for line in output or []
+                       if line.strip().lower().startswith("error")]
+        if error_lines:
+            return "; ".join(error_lines)
+        if error:
+            return "stderr: " + " ".join(error)
+        if not output:
+            return "no output"
+        return None
+
+    @staticmethod
+    def tool_unfinished(tool, output):
+        """
+        Why a backup/restore that reported no error still didn't finish, or
+        None if it did. A killed one (OOM, node restart) prints no error,
+        only cut-off progress output.
+
+        cbbackupmgr ends with "<Backup|Restore> completed successfully".
+        cbcontbk prints no such line; a finished restore ends with its
+        summary table.
+        """
+        lines = [line.strip() for line in output or [] if line.strip()]
+        if tool == "cbbackupmgr":
+            finished = any("completed successfully" in line for line in lines)
+        else:
+            finished = bool(lines) and lines[-1].startswith("|")
+        if finished:
+            return None
+        return f"didn't finish, output stops at: {lines[-1] if lines else ''!r}"
+
+    def run(self, tool, operation, command):
+        """
+        Run a backup or restore, retrying a failure.
+
+        tool: "cbbackupmgr" or "cbcontbk", whose logs a failure collects.
+        command(resume, purge): runs it once, returns (output, error).
+
+        Raises AssertionError if every attempt fails, listing every failed
+        attempt so far: what follows needs this backup or restore.
+        """
+        flags = ([""] + ["--resume"] * self.RETRIES
+                 + ["--purge"] * self.RETRIES)
+        for attempt, flag in enumerate(flags, start=1):
+            if attempt > 1:
+                sleep(self.RETRY_WAIT,
+                      f"Wait before retrying {operation} with {flag}")
+            started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            raised = False
+            try:
+                output, error = command(resume=flag == "--resume",
+                                        purge=flag == "--purge")
+                reason = (self.tool_error(output, error)
+                          or self.tool_unfinished(tool, output))
+            except Exception as e:
+                raised = True
+                reason = f"{type(e).__name__}: {e}"
+            if reason is None:
+                if attempt > 1:
+                    self.log.warning(f"{operation} succeeded on attempt "
+                                     f"{attempt} ({flag})")
+                return
+            failure = BackupRestoreFailure(
+                operation, attempt, flag, started, reason,
+                tuple(self._collect_logs(tool)))
+            self.log.critical("Backup/restore attempt failed: "
+                              + self.describe(failure))
+            self.failures.append(failure)
+            if raised:
+                # E.g. an SSH read timeout: the command can still be running
+                # and would hold the archive's lock against the retry
+                self._wait_for_exit(tool)
+        raise AssertionError(f"{operation} failed all {len(flags)} attempts. "
+                             f"Every failed backup/restore attempt so far:\n"
+                             + self.report())
+
+    def describe(self, failure):
+        if failure.logs:
+            logs = ", ".join(failure.logs)
+        elif self.collect_logs:
+            logs = "none, collection failed (see test log)"
+        else:
+            logs = "not collected (get-cbcollect-info=False)"
+        return (f"{failure.operation}, attempt {failure.attempt} "
+                f"({failure.flag or 'no flag'}) at {failure.time}: "
+                f"{failure.error}. Logs: {logs}")
+
+    def report(self):
+        """Every failed attempt so far, one numbered line each."""
+        return "\n".join(
+            f"  {number}. {self.describe(failure)}"
+            for number, failure in enumerate(self.failures, start=1))
+
+    def _collect_logs(self, tool):
+        """
+        Collect `tool`'s logs right after a failed attempt and copy them to
+        logs_folder, as teardown_backup_locations() does for a failed test.
+        Returns the copied paths; none unless collect_logs.
+
+        Both tools write their zip to TMP_DIR. For cbcontbk that is the
+        restore's staging dir, so the zip holds the failed restore's own
+        log. A copied zip is removed from the node, so the next collection
+        only finds its own.
+        """
+        if not self.collect_logs:
+            return []
+        mgr = self.managers[tool]
+        shell = mgr.shellConn
+        remote_dir = self.TMP_DIR
+
+        def remote_zips():
+            output, _ = shell.execute_command(
+                f"ls {remote_dir}/*.zip 2>/dev/null")
+            return {line.strip().split("/")[-1] for line in output
+                    if line.strip()}
+
+        paths = []
+        try:
+            shell.execute_command(f"mkdir -p {remote_dir}")
+            before = remote_zips()
+            if tool == "cbbackupmgr":
+                mgr.collect_logs(archive_dir=self.archive,
+                                 output_dir=remote_dir)
+            else:
+                mgr.collect_logs(location=self.cont_backup_location,
+                                 temp_dir=remote_dir)
+            for name in sorted(remote_zips() - before):
+                if shell.get_file(remote_dir, name, self.logs_folder):
+                    shell.execute_command(f"rm -f {remote_dir}/{name}")
+                    paths.append(os.path.join(self.logs_folder, name))
+                else:
+                    paths.append(f"{shell.ip}:{remote_dir}/{name} "
+                                 f"(copy failed)")
+        except Exception as e:
+            self.log.error(f"Collecting {tool} logs failed: {e}")
+        return paths
+
+    def _wait_for_exit(self, tool):
+        """Wait, up to exit_timeout, for `tool` to stop running."""
+        shell = self.managers[tool].shellConn
+        pattern = self.TOOL_PROCESS[tool]
+        deadline = time.time() + self.exit_timeout
+        while time.time() < deadline:
+            output, _ = shell.execute_command(f"pgrep -f '{pattern}'")
+            if not output:
+                return
+            sleep(60, f"Waiting for {tool} to exit before retrying")
+        self.log.warning(f"{tool} still running after {self.exit_timeout}s; "
+                         f"retrying anyway")
+
 
 class BackupServiceUtil(object):
     def __init__(self, cluster, backup_node=None):

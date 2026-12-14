@@ -9,17 +9,18 @@ model: inherit
 
 # backup_utils
 
-Backup/restore utilities for Couchbase Server clusters. Three classes:
+Backup/restore utilities for Couchbase Server clusters. Four classes:
 
 1. **`BackupMgrUtil`** — cbbackupmgr CLI operations
 2. **`ContinuousBackupUtil`** — continuous backup (PITR)
-3. **`BackupUtil`** — REST-based repo management
+3. **`BackupToolRetrier`** — runs cbbackupmgr/cbcontbk backups and restores with `--resume`/`--purge` retries
+4. **`BackupUtil`** — REST-based repo management
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `backup_utils.py` | `BackupMgrUtil`, `ContinuousBackupUtil`, `BackupUtil` |
+| `backup_utils.py` | `BackupMgrUtil`, `ContinuousBackupUtil`, `BackupToolRetrier`, `BackupUtil` |
 
 ## BackupMgrUtil
 
@@ -87,6 +88,21 @@ cb_util.cleanup_continuous_backup("s3://my-bucket/cont-backup-dir")
 ```
 
 See [cloud_provider_utils/AGENTS.md](../cloud_provider_utils/AGENTS.md), [cb_tools/AGENTS.md](../cb_tools/AGENTS.md).
+
+## BackupToolRetrier
+
+Runs a cbbackupmgr/cbcontbk backup or restore. A failure is retried up to `RETRIES` (5) times with `--resume`, then as many times with `--purge`, `RETRY_WAIT` (30s) apart. Used by the volume tests (`pytests/aGoodDoctor/opd.py`, `self.backup_retrier`).
+
+- `__init__(cbbackupmgr, cbcontbk, archive, cont_backup_location, logs_folder, collect_logs, exit_timeout, log=None)`:
+  - `cbbackupmgr` is a `BackupMgrUtil`, and `cbcontbk` is a `CbContBk` (`None` without continuous backup).
+  - `archive` and `cont_backup_location` are what collect-logs reads.
+
+| Method | What it does |
+|---|---|
+| `tool_error(output, error)` (static) | Why a command failed: an output line starting with "error", stderr, or no output. `None` if it succeeded |
+| `tool_unfinished(tool, output)` (static) | Why a command with no error still didn't finish. cbbackupmgr has no "completed successfully" line; cbcontbk's output doesn't end with its summary table. A killed command prints no error |
+| `run(tool, operation, command)` | `command(resume, purge)` runs it once and returns `(output, error)`. Each failed attempt is logged and appended to `failures` (`BackupRestoreFailure`). With `collect_logs`, the tool's collect-logs zip, written to `TMP_DIR` (`/data/tmp`), is copied to `logs_folder`. After an exception it waits up to `exit_timeout` for the tool's process to exit, since it holds the archive's lock. Raises `AssertionError` listing every failed attempt if all 11 fail |
+| `report()` | Every failed attempt so far, one numbered line each |
 
 ## BackupUtil
 
