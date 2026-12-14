@@ -30,8 +30,8 @@ ways:
 | `cbbackupmgr_base.py` | `CbBackupMgrBase(CollectionBase)` | Shared base: dataset (one bucket, one collection per repository, distinct counts), archive root, per-archive staging dirs, masked cbbackupmgr runner, `info --json` parsing, stored-object inventory + per-repository comparison, interrupt, restore verification, problem collection |
 | `repository_isolation_test.py` | `CbBackupMgrRepositoryIsolationTest(CbBackupMgrBase)` | 2 tests: repository/archive removal and existence checks (MB-74864); every backup-level operation |
 
-Conf: `conf/backup_restore/cbbackupmgr_repository_isolation.conf` (AWS P0,
-GCP / Azure / local P1).
+Conf: `conf/backup_restore/cbbackupmgr_repository_isolation.conf` (3 nodes;
+AWS P0, GCP / Azure / local P1).
 
 ---
 
