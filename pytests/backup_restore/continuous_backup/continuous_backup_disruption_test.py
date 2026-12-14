@@ -35,10 +35,10 @@ test (sequoia tests/continuous_backup):
   ContinuousBackupCliTest.test_bucket_create_with_continuous_backup_via_cli
       MB-72105 - couchbase-cli bucket-create with continuous backup enabled.
 
-Param for every test that restores:
-  restore_everything  False leaves out the final restore to "everything"
-                      (default True). For builds whose cbcontbk does not
-                      accept "-T everything".
+From 8.5.0-1525 (MB-73316) cbcontbk restores only data inside closed
+activity intervals, so every wait for the continuous backup is
+_wait_for_continuous_backup_catchup() called after the load it covers, and
+the latest restore point is "-T end".
 
 Note: PITR is supported only on Magma buckets. All tests use
       bucket_spec=single_bucket.continuous_backup_tests which enforces Magma.
@@ -77,17 +77,16 @@ class ContinuousBackupDisruptionTest(ContinuousBackupClusterOpsTest):
     # ------------------------------------------------------------------
 
     def _settle_baseline(self):
-        """Wait once, before the first disruption, for the continuous backup
-        to have uploaded the data loaded in setUp.
+        """Load, then wait once, before the first disruption, for the
+        activity end to cover it.
 
         A disruption that lands before the first upload of a vBucket is a
         different, already tracked, case (MB-74830, MB-72918). Settling once
         here keeps these tests on what they are meant to check: disruptions
         that land while a backup that is already running keeps uploading.
         Nothing is settled before any later disruption."""
-        mutation_time = time.time()
         self._load_data_and_get_count()
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        self._wait_for_continuous_backup_catchup()
 
     def _start_async_load(self, create_percent=None):
         """Start the spec doc load without waiting for it, so the caller can
@@ -156,36 +155,28 @@ class ContinuousBackupDisruptionTest(ContinuousBackupClusterOpsTest):
         self._checkpoints.append((label, timestamp, count))
 
     def _restore_and_verify_checkpoints(self, restore_prefix):
-        """PITR restore to every recorded checkpoint, then to "everything",
-        each into an empty bucket, and compare item counts."""
+        """PITR restore to every recorded checkpoint, then to "end", each
+        into an empty bucket, and compare item counts."""
         output, error = self.backup_mgr.backup(
             self.backup_archive_dir, self.backup_repo_name,
             obj_staging_dir=self.obj_staging_dir_cbbackup)
         self._assert_cbbackupmgr_succeeded(output, error, "backup")
 
-        # "-T everything" needs the continuous log to hold data newer than
-        # the traditional backup just taken (see the same step in
-        # ContinuousBackupClusterOpsTest). This catch-up wait is also what
-        # fails the test if continuous backup never recovers from the
-        # disruption and stops uploading.
-        mutation_time = time.time()
+        # "-T end" needs log data newer than the traditional backup just
+        # taken and reaches only closed activity intervals (see the same step
+        # in ContinuousBackupClusterOpsTest). This wait also fails the test if
+        # continuous backup never recovers from the disruption.
         self._load_data_and_get_count()
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        self._wait_for_continuous_backup_catchup()
         count_latest = self.bucket_util.get_buckets_item_count(
             self.cluster, self.bucket.name)
 
         self._restore_recorded_checkpoints(restore_prefix, count_latest)
 
     def _restore_recorded_checkpoints(self, restore_prefix, count_latest):
-        """PITR restore to every recorded checkpoint, then to "everything",
-        each into an empty bucket, and compare item counts. The caller has
-        already made sure the continuous log extends past the last
-        checkpoint.
-
-        restore_everything=False leaves out the restore to "everything".
-        8.1.0-2426 rejects it ("could not parse target time: parsing time
-        "everything""), so a run on a build that old would otherwise fail
-        every test at this step whatever the checkpoint restores showed."""
+        """PITR restore to every recorded checkpoint, then to "end", each
+        into an empty bucket, and compare item counts. The caller has
+        already waited for the activity end to cover the last checkpoint."""
         restore_name = f"{restore_prefix}_{int(time.time())}"
         for label, timestamp, count in self._checkpoints:
             self.log.info(f"PITR to checkpoint '{label}' ({timestamp}), "
@@ -195,17 +186,13 @@ class ContinuousBackupDisruptionTest(ContinuousBackupClusterOpsTest):
                           f"{count} items")
             self._delete_restore_bucket(restore_name)
 
-        if not self.input.param("restore_everything", True):
-            self.log.info('Not restoring to "everything": '
-                          "restore_everything=False")
-            return
-        self.log.info("PITR to everything (latest)")
+        self.log.info('PITR to "end" (latest)')
         self._restore_and_verify_count(restore_name, None, count_latest)
-        self.log.info(f"Everything restore verified: {count_latest} items")
+        self.log.info(f'"end" restore verified: {count_latest} items')
 
     def _restore_and_verify_count(self, restore_name, timestamp, count):
-        """PITR restore to `timestamp` (None: everything) into a new bucket
-        and compare its item count with `count`."""
+        """PITR restore to `timestamp` (None: "end") into a new bucket and
+        compare its item count with `count`."""
         self._create_restore_bucket(restore_name)
         self._pitr_restore_to_new_bucket(restore_name, timestamp)
         self.bucket_util._wait_for_stats_all_buckets(
@@ -353,8 +340,8 @@ class ContinuousBackupDisruptionTest(ContinuousBackupClusterOpsTest):
           2. For each cycle: start the doc load, graceful failover of one
              non-master KV node, set the recovery type, rebalance, wait for
              the load, checkpoint.
-          3. PITR restore to every checkpoint and to everything; verify the
-             item count of each.
+          3. PITR restore to every checkpoint and to "end"; verify the item
+             count of each.
         """
         recovery_type = self.input.param("recovery_type", "delta")
         cycles = self.input.param("failover_cycles", 2)
@@ -401,8 +388,8 @@ class ContinuousBackupDisruptionTest(ContinuousBackupClusterOpsTest):
           1. Start the doc load and gracefully fail over one non-master KV
              node; recover it; rebalance; wait for the load.
           2. Checkpoint: a timestamp after the failover, and the item count.
-          3. Load again and wait for the continuous backup to cover it, so
-             the checkpoint lies inside the backed-up range.
+          3. Load again and wait for the activity end to cover it, so the
+             checkpoint lies inside the restorable range.
           4. PITR restore to the checkpoint from the setUp traditional
              backup; verify the item count.
         """
@@ -411,9 +398,8 @@ class ContinuousBackupDisruptionTest(ContinuousBackupClusterOpsTest):
         self._node_change_under_load("failover", recovery_type=recovery_type)
         self._checkpoint(f"after failover and {recovery_type} recovery")
 
-        mutation_time = time.time()
         self._load_data_and_get_count()
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        self._wait_for_continuous_backup_catchup()
 
         label, timestamp, count = self._checkpoints[0]
         restore_name = f"restore_early_gfo_{int(time.time())}"
@@ -446,8 +432,8 @@ class ContinuousBackupDisruptionTest(ContinuousBackupClusterOpsTest):
           1. Settle once; checkpoint.
           2. For each step: start the doc load, run the rebalance, wait for
              the load, checkpoint.
-          3. PITR restore to every checkpoint and to everything; verify the
-             item count of each.
+          3. PITR restore to every checkpoint and to "end"; verify the item
+             count of each.
         """
         sequence = [step for step in str(self.input.param(
             "rebalance_sequence", "out:in:swap")).split(":") if step]
@@ -489,15 +475,17 @@ class ContinuousBackupDisruptionTest(ContinuousBackupClusterOpsTest):
         Flow:
           1. Settle once; checkpoint.
           2. Move vBuckets: run each step of vbucket_moves with the doc
-             load running.
+             load running; wait for the activity end to cover the load, as
+             disabling continuous backup cuts off what it doesn't cover
+             (8.5.0-1525+).
           3. Count the unhandled-event lines in cont_backup.log and
              info.log on every KV node; disable continuous backup; wait one
              backup interval; count again. Any new line fails the test.
-          4. Enable continuous backup; load; wait for the continuous backup
-             to cover the load. This wait fails the test if uploads did not
+          4. Enable continuous backup; load; wait for the activity end to
+             cover the load. This wait fails the test if uploads did not
              resume.
-          5. PITR restore to the checkpoint and to everything; verify the
-             item count of each.
+          5. PITR restore to the checkpoint and to "end"; verify the item
+             count of each.
         """
         moves = [step for step in str(self.input.param(
             "vbucket_moves", "out:in")).split(":") if step]
@@ -509,6 +497,7 @@ class ContinuousBackupDisruptionTest(ContinuousBackupClusterOpsTest):
             self._node_change_under_load(step)
         self.bucket_util._wait_for_stats_all_buckets(
             self.cluster, self.cluster.buckets)
+        self._wait_for_continuous_backup_catchup()
 
         errors_before = self._contbk_event_error_lines()
         self._set_continuous_backup_enabled(False)
@@ -532,9 +521,8 @@ class ContinuousBackupDisruptionTest(ContinuousBackupClusterOpsTest):
                       "continuous backup was disabled")
 
         self._set_continuous_backup_enabled(True)
-        mutation_time = time.time()
         self._load_data_and_get_count()
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        self._wait_for_continuous_backup_catchup()
 
         self._restore_and_verify_checkpoints("restore_disable_enable")
         self.log.info("Test completed successfully")
@@ -566,9 +554,9 @@ class ContinuousBackupDisruptionTest(ContinuousBackupClusterOpsTest):
           2. Kill memcached on one non-master KV node; wait for warmup.
           3. Start the doc load; kill cbcontbk on every KV node, once per
              round; wait for the load; checkpoint.
-          4. PITR restore to every checkpoint and to everything; verify the
-             item count of each. The catch-up wait inside that step fails
-             the test if continuous backup stopped uploading.
+          4. PITR restore to every checkpoint and to "end"; verify the item
+             count of each. The catch-up wait inside that step fails the
+             test if continuous backup stopped uploading.
         """
         kill_rounds = self.input.param("cbcontbk_kill_rounds", 4)
         gap_between_rounds = max(30, self.continuous_backup_interval * 60 // 2)
@@ -718,12 +706,12 @@ class ContinuousBackupRetentionDisruptionTest(ContinuousBackupDisruptionTest):
              been tested.
           4. Take a traditional backup, so the restore has a base newer
              than what retention removed; load; checkpoint.
-          5. Load again and wait for the continuous backup to cover it.
+          5. Load again and wait for the activity end to cover it.
              If cbcontbk info keeps failing at this point, the test fails
              with that error and with what a restore to the checkpoint
              returns, instead of waiting for a catch-up that cannot come.
-          6. PITR restore to the checkpoint and to everything, all within
-             one retention period of step 4; verify the item counts.
+          6. PITR restore to the checkpoint and to "end", all within one
+             retention period of step 4; verify the item counts.
         """
         params = self.bucket_util.get_continuous_backup_params(
             self.cluster, self.bucket.name)
@@ -796,7 +784,6 @@ class ContinuousBackupRetentionDisruptionTest(ContinuousBackupDisruptionTest):
         self._wait_for_async_load(self._start_async_load(create_percent))
         self._checkpoint("after retention")
 
-        mutation_time = time.time()
         self._wait_for_async_load(self._start_async_load(create_percent))
 
         # The catch-up wait below polls `cbcontbk info` and treats a failed
@@ -820,7 +807,7 @@ class ContinuousBackupRetentionDisruptionTest(ContinuousBackupDisruptionTest):
                 f"'{label}' ({timestamp}, {count} items) returned: "
                 f"{restore_errors or 'no error line'}, stderr: {error}")
 
-        self._wait_for_continuous_backup_catchup(mutation_time)
+        self._wait_for_continuous_backup_catchup()
         count_latest = self.bucket_util.get_buckets_item_count(
             self.cluster, self.bucket.name)
 
