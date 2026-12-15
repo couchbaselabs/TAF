@@ -37,6 +37,10 @@ class FleetDataLoader(object):
         self.dispatcher_kwargs = dispatcher_kwargs or dict()
         self.keep_fleet = keep_fleet
         self._launch = None
+        # Set once teardown() has succeeded; later calls (e.g. tearDown()
+        # after an early release) are no-ops. A failed teardown leaves it
+        # unset so the next call retries.
+        self.torn_down = False
 
     @classmethod
     def from_test_input(cls, test_input, log, region, boto3_session=None,
@@ -67,6 +71,7 @@ class FleetDataLoader(object):
             jvms_per_instance=param("jvms_per_instance", 2),
             base_port=param("base_port", 8080),
             subnet_ids=csv("subnet_ids"),
+            availability_zones=csv("availability_zones"),
             ami_id=param("ami"),
             key_name=param("key_name"),
             ingress_cidrs=csv("ingress_cidrs"),
@@ -129,18 +134,23 @@ class FleetDataLoader(object):
                                    server_name=self.fleet.server_name,
                                    **kwargs)
 
-    def load_initial_data(self, clusters, **overrides):
+    def load_initial_data(self, clusters, create_start=0, **overrides):
         """Create each bucket's loadDefn num_items in every non-system
         collection of every cluster (same bookkeeping as
-        JavaDocLoaderUtils.load_data)."""
-        self.dispatcher(**overrides).load_initial_data(clusters)
+        JavaDocLoaderUtils.load_data), keys [create_start,
+        create_start + num_items)."""
+        self.dispatcher(**overrides).load_initial_data(
+            clusters, create_start=create_start)
 
     def load_chunks(self, chunks, clusters, **overrides):
         """Run caller-built LoadChunks, e.g. LoadChunk.split(...)."""
         self.dispatcher(**overrides).load_chunks(chunks, clusters)
 
     def teardown(self):
-        """Best effort; never raises, so it is safe in tearDown()."""
+        """Best effort; never raises, so it is safe in tearDown(). Safe to
+        call more than once: after a successful teardown it does nothing."""
+        if self.torn_down:
+            return
         if self.keep_fleet:
             self.log.warning("Keeping DocLoader fleet %s (teardown disabled) "
                              "- delete its ASG and launch template version "
@@ -151,8 +161,10 @@ class FleetDataLoader(object):
                 # Never tear down underneath a launch still in flight
                 self._launch.exception()
             self.fleet.teardown()
+            self.torn_down = True
         except Exception as e:
             self.log.critical("DocLoader fleet teardown failed: %s" % e)
-        finally:
-            if HelperLib is not None:
-                HelperLib.unregister_abort_callback(self.fleet.abort_teardown)
+            return
+        # Keep the abort callback while anything may still be left behind
+        if HelperLib is not None:
+            HelperLib.unregister_abort_callback(self.fleet.abort_teardown)

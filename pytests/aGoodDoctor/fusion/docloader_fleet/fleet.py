@@ -113,7 +113,7 @@ class DocLoaderFleet(object):
                  base_port=8080, subnet_ids=None, ami_id=None, key_name=None,
                  ingress_cidrs=None, s3_bucket=None, root_volume_gb=30,
                  launch_timeout=1200, launch_template=None, stack_env=None,
-                 tags=None):
+                 tags=None, availability_zones=None):
         self.log = log
         self.session = boto3_session
         self.region = region
@@ -123,6 +123,9 @@ class DocLoaderFleet(object):
         self.jvms_per_instance = int(jvms_per_instance)
         self.ports = [int(base_port) + i for i in range(self.jvms_per_instance)]
         self.subnet_ids = subnet_ids
+        # AZ names (us-east-2a) or IDs (use2-az1) to restrict the default
+        # subnets to, e.g. the cluster's AZ. Ignored when subnet_ids is given.
+        self.availability_zones = set(availability_zones or [])
         self.ami_id = ami_id
         self.key_name = key_name
         self.ingress_cidrs = ingress_cidrs
@@ -348,10 +351,16 @@ class DocLoaderFleet(object):
         subnets = self.ec2.describe_subnets(Filters=[
             {"Name": "default-for-az", "Values": ["true"]}])["Subnets"]
         subnets = [s for s in subnets if s["AvailabilityZone"] in offered]
+        if self.availability_zones:
+            subnets = [s for s in subnets
+                       if s["AvailabilityZone"] in self.availability_zones
+                       or s.get("AvailabilityZoneId") in self.availability_zones]
         if not subnets:
-            raise Exception("No default subnets in %s offer %s; pass "
+            raise Exception("No default subnets in %s offer %s%s; pass "
                             "subnet_ids"
-                            % (self.region, self.instance_type))
+                            % (self.region, self.instance_type,
+                               " in %s" % sorted(self.availability_zones)
+                               if self.availability_zones else ""))
         return [s["SubnetId"] for s in subnets]
 
     def _ingress_cidrs(self):

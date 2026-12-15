@@ -11,7 +11,7 @@ Lives under `fusion/` for now; it has no fusion imports, so it can move.
 
 | File | Contents |
 |---|---|
-| `loader.py` | `FleetDataLoader` - test-facing facade: builds a fleet + dispatcher from `loader_fleet_*` params, `start()` (background launch), `load_initial_data(clusters)`, `load_chunks(chunks, clusters)`, `teardown()` (never raises) |
+| `loader.py` | `FleetDataLoader` - test-facing facade: builds a fleet + dispatcher from `loader_fleet_*` params, `start()` (background launch), `load_initial_data(clusters, create_start=0)` (keys `[create_start, create_start + num_items)`), `load_chunks(chunks, clusters)`, `teardown()` (never raises) |
 | `fleet.py` | `DocLoaderFleet` - ASG lifecycle (`launch()` -> DocLoader URLs, `teardown()`); `is_loader_online(url, server_name)` |
 | `dispatcher.py` | `FleetLoadDispatcher` - chunk queue + per-JVM pull workers; `LoadChunk` (+ `LoadChunk.split`) |
 | `bake.sh` | AMI recipe: JDK 17, DocLoader at a pinned commit, `docloader@<port>` systemd units |
@@ -47,6 +47,7 @@ collection, key/value settings) and run
 | `stack_env` | from the pod URL (`qe-7`) | `stack-env` tag |
 | `tags` | | Extra/override tags, `key:value;key:value`. Defaults on every fleet resource: `stack-env`, `stack-service=taf-docloader-fleet`, `couchbase-cloud-function=docloader`, `user-createdby=ritesh.agarwal`, `user-createdat` (qe-7 server-instance format) |
 | `subnet_ids` | default subnets offering the type | CSV; put loaders in the cluster's AZ(s) |
+| `availability_zones` | all | CSV of AZ names (`us-east-2a`) or IDs (`use2-az1`); limits the default subnets to them, e.g. the cluster's AZ. Ignored with `subnet_ids` |
 | `aws_profile`, `region` | caller's session / region | Account the fleet launches in |
 | `ingress_cidrs` | TAF host public IP /32 | Who may reach DocLoader (it has no auth) |
 | `ami`, `key_name`, `s3_bucket` | | Non-template mode only |
@@ -74,10 +75,14 @@ collection, key/value settings) and run
 
 ## VolumeTest
 
-`loader_fleet=True` (or any `loader_fleet_size`) uses the fleet for the Step 2 initial load; size defaults to the number of clusters across all tenants. Typical: `loader_fleet=True,loader_fleet_launch_template=taf-docloader-fleet,loader_fleet_aws_profile=fusion`.
+`loader_fleet=True` (or any `loader_fleet_size`) uses the fleet for the Step 2 initial load; size defaults to the number of clusters across all tenants. The fleet is torn down as soon as that load finishes (or fails), not at `tearDown()`; `FleetDataLoader.teardown()` is idempotent, so `tearDown()` calling it again is only a safety net (it retries if the early teardown failed, and the abort callback stays registered until a teardown succeeds). Typical: `loader_fleet=True,loader_fleet_launch_template=taf-docloader-fleet,loader_fleet_aws_profile=fusion`.
 
 ## Known measurements (fusion account, us-east-1, 10-node 8.5 magma cluster)
 
 - 1 x c8g.8xlarge, 3 JVMs x 4 slots x 10 threads: 1B Hotel docs in 24.7 min (~675K/s), 0 failures. Cluster ~72% CPU, at memory high watermark.
 - 1 x c8g.8xlarge, 4 JVMs x 1 slot x 40 threads: same load in 22.9 min (~727K/s); cluster disk queue reached ~37M, i.e. the cluster was the limit.
 - c8g.8xlarge is not offered in us-east-1e and may lack capacity in us-east-1f.
+
+## Loading more data into an existing cluster
+
+`VolumeTest.test_fleet_load` only loads: `skip_init=true` (cluster id in the ini), creates keys `[fleet_create_start, fleet_create_start + num_items)` in every bucket's collections through the fleet, then prints stats. Keep `val_type`, `doc_size`, `key_size`, `key_type` and `collections` the same as the original load. Jenkins `fusion_volume`: `test=fleet_load`.

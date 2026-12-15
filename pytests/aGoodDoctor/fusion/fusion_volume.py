@@ -877,8 +877,15 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
         self.PrintStep("Step 2: Create %s items: %s" % (self.num_items, self.key_type))
         i = 0
         if self.loader_fleet:
-            self.loader_fleet.load_initial_data(
-                [cluster for tenant in self.tenants for cluster in tenant.clusters])
+            try:
+                self.loader_fleet.load_initial_data(
+                    [cluster for tenant in self.tenants for cluster in tenant.clusters])
+            finally:
+                # Nothing after the initial load uses the fleet: release its
+                # instances now instead of leaving them idle for the rest of
+                # the (many-hour) run. tearDown() calls teardown() again as a
+                # safety net; it is a no-op once this one has succeeded.
+                self.loader_fleet.teardown()
         for tenant in self.tenants:
             for cluster in tenant.clusters:
                 if self.loader_fleet:
@@ -1490,6 +1497,48 @@ class VolumeTest(FusionFailureLogsMixin, BaseTestCase, hostedOPD):
             self.fail(f"Replace cycle {cycle}: {service} compute is already {target}, so the rebalance "
                       f"would not replace any node; choose different replace_computes")
         return target
+
+    def test_fleet_load(self):
+        """Create-only load into an EXISTING cluster through the DocLoader
+        fleet, nothing else (no fusion enable, rebalance or validation).
+
+        Keys [fleet_create_start, fleet_create_start + num_items) in every
+        bucket's collections, e.g. add 10B on top of an existing 5B:
+          skip_init=true,num_items=10000000000,fleet_create_start=5000000000,
+          loader_fleet_size=2,loader_fleet_launch_template=taf-docloader-fleet,
+          loader_fleet_availability_zones=us-east-2a
+        val_type/doc_size/key_* must match the original load for the keys and
+        docs to be consistent with it.
+        """
+        if not self.skip_init:
+            self.fail("test_fleet_load loads into an existing cluster: pass "
+                      "skip_init=true and the cluster id in the ini")
+        create_start = int(self.input.param("fleet_create_start", 0))
+        load_defn = {"Hotel": Hotel, "siftBigANN": siftBigANN,
+                     "Nimbus": nimbus}.get(self.val_type, default)
+        collection_prefix = self.input.param("collection_prefix", "VolumeCollection")
+        clusters = [cluster for tenant in self.tenants for cluster in tenant.clusters]
+        for cluster in clusters:
+            if not cluster.buckets:
+                self.fail(f"Cluster {cluster.id} has no buckets to load into")
+            for bucket in cluster.buckets:
+                bucket.loadDefn = load_defn
+                for scope in bucket.scopes.keys():
+                    if scope == CbServer.system_scope:
+                        continue
+                    for i in range(bucket.loadDefn.get("collections")):
+                        CollectionUtils.create_collection_object(
+                            bucket, scope, {"name": collection_prefix + str(i)})
+
+        self.start_loader_fleet()
+        self.PrintStep("Fleet load: create keys [%s, %s) in %s cluster(s)"
+                       % (create_start, create_start + self.num_items, len(clusters)))
+        try:
+            self.loader_fleet.load_initial_data(clusters, create_start=create_start)
+        finally:
+            self.loader_fleet.teardown()
+        for cluster in clusters:
+            self.print_stats(cluster)
 
     def test_volume_peak_accelerators(self):
         """Peak-concurrency run from the 6,000-accelerator test plan

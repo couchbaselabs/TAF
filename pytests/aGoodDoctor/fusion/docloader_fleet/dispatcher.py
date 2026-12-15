@@ -116,16 +116,18 @@ class FleetLoadDispatcher(object):
         self._failed = list()
         self._stop_progress = threading.Event()
 
-    def load_initial_data(self, clusters):
-        """Create every cluster's buckets' create range through the fleet.
+    def load_initial_data(self, clusters, create_start=0):
+        """Create every cluster's buckets' create range, keys
+        [create_start, create_start + num_items), through the fleet.
         Same bucket bookkeeping as JavaDocLoaderUtils.load_data(); raises if
         any chunk is still failing after max_chunk_retries."""
         per_cluster_chunks = list()
         for cluster in clusters:
             for bucket in cluster.buckets:
                 JavaDocLoaderUtils.generate_docs(
-                    doc_ops=["create"], create_start=0,
-                    create_end=bucket.loadDefn.get("num_items"), bucket=bucket)
+                    doc_ops=["create"], create_start=create_start,
+                    create_end=create_start + bucket.loadDefn.get("num_items"),
+                    bucket=bucket)
             loader_map = JavaDocLoaderUtils._loader_dict(
                 cluster, cluster.buckets,
                 overRidePattern={"create": 100, "read": 0, "update": 0,
