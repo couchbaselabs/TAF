@@ -268,8 +268,24 @@ class RebalanceAutomation:
 
             # Get exit status
             exit_status = stdout.channel.recv_exit_status()
+            # Collect what arrived after the loop above stopped, without
+            # blocking: the stream was already consumed, and a blocking
+            # stderr.read() on this 30s-timeout channel raised TimeoutError,
+            # which replaced the node's real failure (8.5.0-1596 300370).
+            stdout_rest, stderr_output = "", ""
+            try:
+                while stdout.channel.recv_ready():
+                    stdout_rest += stdout.channel.recv(4096).decode(
+                        'utf-8', errors='ignore')
+                while stderr.channel.recv_stderr_ready():
+                    stderr_output += stderr.channel.recv_stderr(4096).decode(
+                        'utf-8', errors='ignore')
+            except Exception as drain_error:
+                stderr_output += f" (could not read the rest: {drain_error!r})"
+            recent_output.extend(
+                line for line in (stdout_rest + stderr_output).splitlines()
+                if "unable to resolve host" not in line)
             if exit_status != 0:
-                stderr_output = stderr.read().decode('utf-8', errors='ignore')
                 raise Exception(
                     f"Command failed on node {node} with exit status "
                     f"{exit_status}. STDERR: {stderr_output.strip()} "

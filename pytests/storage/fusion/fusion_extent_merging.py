@@ -96,6 +96,8 @@ class FusionExtentMerging(MagmaBaseTest, FusionBase):
         vb_key_offset = 0
         val_obj = self.get_json_val_obj(size=slow_write_val_size, mutated=0)
 
+        # Keys the loop tried to insert, for re-applying after the crashes
+        attempted_keys = list()
         if crash_during_merge:
             crash_th = threading.Thread(target=self.kill_memcached_on_nodes, args=[crash_interval])
             crash_th.start()
@@ -107,6 +109,7 @@ class FusionExtentMerging(MagmaBaseTest, FusionBase):
             for vb_no in range(self.vbuckets):
 
                 keys = self.vb_key_dict[vb_no][vb_key_offset:vb_key_offset+num_keys_per_sync]
+                attempted_keys.extend(keys)
 
                 for bucket in self.cluster.buckets:
                     sdk_client = self.bucket_client_dict[bucket.name]
@@ -129,12 +132,29 @@ class FusionExtentMerging(MagmaBaseTest, FusionBase):
                 stat_dict = self.get_fusion_kvstore_stats(bucket)
                 self.log.info(f"Bucket: {bucket.name}, Fusion Stats: {stat_dict}")
 
-        for bucket in self.cluster.buckets:
-            self.bucket_client_dict[bucket.name].close()
-
         self.crash_loop = False
         if crash_during_merge:
             crash_th.join()
+            # The inserts are non-durable: one acknowledged just before a
+            # memcached kill can be lost, and one that timed out may have
+            # landed (8.5.0-1596 300364: 1 doc short with no replicas).
+            # No crash is running now, so upsert every attempted key and
+            # count exactly those.
+            self.log.info(f"Re-applying {len(attempted_keys)} slow-write "
+                          f"keys after the memcached kills")
+            for bucket in self.cluster.buckets:
+                sdk_client = self.bucket_client_dict[bucket.name]
+                failed = [key for key in attempted_keys
+                          if not sdk_client.upsert(key, val_obj,
+                                                   timeout=60)['status']]
+                if failed:
+                    self.fail(f"Re-applying slow-write keys on "
+                              f"{bucket.name} failed for {len(failed)} "
+                              f"key(s), e.g. {failed[:5]}")
+            self.slow_write_docs = len(attempted_keys)
+
+        for bucket in self.cluster.buckets:
+            self.bucket_client_dict[bucket.name].close()
 
         self.sleep(60, "Wait before validating extent sizes")
 

@@ -139,6 +139,19 @@ class FusionBase(BaseTestCase):
 
             else:
                 self.log.info("Skipping NFS Set Up")
+                # Still push the Fusion scripts: skip_fusion_setup is the
+                # dispatcher default, and without this the nodes kept
+                # running whatever run_fusion_rebalance.py an earlier setup
+                # left there (8.5.0-1596 300370 ran an older copy than the
+                # repo's), so script fixes never took effect.
+                copy_threads = [
+                    threading.Thread(target=self.copy_scripts_to_nodes,
+                                     args=[client])
+                    for client in self.cluster.servers]
+                for th in copy_threads:
+                    th.start()
+                for th in copy_threads:
+                    th.join()
                 for client in self.cluster.servers:
                     df_cmd = "df -H"
                     ssh = RemoteMachineShellConnection(client)
@@ -2062,12 +2075,48 @@ class FusionBase(BaseTestCase):
                         f"Skipping the DU checks for this bucket")
                     continue
 
-                cbstats_total = 0
-                for node in self.cluster.nodes_in_cluster:
-                    cbstats = Cbstats(node)
-                    result = cbstats.all_stats(bucket.name)
-                    cbstats.disconnect()
-                    cbstats_total += int(result.get("ep_fusion_log_store_data_size", 0))
+                def _cbstats_log_store_size():
+                    total = 0
+                    for stat_node in self.cluster.nodes_in_cluster:
+                        cbstats = Cbstats(stat_node)
+                        result = cbstats.all_stats(bucket.name)
+                        cbstats.disconnect()
+                        total += int(result.get(
+                            "ep_fusion_log_store_data_size", 0))
+                    return total
+
+                cbstats_total = _cbstats_log_store_size()
+                du_min_bytes = int(self.input.param(
+                    "du_deviation_min_bytes", 64 * 1024 * 1024))
+
+                def _flaggable(du, stat_total):
+                    if stat_total == 0:
+                        return False
+                    return abs(du - stat_total) / stat_total \
+                        > du_size_threshold \
+                        and abs(du - stat_total) >= du_min_bytes
+
+                # Right after heavy log cleaning (purge, deletes) the NFS
+                # size and ep_fusion_log_store_data_size move at different
+                # times (8.5.0-1596 sync_manager purge_interval_sync: DU
+                # 1.49 GiB vs stat 2.07 GiB; the previous run was 108% the
+                # other way). Re-measure for up to
+                # log_store_du_settle_timeout before flagging, as the 4x
+                # check below does.
+                settle_timeout = int(self.input.param(
+                    "log_store_du_settle_timeout", 900))
+                settle_end = time.time() + settle_timeout
+                while _flaggable(log_store_du, cbstats_total) \
+                        and time.time() < settle_end:
+                    self.log.info(
+                        f"[validate_fusion_health] Bucket '{bucket.name}': "
+                        f"NFS DU {log_store_du} vs cbstats {cbstats_total} "
+                        f"bytes, re-measuring in 60s (up to "
+                        f"{settle_timeout}s)")
+                    time.sleep(60)
+                    o, e = nfs_ssh.execute_command(du_cmd)
+                    log_store_du = self._parse_du_bytes(o) or log_store_du
+                    cbstats_total = _cbstats_log_store_size()
 
                 if cbstats_total == 0:
                     self.log.warning(
@@ -2087,8 +2136,6 @@ class FusionBase(BaseTestCase):
                     # (8.5.0-1510 failover_expired_items: 8 MiB vs 6 MiB
                     # flagged as 29%). Only flag a deviation that is also
                     # large in absolute terms.
-                    du_min_bytes = int(self.input.param(
-                        "du_deviation_min_bytes", 64 * 1024 * 1024))
                     abs_diff = abs(log_store_du - cbstats_total)
                     if deviation > du_size_threshold \
                             and abs_diff < du_min_bytes:

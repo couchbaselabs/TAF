@@ -187,8 +187,12 @@ class FusionMagmaExpiry(MagmaExpiryTests, FusionBase):
         self.log.info(f"Nodes in cluster after the failover: "
                       f"{[n.ip for n in self.cluster.nodes_in_cluster]}")
 
-        # Execute the complete fusion workflow after magma test
-        self.execute_fusion_workflow_after_magma_test()
+        # No Fusion rebalance here: every doc has expired and been purged,
+        # so the rebalance plan has nothing to move, split-manifest writes
+        # no manifest parts and a Fusion rebalance can't run (8.5.0-1596
+        # 300366: 'cp /root/fusion/out/* ...' exit 1). Check the bucket is
+        # empty; the tearDown health check still runs.
+        self.verify_item_count(stage="after the failover of expired items")
 
     def _eject_nodes_left_failed_over(self):
         """Wait for any rebalance/failover the base test left running, then

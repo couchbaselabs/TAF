@@ -1420,11 +1420,31 @@ class FusionSanity(MagmaBaseTest, FusionBase):
             self.fusion_read_stats[bucket.name] = dict()
             for node in self.cluster.nodes_in_cluster:
                 self.fusion_read_stats[bucket.name][node.ip] = dict()
-                result = self.get_cbstats_all_stats(node, bucket.name)
-                for stat in ["ep_fusion_log_store_reads", "ep_fusion_log_store_remote_deletes",
-                             "ep_fusion_log_store_remote_gets", "ep_fusion_log_store_remote_lists",
-                             "ep_fusion_log_store_remote_puts"]:
-                    self.fusion_read_stats[bucket.name][node.ip][stat] = result[stat]
+                stats = ["ep_fusion_log_store_reads",
+                         "ep_fusion_log_store_remote_deletes",
+                         "ep_fusion_log_store_remote_gets",
+                         "ep_fusion_log_store_remote_lists",
+                         "ep_fusion_log_store_remote_puts"]
+                # With crash_during_test the crash loop keeps killing
+                # memcached; a node that has just restarted answers without
+                # its Fusion stats for a while (300367: KeyError on
+                # ep_fusion_log_store_reads). Wait for them, and record a
+                # stat that never shows up as None: these are only logged.
+                missing = stats
+                for attempt in range(1, 13):
+                    result = self.get_cbstats_all_stats(node, bucket.name)
+                    missing = [stat for stat in stats if stat not in result]
+                    if not missing:
+                        break
+                    self.sleep(10, f"Fusion stats {missing} not yet reported "
+                                   f"by {node.ip} for {bucket.name} "
+                                   f"(attempt {attempt}/12)")
+                if missing:
+                    self.log.warning(f"Fusion stats {missing} still missing "
+                                     f"on {node.ip} for {bucket.name}")
+                for stat in stats:
+                    self.fusion_read_stats[bucket.name][node.ip][stat] = \
+                        result.get(stat)
 
         self.log.info(f"Fusion Stats: {self.fusion_read_stats}")
 

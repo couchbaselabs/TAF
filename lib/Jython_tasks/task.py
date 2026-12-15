@@ -745,7 +745,12 @@ class RebalanceTask(Task):
                 server_task = self.cluster_util.get_cluster_tasks(
                     self.cluster.master,
                     task_type="rebalance", task_sub_type="rebalance")
-                if server_task and server_task["statusId"] \
+                # get_cluster_tasks() returns the whole task list when no
+                # rebalance task exists yet; indexing it raised "list
+                # indices must be integers or slices, not str" (300366)
+                if isinstance(server_task, dict) \
+                        and "statusId" in server_task \
+                        and server_task["statusId"] \
                         != self.prev_rebalance_status_id:
                     rebalance_started = True
                     self.prev_rebalance_status_id = server_task["statusId"]
