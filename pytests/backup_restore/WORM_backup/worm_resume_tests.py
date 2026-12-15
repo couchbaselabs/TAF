@@ -89,6 +89,10 @@ class WormResumeTest(WormBackupBase):
                             "obj_versions", "incomplete", "worm"])
 
     def test_s3_multipart_upload_strategy_resumes(self):
+        """Large docs force multipart uploads. A backup killed while they
+        are in flight must resume and complete. It is killed mid-transfer:
+        S3 objects only appear once the uploads are being completed, and a
+        backup killed then can't be resumed ("must be purged")."""
         self._require_storage_provider("AWS", "S3 multipart WORM resume validation")
         large_doc_size = int(self.input.param("large_doc_size", 6 * 1024 * 1024))
         self._create_worm_repo()
@@ -96,6 +100,11 @@ class WormResumeTest(WormBackupBase):
             num_docs=int(self.input.param("large_doc_count", 2)),
             doc_size=large_doc_size)
 
-        self._interrupt_background_backup_after_objects()
-        self._run_backup(resume=True)
+        backup_name = self._interrupt_background_backup_after_objects(
+            mid_transfer=True)
+        try:
+            self._run_backup(resume=True)
+        except AssertionError:
+            self._log_worm_lock_dates(backup_name)
+            raise
         self._assert_repo_reports_worm()
