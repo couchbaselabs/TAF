@@ -590,17 +590,21 @@ class WormBackupBase(ContinuousBackupBase):
         return memory
 
     def _index_count_for_bucket(self, bucket_name):
-        sdk_client = SDKClient(self.cluster, None)
-        try:
-            query = "SELECT RAW COUNT(*) FROM system:indexes WHERE bucket_id='%s' OR keyspace_id='%s'" \
-                    % (bucket_name, bucket_name)
-            result = sdk_client.cluster.query(query)
-            rows = list(result.rows())
-            if rows:
-                return rows[0]
-            return 0
-        finally:
-            sdk_client.close()
+        """Count the bucket's GSI index definitions, each replica once.
+
+        Reads the indexer's getIndexStatus, which any index node answers
+        for the whole cluster. system:indexes slows with indexes x
+        collections: 250 indexes on 10,000 collections took ~80 s on
+        8.5.0-1596, past the SDK's 75 s query timeout.
+        """
+        self.cluster_util.update_cluster_nodes_service_list(self.cluster)
+        index_status = GsiHelper(
+            self.cluster.index_nodes[0], self.log).get_index_status()
+        if "status" not in index_status:
+            self.fail(f"Could not read the indexer's index status: "
+                      f"{index_status}")
+        return len({index["defnId"] for index in index_status["status"]
+                    if index["bucket"] == bucket_name})
 
     def _repo_info(self):
         self.log.info("WORM: fetching cbbackupmgr info for repo '%s'"
