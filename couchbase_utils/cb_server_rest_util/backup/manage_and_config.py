@@ -25,17 +25,13 @@ class BackupManageAndConfigAPIs(CBRestConnection):
         status, content, _ = self.request(api, self.GET)
         return status, content
 
-    def update_backup_config(self, history_rotation_period=None,
-                             history_rotation_size=None):
+    def update_backup_config(self, history_rotation_size):
         """
         POST /config
         docs.couchbase.com/server/current/rest-api/backup-manage-config.html
+        history_rotation_size (5-200) is the only setting.
         """
-        params = dict()
-        if history_rotation_size is not None:
-            params["history_rotation_size"] = int(history_rotation_size)
-        if history_rotation_period is not None:
-            params["history_rotation_period"] = int(history_rotation_period)
+        params = {"history_rotation_size": int(history_rotation_size)}
         api = self.base_url + "/_p/backup/api/v1/config"
         # The service reads a JSON body; a dict would be sent form-encoded
         status, content, _ = self.request(api, self.POST,

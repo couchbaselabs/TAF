@@ -138,8 +138,9 @@ class BackupServiceScheduleTest(BackupServiceBase):
         2. The history is listed newest first; limit and offset cut the
            same list; first returns the entries from a start time on;
            taskName returns one entry.
-        3. The history rotation settings can be read and changed, and
-           values outside their range are refused and change nothing.
+        3. The history rotation size, the service's only setting, can be
+           read and changed; values outside 5-200 are refused and change
+           nothing.
 
         params:
             history_backups: one-off backups to take (default 6)
@@ -183,44 +184,38 @@ class BackupServiceScheduleTest(BackupServiceBase):
         self.assertTrue(status, f"Could not read the config: {config}")
         self.assertIsInstance(config, dict, f"Unexpected config: {config}")
         self.log.info(f"Backup service config before the test: {config}")
-        # A setting that was never set may be left out of the answer
-        original = (config.get("history_rotation_period"),
-                    config.get("history_rotation_size"))
-        wanted = ((original[0] or 0) % 30 + 1, (original[1] or 0) % 50 + 5)
+        self.assertIn("history_rotation_size", config,
+                      f"The config has no history_rotation_size: {config}")
+        original = config["history_rotation_size"]
+        wanted = original % 50 + 5
         try:
-            status, content = self.rest.update_backup_config(*wanted)
-            self.assertTrue(status, f"Changing the rotation settings to "
+            status, content = self.rest.update_backup_config(wanted)
+            self.assertTrue(status, f"Changing the rotation size to "
                                     f"{wanted} failed: {content}")
             status, config = self.rest.get_current_config()
             self.assertEqual(
-                (config.get("history_rotation_period"),
-                 config.get("history_rotation_size")), wanted,
-                f"The config does not show the rotation settings that were "
-                f"just accepted: {config}")
+                config.get("history_rotation_size"), wanted,
+                f"The config does not show the rotation size that was just "
+                f"accepted: {config}")
 
             accepted = []
-            for period, size in ((0, None), (366, None),
-                                 (None, 4), (None, 201)):
-                status, content = self.rest.update_backup_config(period,
-                                                                 size)
-                self.log.info(f"Rotation period={period} size={size}: "
+            for size in (4, 201):
+                status, content = self.rest.update_backup_config(size)
+                self.log.info(f"Rotation size {size}: "
                               f"{'accepted' if status else content}")
                 if status:
-                    accepted.append((period, size))
+                    accepted.append(size)
             status, config = self.rest.get_current_config()
-            self.assertEqual(
-                (config.get("history_rotation_period"),
-                 config.get("history_rotation_size")), wanted,
-                "A refused value changed the rotation settings")
+            self.assertEqual(config.get("history_rotation_size"), wanted,
+                             "A refused value changed the rotation size")
             self.assertFalse(
-                accepted, f"Rotation settings outside 1-365 days and "
-                          f"5-200 MiB were accepted (period, size): "
+                accepted, f"Rotation sizes outside 5-200 were accepted: "
                           f"{accepted}")
         finally:
-            self.rest.update_backup_config(*original)
+            self.rest.update_backup_config(original)
 
         self.assertEqual(len(self._task_history(repo_id)), backup_count,
-                         "Changing the rotation settings changed the task "
+                         "Changing the rotation size changed the task "
                          "history")
         self._assert_no_backup_service_panic()
 
