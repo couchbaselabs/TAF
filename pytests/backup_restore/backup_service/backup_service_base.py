@@ -39,6 +39,8 @@ class BackupServiceBase(CollectionBase):
     TASK_FAILED = "failed"
 
     DEFAULT_PLANS = ("_hourly_backups", "_daily_backups")
+    # REST and UI: "there can be at most 24 tasks in a plan"
+    MAX_PLAN_TASKS = 24
     LOCAL_ARCHIVE_ROOT = "/data/backup_service_archives"
     BACKUP_SERVICE_LOG = \
         "/opt/couchbase/var/lib/couchbase/logs/backup_service.log"
@@ -191,7 +193,7 @@ class BackupServiceBase(CollectionBase):
 
     @staticmethod
     def _far_future_task(name="not_due_during_test"):
-        """A plan needs between 1 and 14 tasks. This one is not due while a
+        """A plan needs 1 to MAX_PLAN_TASKS tasks. This one is not due while a
         test runs, so only the one-off tasks a test triggers itself run
         against the repository. The time of day is set half a day away so a
         schedule anchored on it cannot fall inside the test either."""

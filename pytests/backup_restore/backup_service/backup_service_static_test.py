@@ -25,7 +25,7 @@ class BackupServiceStaticTest(BackupServiceBase):
         1. The default plans exist.
         2. A plan can be created, read back and edited.
         3. Plans that break a limit (task count, name, description,
-           services) are rejected.
+           services) are rejected; one at the task limit is accepted.
         4. A plan no repository uses can be deleted; one in use cannot.
         """
         plan_names = self._get_plan_names()
@@ -53,13 +53,16 @@ class BackupServiceStaticTest(BackupServiceBase):
             sorted(task["name"] for task in plan.get("tasks") or []),
             ["first", "second"])
 
+        def tasks(count):
+            return [self._far_future_task(f"task{i}") for i in range(count)]
+
         # Every case gets its own plan name, so a plan that is accepted
         # cannot make a later case fail on a duplicate name. The outcome is
         # asserted at the end, after the remaining steps have run.
-        task = self._far_future_task
+        too_many = self.MAX_PLAN_TASKS + 1
         invalid_plans = {
             "no tasks": dict(tasks=[]),
-            "15 tasks": dict(tasks=[task(f"task{i}") for i in range(15)]),
+            f"{too_many} tasks": dict(tasks=tasks(too_many)),
             "name with a special character": dict(name="taf_plan!"),
             "name longer than 50 characters": dict(name="a" * 51),
             "description longer than 140 characters": dict(
@@ -80,7 +83,7 @@ class BackupServiceStaticTest(BackupServiceBase):
                 self.log.info(f"Rejected: {content}")
 
         unused_plan = "taf_plan_unused"
-        self._create_plan(unused_plan)
+        self._create_plan(unused_plan, tasks=tasks(self.MAX_PLAN_TASKS))
         self._delete_plan(unused_plan)
         self.assertNotIn(unused_plan, self._get_plan_names())
 
