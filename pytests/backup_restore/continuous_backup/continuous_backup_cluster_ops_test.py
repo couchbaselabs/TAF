@@ -623,9 +623,11 @@ class ContinuousBackupClusterOpsTest(ContinuousBackupBase):
         # or comes back short.
         self._load_data_and_get_count()
         ts_t1 = self.cont_bk_mgr.get_cluster_timestamp()
+        self._wait_for_continuous_backup_catchup(ts_t1)
+        # itemCount comes from stats sampled every 10 s, so it trails the
+        # load. Nothing writes after T1, so read it once the wait is over.
         count_c1 = self.bucket_util.get_buckets_item_count(self.cluster, self.bucket.name)
         self.log.info(f"T1 (pre-quorum-loss): {ts_t1}, count: {count_c1}")
-        self._wait_for_continuous_backup_catchup(ts_t1)
 
         # Select two non-master KV nodes to fail over (simulates quorum loss)
         quorum_loss_nodes = []
