@@ -159,6 +159,9 @@ class CEUpgradeTests(CEBaseTest):
         self.assertTrue(rebalance_passed,
                         "Swap rebalance failed — CE restriction may have "
                         "incorrectly blocked a KeepNodes=5 rebalance")
+        # Swapped via raw REST, so refresh nodes_in_cluster / kv_nodes; the
+        # stats validation only queries nodes the framework knows about
+        self.cluster_util.update_cluster_nodes_service_list(self.cluster)
 
         # Step 5: cluster must settle at exactly 5 active nodes
         final_count = len(ClusterUtils.get_nodes(self.cluster.master))
