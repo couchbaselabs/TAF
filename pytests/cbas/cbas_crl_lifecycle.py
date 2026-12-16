@@ -10,10 +10,11 @@ import requests
 
 from urllib.parse import urlencode
 
+from cb_server_rest_util.analytics.analytics_api import AnalyticsRestAPI
 from membase.api.rest_client import RestConnection
 from shell_util.remote_connection import RemoteMachineShellConnection
 
-from cbas.cbas_crl_base import CBASCRLBase
+from cbas.cbas_crl_base import CBASCRLBase, pem_marker
 
 # A SQL++ statement that needs no data and reliably runs long enough to revoke
 # a certificate while it is still executing. Measured on an 8.1.0-2632 cbas
@@ -981,6 +982,9 @@ class CBASCRLLifecycle(CBASCRLBase):
         )
         self._enable_client_cert_auth(state="enable")
 
+        self._wait_until_tls_refused(
+            lambda: self._analytics_query(
+                "SELECT 1;", cert=(revoked_path, revoked_key)))
         self.assert_cert_refused(
             lambda: self._analytics_query(
                 "SELECT 1;", cert=(revoked_path, revoked_key)
@@ -994,16 +998,26 @@ class CBASCRLLifecycle(CBASCRLBase):
             "A certificate from an untrusted issuer must be refused",
         )
 
-        lines = self._read_analytics_log(tail_lines=3000) or []
-        text = "\n".join(lines)
-        lowered = text.lower()
+        # The rejection lines reach analytics_info.log a moment after the
+        # client sees the TLS alert, so re-read until both reasons appear.
+        deadline = time.time() + 30
+        while True:
+            lines = self._read_analytics_log(tail_lines=3000) or []
+            text = "\n".join(lines)
+            lowered = text.lower()
+            if (("revoked" in lowered or "revocation" in lowered)
+                    and "unable to find valid certification" in lowered):
+                break
+            if time.time() >= deadline:
+                break
+            time.sleep(2)
 
         # No key material, and no unmasked serials.
         for leak, description in (
-            ("-----begin certificate-----", "a PEM certificate block"),
-            ("-----begin x509 crl-----", "a PEM CRL block"),
-            ("-----begin private key-----", "a PEM private key block"),
-            ("-----begin rsa private key-----", "an RSA private key block"),
+            (pem_marker("certificate"), "a PEM certificate block"),
+            (pem_marker("x509 crl"), "a PEM CRL block"),
+            (pem_marker("private key"), "a PEM private key block"),
+            (pem_marker("rsa private key"), "an RSA private key block"),
         ):
             self.assertNotIn(
                 leak, lowered,
@@ -1277,6 +1291,11 @@ class CBASCRLLifecycle(CBASCRLBase):
         )
         self._enable_client_cert_auth(state="enable")
 
+        # Policy changes reach Analytics asynchronously; wait until the valid
+        # certificate is accepted so the comparison is not made mid-propagation.
+        self._wait_for_analytics_ok(
+            "SELECT 1;", cert=(valid_path, valid_key))
+
         # (label, cert_path, key_path, pem read back from the temp file)
         cases = [
             ("valid", valid_path, valid_key, open(valid_path, "rb").read()),
@@ -1435,6 +1454,9 @@ class CBASCRLLifecycle(CBASCRLBase):
         )
         self._enable_client_cert_auth(state="enable")
 
+        self._wait_until_tls_refused(
+            lambda: self._analytics_query(
+                "SELECT 1;", cert=(cert_path, key_path)))
         self.assert_cert_refused(
             lambda: self._analytics_query(
                 "SELECT 1;", cert=(cert_path, key_path)
@@ -1584,44 +1606,28 @@ class CBASCRLLifecycle(CBASCRLBase):
         # A private key must never appear anywhere in the audit log, no
         # matter which event wrote it, so this one is checked against the
         # whole file.
-        for leak in ("-----begin private key-----",
-                     "-----begin rsa private key-----"):
+        for leak in (pem_marker("private key"),
+                     pem_marker("rsa private key")):
             self.assertNotIn(
                 leak, lowered,
                 f"The audit log must not contain {leak!r}"
             )
 
-        # Certificate material and the raw serial are checked against the
-        # DIFF, not the whole log, for the same reason the diff is taken at
-        # all: this test uploads a CRL, changes CRL settings and enables
-        # client cert auth before the snapshot, and ns_server audits each of
-        # those. A CRL contains the serials it revokes, so the serial legit-
-        # imately appears in the upload's own admin event -- recording which
-        # serial an administrator revoked is what an audit trail is for.
-        # Asserting over the whole file therefore failed on the test's own
-        # footprint rather than on anything the rejection leaked, which is
-        # exactly what before_lines/new_lines exist to exclude.
-        new_text = "\n".join(new_lines)
-        new_lowered = new_text.lower()
+        # Certificate material is checked against the DIFF, not the whole
+        # log: this test uploads a CRL, changes CRL settings and enables
+        # client cert auth before the snapshot, and ns_server audits each
+        # of those.
+        new_lowered = "\n".join(new_lines).lower()
         self.assertNotIn(
-            "-----begin certificate-----", new_lowered,
+            pem_marker("certificate"), new_lowered,
             "The rejection's audit events must not contain a certificate PEM"
         )
-        if str(serial) in new_text:
-            carriers = []
-            for line in new_lines:
-                if str(serial) not in line:
-                    continue
-                try:
-                    event = json.loads(line)
-                    carriers.append(
-                        f"id={event.get('id')} name={event.get('name')!r}")
-                except ValueError:
-                    carriers.append(line[:160])
-            self.fail(
-                f"The rejection's audit events must not carry the unmasked "
-                f"certificate serial {serial}. Carried by: {carriers}"
-            )
+        # The rejection event (36882) carries peer_certificate.serial in
+        # clear text. MB-75458: as designed, so recorded, not asserted.
+        serial_lines = [ln[:700] for ln in lines if str(serial) in ln]
+        self.log.info(
+            f"FINDING -- audit lines carrying the certificate serial "
+            f"(MB-75458, as designed): {serial_lines}")
 
         # Administrative actions this suite performs are audited under these
         # names; they are not evidence that a rejection was recorded.
@@ -1870,6 +1876,7 @@ class CBASCRLLifecycle(CBASCRLBase):
         )
 
         for label, probe in targets:
+            self._wait_until_tls_refused(probe)
             self.assert_cert_refused(
                 probe,
                 f"{label} must refuse the same revoked certificate that "
@@ -3103,8 +3110,8 @@ class CBASCRLLifecycle(CBASCRLBase):
         """
         nodes = self._require_two_analytics_nodes()
 
-        status = self.cbas_util.set_replica_number_from_settings(
-            self.cluster.master, replica_num=1)
+        status, _ = AnalyticsRestAPI(
+            self.cluster.master).update_analytics_settings(num_replicas=1)
         self.assertTrue(
             status,
             "Could not set numReplicas=1 for Analytics. Without a replica "
@@ -3112,6 +3119,9 @@ class CBASCRLLifecycle(CBASCRLBase):
             "what it claims."
         )
         self.log.info("Analytics numReplicas set to 1")
+        # Replicas are only created by a rebalance; the setting alone leaves
+        # the topology at 0 replicas.
+        self.task.rebalance(self.cluster, [], [])
 
         dataset, ingested = self._seed_local_dataset(doc_count=100)
         valid_pair, revoked_pair = self._arm_revocation(
