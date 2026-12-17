@@ -524,6 +524,8 @@ class AutoRetryFailedRebalance(RebalanceBaseTest):
             shell = RemoteMachineShellConnection(self.servers[1])
             shell.kill_erlang()
             shell.disconnect()
+            # systemd restarts the server after a SIGKILL
+            self.cluster_util.stop_server(self.cluster, self.servers[1])
             self.sleep(self.sleep_time * 3)
         else:
             self.fail("Invalid error induce option")
