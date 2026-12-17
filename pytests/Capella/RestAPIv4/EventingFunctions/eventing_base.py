@@ -2,6 +2,8 @@
 Created on June 04, 2026
 """
 
+import time
+
 from pytests.Capella.RestAPIv4.Buckets.get_buckets import GetBucket
 
 
@@ -25,6 +27,13 @@ class EventingFunctionBase(GetBucket):
         self.metadata_bucket_name = "meta_{}".format(
             self.generate_random_string(10, special_characters=False).lower())
         self._create_metadata_bucket()
+        # Eventing rejects a function whose source or metadata keyspace it
+        # can't see yet (422 "A keyspace ... does not exist"), and the bucket
+        # POST returns 201 before the bucket reaches the cluster. Creating the
+        # function 0.6s after the metadata bucket failed V4 #389
+        # (UpdateEventingFunctionActivationState), so wait for both buckets.
+        self.wait_for_buckets_ready(
+            [self.bucket_id, self.metadata_bucket_id])
         if create_function:
             self.ensure_function_exists(self.function_name)
 
@@ -55,7 +64,47 @@ class EventingFunctionBase(GetBucket):
         if result.status_code != 201:
             self.log.error(result.content)
             self.fail("Unable to create metadata bucket for eventing test")
-        self.buckets.append(result.json()["id"])
+        self.metadata_bucket_id = result.json()["id"]
+        self.buckets.append(self.metadata_bucket_id)
+
+    def wait_for_buckets_ready(self, bucket_ids, timeout=None,
+                               poll_interval=5):
+        """Poll GET bucket until every bucket in bucket_ids returns 200,
+        failing the test if one isn't ready within `timeout` seconds
+        (param eventing_bucket_ready_timeout, default 300)."""
+        if timeout is None:
+            timeout = int(self.input.param("eventing_bucket_ready_timeout",
+                                           300))
+        pending = list(bucket_ids)
+        end_time = time.time() + timeout
+        last = dict()
+        while True:
+            for bucket_id in list(pending):
+                res = self.capellaAPI.cluster_ops_apis.fetch_bucket_info(
+                    self.organisation_id, self.project_id, self.cluster_id,
+                    bucket_id)
+                if res.status_code == 429:
+                    time.sleep(int(res.headers.get("Retry-After", 10)))
+                    continue
+                last[bucket_id] = res
+                if res.status_code == 200:
+                    pending.remove(bucket_id)
+            if not pending:
+                self.log.info("Buckets ready for eventing: {}"
+                              .format(", ".join(bucket_ids)))
+                return
+            if time.time() >= end_time:
+                break
+            self.log.info("Waiting for buckets to be ready: {}"
+                          .format(", ".join(pending)))
+            time.sleep(poll_interval)
+        details = "; ".join(
+            "{} -> {} request_id={} {}".format(
+                b, last[b].status_code,
+                last[b].headers.get("Vnd-Cloud-Couchbase-Com-Request-Id"),
+                last[b].content) if b in last else "{} -> no response"
+            .format(b) for b in pending)
+        self.fail("Buckets not ready after {}s: {}".format(timeout, details))
 
     def build_payload(self, function_name=None, code=None):
         # Only None means "use the default": an explicit "" is a test input
