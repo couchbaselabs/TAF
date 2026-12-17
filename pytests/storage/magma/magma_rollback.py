@@ -931,6 +931,22 @@ class MagmaRollbackTests(MagmaBaseTest):
         for shell in shell_conn:
             shell.disconnect()
 
+    def wait_for_replicas_to_catch_up(self, bucket, timeout=900):
+        end_time = time.time() + timeout
+        while time.time() < end_time:
+            vb_stats = self.bucket_util.get_vb_details_for_bucket(
+                bucket, self.cluster.nodes_in_cluster)
+            lagging_vbs = [
+                vb for vb, stat in vb_stats.items()
+                if len(stat["replica"]) != bucket.replicaNumber
+                or any(replica["high_seqno"] != stat["active"].get("high_seqno")
+                       for replica in stat["replica"])]
+            if vb_stats and not lagging_vbs:
+                return
+            self.sleep(5, "Replicas lagging for {} vbuckets"
+                       .format(len(lagging_vbs)))
+        self.fail("Replicas did not catch up within {}s".format(timeout))
+
     def test_iteratively_rollback_all_nodes_to_same_snapshot(self):
         '''
         Test focus: Stopping persistence one by one on all nodes,
@@ -1088,6 +1104,8 @@ class MagmaRollbackTests(MagmaBaseTest):
                     vb_replica_queue_size_map.update({nod: 0})
                 self.log.info("Iteration-{}, node-{}, check for wait for stats".format(i, x+1))
                 for bucket in self.cluster.buckets:
+                    # Queues are also empty before a replica rebuild starts
+                    self.wait_for_replicas_to_catch_up(bucket)
                     self.bucket_util._wait_for_stat(bucket,
                                                     ep_queue_size_map, timeout=300)
                     self.bucket_util._wait_for_stat(bucket,
