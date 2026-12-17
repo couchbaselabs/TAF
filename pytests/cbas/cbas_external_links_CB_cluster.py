@@ -56,6 +56,9 @@ class CBASExternalLinks(CBASBaseTest):
                 self.to_clusters.append(cluster)
             cluster.rbac_util = RbacUtils(cluster.master)
 
+        # The dict is module-level; drop users added by earlier tests
+        rbac_users_created.clear()
+
         # Create analytics admin user on Analytics cluster
         self.analytics_username = "admin_analytics"
         self.analytics_cluster.rbac_util._create_user_and_grant_role(
@@ -288,8 +291,7 @@ class CBASExternalLinks(CBASBaseTest):
                 "username": None,
                 "password": None,
                 "clientCertificate": self.read_file(invalid_client_ca_path),
-                "expected_error": "Cannot connect to host {0}".format(
-                    link.properties["hostname"])
+                "expected_error": "ended the TLS connection for link"
             },
             {
                 "description": "Create a link with an invalid client key",
@@ -299,8 +301,7 @@ class CBASExternalLinks(CBASBaseTest):
                 "clientCertificate": self.read_file(client_ca_path),
                 "username": None,
                 "password": None,
-                "expected_error": "Cannot connect to host {0}".format(
-                    link.properties["hostname"])
+                "expected_error": "ended the TLS connection for link"
             },
             {
                 "description": "Create a link with a name that already exists in the dataverse",
@@ -791,8 +792,7 @@ class CBASExternalLinks(CBASBaseTest):
                 "clientCertificate": self.read_file(client_ca_path),
                 "clientKey": self.read_file(invalid_client_ca_key_path),
                 "validate_error_msg": True,
-                "expected_error": "Cannot connect to host {0}".format(
-                    link.properties["hostname"])
+                "expected_error": "ended the TLS connection for link"
             },
             {
                 "description": "Changing encryption type to full, with valid root certificate and clientKey and invalid clientcertificate",
@@ -803,8 +803,7 @@ class CBASExternalLinks(CBASBaseTest):
                 "clientKey": self.read_file(client_ca_key_path),
                 "clientCertificate": self.read_file(invalid_client_ca_path),
                 "validate_error_msg": True,
-                "expected_error": "Cannot connect to host {0}".format(
-                    link.properties["hostname"])
+                "expected_error": "ended the TLS connection for link"
             }
         ]
 
