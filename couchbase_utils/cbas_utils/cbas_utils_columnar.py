@@ -21,12 +21,14 @@ from datetime import datetime, timedelta
 
 from Columnar.templates.crudTemplate.docgen_template import Hotel
 from Columnar.templates.crudTemplate.heterogeneous_docgen_template import Person
+from cb_server_rest_util.cluster_nodes.cluster_nodes_api import ClusterRestAPI
 from cb_server_rest_util.security.security_api import SecurityRestAPI
 from Columnar.templates.crudTemplate.unlimited_columns_docgen_template import Column
 from Columnar.templates.crudTemplate.multi_vec_docgen_template import MultiVecProduct
 from global_vars import logger
 from SecurityLib.rbac import RbacUtil
 from CbasLib.CBASOperations import CBASHelper
+from CbasLib.redaction import redact
 from CbasLib.cbas_entity_columnar import (
     Database, Dataverse, Remote_Link, External_Link, Kafka_Link,
     Remote_Dataset, External_Dataset, Standalone_Dataset, Synonym,
@@ -1889,7 +1891,7 @@ class ExternalLink_Util(RemoteLink_Util):
         :param timeout int, REST API timeout
         """
         self.log.info("Creating external link {0} from {1}".format(
-            link_properties["name"], link_properties))
+            link_properties["name"], redact(link_properties)))
         return self.create_link(
             cluster, link_properties, username, password, validate_error_msg,
             expected_error, expected_error_code, create_if_not_exists,
@@ -7670,10 +7672,12 @@ class CbasUtil(CBOUtil):
             return False
 
     def force_flush_cbas_data_to_disk(self, cbas_node, dataverse_name,
-                                      dataset_name, username=None, password=None):
+                                      dataset_name, username=None, password=None,
+                                      timeout=600):
         """
         This method force flushes the data to the disk for the dataset
-        specified.
+        specified. The connector API answers only after the flush has
+        finished on every partition.
         """
         if CbServer.use_https:
             url = "https://{0}:18095/analytics/connector?".format(
@@ -7691,11 +7695,85 @@ class CbasUtil(CBOUtil):
             username = cbas_node.rest_username
         if not password:
             password = cbas_node.rest_password
-        response = requests.get(url, auth=(username, password))
+        response = requests.get(url, auth=(username, password),
+                                timeout=timeout, verify=False)
         if response.status_code in [200, 201, 204]:
             return True
         else:
             return False
+
+    def get_estimated_column_count(
+            self, cluster, database_name, dataverse_name, collection_name,
+            timeout=300, validate_error_msg=False, expected_error=None,
+            expected_error_code=None):
+        """
+        Returns the per-partition column counts of a column-format
+        collection, from the estimated-collection-column-count function
+        (one row per storage partition, primary key included).
+        :return: list of int, or None on error. With validate_error_msg,
+        the result of matching the error against expected_error.
+        """
+        cmd = ("SELECT VALUE v.columnCount FROM "
+               "`estimated-collection-column-count`(\"{0}\", \"{1}\", \"{2}\") v;"
+               .format(database_name, dataverse_name, collection_name))
+        status, _, errors, results, _, _ = self.execute_statement_on_cbas_util(
+            cluster, cmd, timeout=timeout, analytics_timeout=timeout)
+        if validate_error_msg:
+            return self.validate_error_and_warning_in_response(
+                status, errors, expected_error, expected_error_code)
+        if status != "success":
+            self.log.error(str(errors))
+            return None
+        return results
+
+    def get_collection_storage_size(self, cluster, database_name,
+                                    dataverse_name, collection_name,
+                                    timeout=300):
+        """
+        Returns the on-disk size in bytes of a collection, from the
+        storage-size function, or None on error.
+        """
+        cmd = ("SELECT VALUE v.size FROM "
+               "`storage-size`(\"{0}\", \"{1}\", \"{2}\") v;"
+               .format(database_name, dataverse_name, collection_name))
+        status, _, errors, results, _, _ = self.execute_statement_on_cbas_util(
+            cluster, cmd, timeout=timeout, analytics_timeout=timeout)
+        if status != "success" or not results:
+            self.log.error(str(errors))
+            return None
+        return results[0]
+
+    def compact_dataset(self, cluster, dataset_name, timeout=3600,
+                        validate_error_msg=False, expected_error=None,
+                        expected_error_code=None):
+        """
+        Runs COMPACT DATASET (a full merge of every partition).
+        :param dataset_name: fully qualified collection name
+        :return: True on success. With validate_error_msg, the result of
+        matching the error against expected_error.
+        """
+        cmd = "COMPACT DATASET {0};".format(dataset_name)
+        status, _, errors, _, _, _ = self.execute_statement_on_cbas_util(
+            cluster, cmd, timeout=timeout, analytics_timeout=timeout)
+        if validate_error_msg:
+            return self.validate_error_and_warning_in_response(
+                status, errors, expected_error, expected_error_code)
+        if status != "success":
+            self.log.error(str(errors))
+            return False
+        return True
+
+    def get_cbas_data_dirs(self, server):
+        """
+        Returns the analytics storage directories of a node, from
+        GET /nodes/self (storage.hdd[0].cbas_dirs), or [] on error.
+        """
+        status, content = ClusterRestAPI(server).node_details()
+        if not status:
+            self.log.error("GET /nodes/self failed on {0}: {1}".format(
+                server.ip, content))
+            return []
+        return content["storage"]["hdd"][0].get("cbas_dirs", [])
 
     def get_partition_storage_paths(self, cluster):
         """

@@ -6,9 +6,11 @@ Created on Sep 25, 2017
 
 import json
 import urllib
+import urllib.parse
 import requests
 
 from cb_server_rest_util.analytics.analytics_api import AnalyticsRestAPI
+from CbasLib.redaction import redact
 from membase.api.rest_client import RestConnection
 from py_constants import CbServer
 
@@ -537,7 +539,9 @@ class CBASHelper(AnalyticsRestAPI):
             api += "?{0}".format(params)
             params = ""
         try:
-            self.log.debug("Calling rest API {0} with params {1}".format(api, params))
+            self.log.debug("Calling rest API {0} with params {1}".format(
+                api, redact(dict(urllib.parse.parse_qsl(
+                    params, keep_blank_values=True)))))
             status, content, response = self._http_request(
                 api, method, headers=headers, params=params, timeout=timeout)
             try:

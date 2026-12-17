@@ -61,6 +61,7 @@ class AnalyticsSettingsAPI(CBRestConnection):
             endpoint_url=None, blob_storage_list_eventually_consistent=False,
             blob_storage_force_path_style=False,
             blob_storage_checksum_behavior=None,
+            num_storage_partitions=None,
             path=OPERATIONAL_INSIGHTS_SETTINGS_PATH):
         """
         POST /settings/operationalInsights
@@ -95,6 +96,8 @@ class AnalyticsSettingsAPI(CBRestConnection):
         if blob_storage_checksum_behavior:
             params["blobStorageChecksumBehavior"] = \
                 blob_storage_checksum_behavior
+        if num_storage_partitions:
+            params["numStoragePartitions"] = num_storage_partitions
         self.log.info(f"Updating analytics settings with params: {params}")
         status, content, _ = self.request(api, self.POST, params=params)
         return status, content

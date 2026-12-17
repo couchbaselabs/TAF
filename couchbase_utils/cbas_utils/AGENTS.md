@@ -50,6 +50,11 @@ status, content = cbas_util.execute_statement_on_cbas(
 | `create_external_function` | `UDFUtil` (inherited by `CbasUtil`) | `CREATE [OR REPLACE] EXTERNAL FUNCTION name(params) [RETURNS type] AT link [WITH {options}]` for calling an HTTP API through a link. Returns True/False (errors are logged), or validates the error with `validate_error_msg`. Drop it with `drop_udf(..., if_exists=True)`. |
 | `set_user_roles` | `RBAC_Util` | REPLACE an existing user's role set — a real privilege revocation, not an append. Allow ~5s for the analytics auth cache to pick the change up. |
 | `delete_user` | `RBAC_Util` | Remove a user created by a test. Users are cluster RBAC objects, so they outlive statement-level cleanup and must be dropped in `tearDown`. |
+| `get_estimated_column_count` | `CbasUtil` | Per-partition column counts of a column-format collection from `estimated-collection-column-count` (primary key included; one row per partition, no fixed order). A ROW collection fails with 24283. |
+| `get_collection_storage_size` | `CbasUtil` | On-disk size in bytes of a collection from `storage-size`, or None on error. |
+| `compact_dataset` | `CbasUtil` | `COMPACT DATASET` (full merge of every partition). The statement can return before the merges finish. Default timeout 3600 s. |
+| `get_cbas_data_dirs` | `CbasUtil` | A node's analytics storage directories from `GET /nodes/self` (`storage.hdd[0].cbas_dirs`), or [] on error. |
+| `force_flush_cbas_data_to_disk` | `CbasUtil` | Flush a collection through the connector API; answers after every partition has flushed. `timeout` (default 600 s) bounds the request. |
 
 Note `execute_statement_on_cbas_util` returns a fixed 6-tuple
 `(status, metrics, errors, results, handle, warnings)` — it unpacks the response and

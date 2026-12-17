@@ -1943,6 +1943,8 @@ class OnPremBaseTest(CouchbaseBaseTest):
             blob_storage_force_path_style=\
                 self.input.param("force_path_style", False),
             blob_storage_checksum_behavior=self.blob_storage_checksum_behavior,
+            num_storage_partitions=self.input.param(
+                "num_storage_partitions", None),
             path=path)
         if not status:
             self.log.error(f"Failed to set aws bucket config to analytics: {status} {str(content)}")
