@@ -9,7 +9,9 @@ import json
 import time
 import get_jenkins_params as jenkins_api
 
-host = '172.23.120.87'
+host = OS.getenv('GB_HOST', '172.23.105.219')
+user = OS.getenv('GB_USER')
+password = OS.getenv('GB_PASS')
 bucket_name = 'rerun_jobs'
 
 
@@ -207,7 +209,10 @@ def find_rerun_job(args):
         version_build = args['build_version']
     if not name or not version_build:
         return False, {}
-    cluster = Cluster.connect(host, 'Administrator', 'esabhcuoc')
+    if not user or not password:
+        print('GB_USER/GB_PASS not set. Skipping rerun lookup')
+        return False, {}
+    cluster = Cluster.connect(host, user, password)
     rerun_jobs = cluster.bucket(bucket_name)
     collection = rerun_jobs.defaultCollection()
     time.sleep(10)
