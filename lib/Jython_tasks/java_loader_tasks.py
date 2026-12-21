@@ -718,20 +718,54 @@ class SiriusCouchbaseLoader(BaseSiriusLoader):
                                  self._pool_state_str(pool_state)))
                 sleep(self.progress_poll_interval)
 
+    # get_task_result blocks on the DocLoader until the task ends, with a 600 s
+    # read timeout. A timeout there means the load is still running, not that
+    # it finished, so it is retried (after re-polling progress) this many
+    # times before the load is reported as failed.
+    RESULT_FETCH_ATTEMPTS = 5
+
+    def _fetch_task_result(self, task_id):
+        """Fetch one task's result from the DocLoader. Returns True only when
+        the loader answered and reported success. A read timeout or a dropped
+        connection is retried; any other error, or running out of attempts,
+        returns False so the caller never treats an unanswered load as done."""
+        log = global_vars.logger.get("test")
+        data = BaseSiriusLoader._flatten_param_to_str({"task_id": task_id})
+        for attempt in range(1, self.RESULT_FETCH_ATTEMPTS + 1):
+            try:
+                success, json_resp = self._make_api_request(
+                    "get_task_result", data, 600)
+            except (requests.exceptions.Timeout,
+                    requests.exceptions.ConnectionError) as e:
+                log.warning(
+                    f"get_task_result({task_id}) attempt {attempt}/"
+                    f"{self.RESULT_FETCH_ATTEMPTS} got no answer from the "
+                    f"loader ({e}); the load may still be running")
+                if attempt < self.RESULT_FETCH_ATTEMPTS:
+                    # Raises if the loader has stopped making progress, and
+                    # otherwise returns once every worker has finished.
+                    self._wait_for_completion_or_stall()
+                continue
+            except Exception as e:
+                log.error(f"get_task_result({task_id}) raised {e!r}; "
+                          f"treating the load as failed")
+                return False
+            if json_resp and "fail" in json_resp:
+                self.fail.update(json_resp["fail"])
+                self.fail_count = len(self.fail)
+            return bool(success and json_resp and json_resp.get("status"))
+        log.error(f"get_task_result({task_id}) got no answer after "
+                  f"{self.RESULT_FETCH_ATTEMPTS} attempts; treating the "
+                  f"load as failed")
+        return False
+
     def get_task_result(self):
         self._wait_for_completion_or_stall()
         ok = True
         for task_id in self.task_ids:
-            try:
-                data = BaseSiriusLoader._flatten_param_to_str({"task_id": task_id})
-                success, json_resp = self._make_api_request("get_task_result",
-                                                          data, 600)
-                ok = ok and success and json_resp["status"]
-                if "fail" in json_resp:
-                    self.fail.update(json_resp["fail"])
-                    self.fail_count = len(self.fail)
-            except Exception as e:
-                print(e)
+            # Fetch every task even after one fails, so self.fail is complete.
+            if not self._fetch_task_result(task_id):
+                ok = False
 
         if not self.suppress_error_table:
             self._print_error_table(self.bucket, self.scope, self.collection,

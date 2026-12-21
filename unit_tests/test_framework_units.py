@@ -2085,6 +2085,9 @@ class TestDocLoaderFleetAbortTeardown(unittest.TestCase):
         self.fleet.asg_name = self.fleet.run_id
         self.fleet.ingress_sg_id = "sg-1"
         self.fleet.ingress_rule_ids = ["sgr-1"]
+        # The rule is only revoked after checking the other live fleets,
+        # which compares the CIDRs this fleet opened.
+        self.fleet.ingress_shared_cidrs = ["203.0.113.7/32"]
         self.fleet.lt_run_version = ("LaunchTemplateName", 7)
         self.fleet.abort_teardown()
 
@@ -2127,6 +2130,71 @@ class TestDocLoaderFleetAbortTeardown(unittest.TestCase):
             self.fleet._create_asg(["subnet-1"], {"LaunchTemplateName": "x"})
         self.asg.delete_auto_scaling_group.assert_called_once_with(
             AutoScalingGroupName=self.fleet.run_id, ForceDelete=True)
+
+
+class TestSiriusLoaderResultFetch(unittest.TestCase):
+    """SiriusCouchbaseLoader.get_task_result must not report a load as done
+    when the DocLoader never answered (read timeout, dropped connection)."""
+
+    def setUp(self):
+        import requests
+        from unittest import mock
+        sys.path.insert(0, os.path.join(PROJECT_ROOT, 'py_constants'))
+        from Jython_tasks import java_loader_tasks as jlt
+        self.requests = requests
+        self.jlt = jlt
+        loader = jlt.SiriusCouchbaseLoader.__new__(jlt.SiriusCouchbaseLoader)
+        loader.task_ids = ["task_1"]
+        loader.fail = {}
+        loader.fail_count = 0
+        loader.suppress_error_table = True
+        loader.bucket = None
+        loader.scope = loader.collection = "_default"
+        loader._wait_for_completion_or_stall = mock.Mock()
+        self.loader = loader
+        patcher = mock.patch.object(jlt.global_vars, "logger",
+                                    {"test": mock.Mock()}, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.mock = mock
+
+    def test_success(self):
+        self.loader._make_api_request = self.mock.Mock(
+            return_value=(True, {"status": True}))
+        self.assertTrue(self.loader.get_task_result())
+
+    def test_reported_failure(self):
+        self.loader._make_api_request = self.mock.Mock(
+            return_value=(True, {"status": False, "fail": {"k": {"error": "e"}}}))
+        self.assertFalse(self.loader.get_task_result())
+        self.assertEqual(self.loader.fail_count, 1)
+
+    def test_read_timeout_is_retried_until_the_loader_answers(self):
+        self.loader._make_api_request = self.mock.Mock(side_effect=[
+            self.requests.exceptions.ReadTimeout("slow"),
+            (True, {"status": True})])
+        self.assertTrue(self.loader.get_task_result())
+        self.assertEqual(self.loader._make_api_request.call_count, 2)
+        # progress is re-polled before the retry, plus once up front
+        self.assertEqual(
+            self.loader._wait_for_completion_or_stall.call_count, 2)
+
+    def test_read_timeout_every_time_is_a_failed_load(self):
+        self.loader._make_api_request = self.mock.Mock(
+            side_effect=self.requests.exceptions.ReadTimeout("slow"))
+        self.assertFalse(self.loader.get_task_result())
+        self.assertEqual(self.loader._make_api_request.call_count,
+                         self.jlt.SiriusCouchbaseLoader.RESULT_FETCH_ATTEMPTS)
+
+    def test_http_error_is_a_failed_load(self):
+        self.loader._make_api_request = self.mock.Mock(
+            return_value=(False, None))
+        self.assertFalse(self.loader.get_task_result())
+
+    def test_unexpected_error_is_a_failed_load(self):
+        self.loader._make_api_request = self.mock.Mock(
+            side_effect=ValueError("bad json"))
+        self.assertFalse(self.loader.get_task_result())
 
 
 if __name__ == "__main__":
