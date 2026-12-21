@@ -102,7 +102,13 @@ class ClusterManagement(CollectionBase):
                 self.nodes_init:self.nodes_init+num_nodes_to_add]
 
         if self.nodes_out:
-            out_nodes = self.cluster.nodes_in_cluster[-self.nodes_out:]
+            # nodes_in_cluster is rebuilt per-service after every rebalance,
+            # so its order does not follow services_init. Pick the nodes to
+            # remove from the tail of services_init order instead.
+            in_cluster_ips = [node.ip for node in self.cluster.nodes_in_cluster]
+            out_nodes = [node for node in
+                         self.cluster.servers[:self.nodes_init]
+                         if node.ip in in_cluster_ips][-self.nodes_out:]
 
         self.log.info("Starting doc_loading")
         load_task = self.bucket_util.run_scenario_from_spec(
