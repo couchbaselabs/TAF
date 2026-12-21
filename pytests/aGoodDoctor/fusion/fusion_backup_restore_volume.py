@@ -74,6 +74,28 @@ max_rebl_nodes            : 27 (default)  — CP limit on data nodes per cluster
 min_secondary_nodes       : 3 (default)   — floor for secondary scale-downs
 skip_secondary_teardown   : False (default) — leave the dynamically clone-created
                             secondary cluster up after the run (debugging)
+kill_kv_during_backup     : False (default) — once per run, terminate one KV node
+                            of the primary while a scaling-loop backup runs
+kill_kv_during_restore    : False (default) — once per run, terminate one KV node
+                            of the restore target while a scaling-loop restore runs
+backup_during_rebalance   : False (default) — once per run, take a backup while
+                            a primary scale-up rebalance is running
+kill_kv_during_rebalance  : False (default) — once per run, terminate one KV node
+                            of the primary while a scale-up rebalance is running.
+                            Runs in a different pass than backup_during_rebalance.
+                            Pass: the rebalance finishes, or fails cleanly (the CP
+                            reports it failed) and the cluster returns to healthy
+                            within kv_kill_recovery_timeout. Fail: the node kill
+                            does not land, the rebalance hangs, or the cluster
+                            never recovers. The scale-up is skipped after a clean
+                            failure, so later steps run from the smaller size.
+stress_instance_wait_secs : 1800 (default) — how long a kill waits for the target
+                            to have a running KV node (a clone being restored has
+                            none at first) before the step fails
+stress_delay_secs         : 120 (default) — seconds after the backup/restore/
+                            rebalance starts before the stress is applied
+kv_kill_recovery_timeout  : 3600 (default) — seconds the cluster gets to return
+                            to healthy after a KV node was terminated
 h_scaling / v_scaling     : same as fusion_volume.py
 iterations, rebl_steps    : same as fusion_volume.py
 '''
@@ -123,6 +145,19 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
         # The clone backup is always taken quiesced. normal_mutations only
         # updates and reads, so item counts stay exact under load.
         self.quiesce_backups = self.input.param("quiesce_backups", True)
+        # Opt-in stress, each applied once per run (see the module docstring).
+        self.kill_kv_during_backup = self.input.param("kill_kv_during_backup", False)
+        self.kill_kv_during_restore = self.input.param("kill_kv_during_restore", False)
+        self.backup_during_rebalance = self.input.param("backup_during_rebalance", False)
+        self.kill_kv_during_rebalance = self.input.param("kill_kv_during_rebalance", False)
+        self.stress_delay_secs = int(self.input.param("stress_delay_secs", 120))
+        self.stress_instance_wait_secs = int(
+            self.input.param("stress_instance_wait_secs", 1800))
+        self.kv_kill_recovery_timeout = int(
+            self.input.param("kv_kill_recovery_timeout", 3600))
+        self._stress_done = set()
+        # One line per stress step: what was done and what the cluster did.
+        self._stress_report = []
         # One entry per restore: replica rollback events counted in the
         # target's memcached logs, and post-restore rebalance time.
         self._rollback_report = []
@@ -360,6 +395,106 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
                 f"Failed to delete EBS snapshot backup {backup_id} on primary {primary.id}"
             )
 
+    # ---------------------------------------------------- stress (opt-in)
+
+    def _stress_due(self, name, enabled):
+        """True once per run for the stress step *name* when it is enabled."""
+        if not enabled or name in self._stress_done:
+            return False
+        self._stress_done.add(name)
+        return True
+
+    def _start_kv_kill(self, cluster, label):
+        """Terminate one KV node of *cluster* stress_delay_secs from now, on a
+        background thread so the backup or restore it is aimed at keeps
+        running. Returns (thread, outcome); outcome is filled in by the thread
+        and read by _finish_kv_kill()."""
+        outcome = {"killed": None, "error": None}
+        delay = self.stress_delay_secs
+
+        def _kill():
+            try:
+                time.sleep(delay)
+                # A restore target is a clone still being provisioned, with no
+                # running node for the first minutes (#73). Wait for its nodes
+                # to appear instead of giving up on the first empty lookup.
+                deadline = time.time() + self.stress_instance_wait_secs
+                instance_ids = self.fusion_monitor.get_current_instance_ids(cluster)
+                while not instance_ids and time.time() < deadline:
+                    time.sleep(30)
+                    instance_ids = self.fusion_monitor.get_current_instance_ids(cluster)
+                if not instance_ids:
+                    outcome["error"] = (
+                        f"no running KV instance found on {cluster.id} after "
+                        f"{self.stress_instance_wait_secs}s")
+                    return
+                target = instance_ids[-1]
+                self.log.info(
+                    f"[stress] {label}: terminating KV node {target} of "
+                    f"{cluster.id} ({len(instance_ids)} running)")
+                if not self.fusion_aws_util.ec2.terminate_instance(target):
+                    outcome["error"] = f"AWS rejected the termination of {target}"
+                    return
+                outcome["killed"] = target
+            except Exception as e:
+                outcome["error"] = repr(e)
+
+        thread = threading.Thread(target=_kill, name=f"stress-kv-kill-{label}",
+                                  daemon=True)
+        thread.start()
+        return thread, outcome
+
+    def _finish_kv_kill(self, thread, outcome, cluster, label):
+        """Check that the kill landed, then give the cluster
+        kv_kill_recovery_timeout to return to healthy. Call it after the
+        backup or restore the kill was aimed at has finished: a hang or a
+        failure of that operation is what this stress step looks for."""
+        thread.join(timeout=self.stress_delay_secs + 300)
+        self.assertIsNone(
+            outcome["error"], f"[stress] {label}: KV node kill failed: {outcome['error']}")
+        self.assertIsNotNone(
+            outcome["killed"], f"[stress] {label}: the KV node kill never ran")
+        self._wait_until_healthy(
+            self.primary_tenant, cluster.id,
+            f"[stress] {label}: wait for {cluster.id} to recover after the KV "
+            f"node kill", self.kv_kill_recovery_timeout)
+        self._stress_report.append(
+            f"{label}: terminated {outcome['killed']} on {cluster.id}; the "
+            f"operation completed and the cluster returned to healthy")
+        self.log.info(f"[stress] {self._stress_report[-1]}")
+
+    def _backup_during_rebalance(self, cluster):
+        """Take a backup on *cluster* while its scale-up rebalance runs. The CP
+        either takes the backup (it must then complete) or refuses it with an
+        error; a hang or a failed backup fails the test. The backup is deleted
+        afterwards, it is not restored."""
+        tenant = self.primary_tenant
+        project_id = tenant.projects[0]
+        self.sleep(self.stress_delay_secs,
+                   "[stress] let the rebalance start before taking a backup")
+        self.log.info(f"[stress] backup during rebalance on {cluster.id}")
+        result = CapellaAPI.create_cloud_snapshot_backup(
+            self.pod, tenant, project_id, cluster.id)
+        backup_id = (result or {}).get("id")
+        if not backup_id:
+            self._stress_report.append(
+                f"backup during rebalance on {cluster.id}: refused by the CP "
+                f"(response: {result})")
+            self.log.warning(f"[stress] {self._stress_report[-1]}")
+            return
+        self._live_backups = getattr(self, "_live_backups", set())
+        self._live_backups.add(backup_id)
+        ok = CapellaAPI.wait_for_cloud_snapshot_backup_to_complete(
+            self.pod, tenant, project_id, cluster.id, backup_id,
+            timeout=self.backup_timeout)
+        self.assertTrue(
+            ok, f"[stress] backup {backup_id} taken during a rebalance on "
+            f"{cluster.id} failed or did not complete")
+        self._stress_report.append(
+            f"backup during rebalance on {cluster.id}: backup {backup_id} completed")
+        self.log.info(f"[stress] {self._stress_report[-1]}")
+        self._delete_backup(backup_id)
+
     def _create_snapshot_backup(self, cluster):
         """
         Trigger an EBS cloud snapshot backup on *cluster* and wait for
@@ -386,6 +521,11 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
             self._live_backups = set()
         self._live_backups.add(backup_id)
 
+        kill = None
+        if cluster.id == self.primary_cluster.id and self._stress_due(
+                "kill_kv_during_backup", self.kill_kv_during_backup):
+            kill = self._start_kv_kill(cluster, "kill KV during backup")
+
         ok = CapellaAPI.wait_for_cloud_snapshot_backup_to_complete(
             self.pod, tenant, project_id, cluster.id, backup_id, timeout=self.backup_timeout
         )
@@ -394,6 +534,8 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
             f"Snapshot backup {backup_id} failed or did not complete on cluster "
             f"{cluster.id} (see the preceding backup state log line)",
         )
+        if kill:
+            self._finish_kv_kill(*kill, cluster, "kill KV during backup")
         self.log.info(f"{self._cluster_label(cluster)} Snapshot backup {backup_id} complete on {cluster.id}")
         return backup_id
 
@@ -496,6 +638,9 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
             f"No 'restoreId' in restore_cloud_snapshot_backup response: {result}",
         )
         self.log.info(f"{tgt_label} Restore job triggered: {restore_id}")
+        restore_kill = None
+        if self._stress_due("kill_kv_during_restore", self.kill_kv_during_restore):
+            restore_kill = self._start_kv_kill(target_cluster, "kill KV during restore")
 
         # Run all four post-restore waits concurrently, each with the same
         # flat default timeout (8h) -- there's no reliable way to estimate
@@ -560,6 +705,10 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
                         f"{tgt_label} CP deployment job for restore {restore_id} on "
                         f"{target_cluster.id} failed -- see per-attempt errors logged above",
                     )
+
+            if restore_kill:
+                self._finish_kv_kill(*restore_kill, target_cluster,
+                                     "kill KV during restore")
 
             # Guest-volume checks only after the restore itself is confirmed
             # successful -- this happens regardless of whether
@@ -1926,7 +2075,31 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
             rebalance_task = self.task.async_rebalance_capella(
                 self.pod, tenant, primary, config, timeout=self.rebalance_timeout
             )
-            self.monitor_cluster_status(tenant, primary, rebalance_task)
+            kill = None
+            if direction > 0 and self._stress_due(
+                    "backup_during_rebalance", self.backup_during_rebalance):
+                self._backup_during_rebalance(primary)
+            elif direction > 0 and self._stress_due(
+                    "kill_kv_during_rebalance", self.kill_kv_during_rebalance):
+                kill = self._start_kv_kill(primary, "kill KV during rebalance")
+            try:
+                self.monitor_cluster_status(tenant, primary, rebalance_task)
+            except AssertionError as e:
+                if not kill:
+                    raise
+                # A node lost mid-rebalance may make the CP fail the rebalance.
+                # That is acceptable as long as the failure is clean: the
+                # cluster must return to healthy within the recovery timeout.
+                # A hang, or a cluster that never recovers, still fails.
+                self._finish_kv_kill(*kill, primary, "kill KV during rebalance")
+                self._stress_report[-1] = (
+                    f"kill KV during rebalance: the rebalance failed cleanly "
+                    f"after the node loss ({str(e)[:200]}) and {primary.id} "
+                    f"returned to healthy")
+                self.log.info(f"[stress] {self._stress_report[-1]}")
+                return
+            if kill:
+                self._finish_kv_kill(*kill, primary, "kill KV during rebalance")
             self.fusion_monitor.get_fusion_uploader_map(tenant, primary, self.find_master)
             self.sleep(60, "post-primary-rebalance settle")
             result = self.cp_monitor.monitor_fusion_accelerator_nodes_killed_after_rebalance(
@@ -2143,3 +2316,20 @@ class FusionBackupRestoreVolumeTest(VolumeTest):
             f"EBS guest-volume cleanup failed on primary cluster {primary.id}",
         )
         self.log.info(f"EBS cleanup verified for primary cluster {primary.id}")
+        for line in self._stress_report:
+            self.log.info(f"[stress] result: {line}")
+        # A stress step that was switched on but never ran would otherwise pass
+        # silently (#85: kill_kv_during_rebalance needs a second scale-up pass
+        # and iterations=1 has only one).
+        enabled = {
+            "kill_kv_during_backup": self.kill_kv_during_backup,
+            "kill_kv_during_restore": self.kill_kv_during_restore,
+            "backup_during_rebalance": self.backup_during_rebalance,
+            "kill_kv_during_rebalance": self.kill_kv_during_rebalance,
+        }
+        missed = [n for n, on in enabled.items() if on and n not in self._stress_done]
+        self.assertFalse(
+            missed,
+            f"[stress] enabled but never applied: {missed}. "
+            f"backup_during_rebalance and kill_kv_during_rebalance each need "
+            f"their own scale-up pass, so use iterations >= 2 when both are on.")
