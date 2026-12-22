@@ -2,7 +2,8 @@
 //
 // Job: qe7-cost/qe7_daily_cost_report on http://172.23.121.80
 // Two agents, because neither can do everything:
-//  * an on-prem agent ('dispatcher') can reach the Jenkins web API: it
+//  * an on-prem agent (label ONPREM_LABEL, default 'dispatcher') can reach
+//    the Jenkins web API: it
 //    restores the state archived by the last successful build and maps qe-7
 //    clusters to the builds that created them;
 //  * the AWS agent ('aws_slave_us_east_1', python3 + boto3, same as the
@@ -49,24 +50,34 @@ pipeline {
         string(name: 'REPORT_DATE', defaultValue: '', description: 'UTC day (YYYY-MM-DD); empty = yesterday')
         string(name: 'SPEND_LIMIT', defaultValue: '500', description: 'Alert when the day costs more than this (USD)')
         string(name: 'IDLE_HOURS', defaultValue: '24', description: 'Alert on clusters up this long with no running build')
-        string(name: 'SLACK_TARGET', defaultValue: 'vibhav.sp@couchbase.com',
-               description: 'An email (DM that person) or a channel such as #fusion-dev-qe; empty = no Slack')
+        string(name: 'SLACK_TARGET', defaultValue: '#fusion-dev',
+               description: 'A channel such as #fusion-dev, or an email (DM that person); empty = no Slack')
         string(name: 'TAF_REF', defaultValue: 'master',
                description: 'TAF branch, or a Gerrit ref such as refs/changes/NN/NNNNNN/P')
+        string(name: 'ONPREM_LABEL', defaultValue: 'dispatcher',
+               description: 'Agent label or node name for the on-prem Jenkins scan (python3, git, curl); e.g. deb12_jython_slave when dispatcher is unhealthy')
     }
     stages {
         stage('Jenkins scan (on-prem)') {
-            agent { label 'dispatcher' }
+            // Parameters are empty on the first build after this one is added
+            agent { label "${params.ONPREM_LABEL ?: 'dispatcher'}" }
+            // Only one machine has the 'dispatcher' label, and it has hung
+            // with "Cannot contact <agent>" (build #49). The stage normally
+            // takes 1-2 minutes: give each attempt 30, then try once more
+            // instead of waiting for the 4-hour build timeout
+            options { retry(2) }
             steps {
-                checkoutTaf(TAF_URL)
-                sh '''
-                    rm -rf state state.tgz && mkdir -p state
-                    curl -sfL -o state.tgz "${JOB_URL}lastSuccessfulBuild/artifact/state.tgz" \
-                        && tar -xzf state.tgz && echo "Restored state from last successful build" \
-                        || echo "No previous state: starting fresh"
-                    cd taf && python3 -m scripts.qe7_cost.jenkins --state-dir ../state --since-days 3
-                '''
-                stash name: 'state', includes: 'state/**'
+                timeout(time: 30, unit: 'MINUTES') {
+                    checkoutTaf(TAF_URL)
+                    sh '''
+                        rm -rf state state.tgz && mkdir -p state
+                        curl -sfL -o state.tgz "${JOB_URL}lastSuccessfulBuild/artifact/state.tgz" \
+                            && tar -xzf state.tgz && echo "Restored state from last successful build" \
+                            || echo "No previous state: starting fresh"
+                        cd taf && python3 -m scripts.qe7_cost.jenkins --state-dir ../state --since-days 3
+                    '''
+                    stash name: 'state', includes: 'state/**'
+                }
             }
         }
         stage('Report (AWS)') {
@@ -102,8 +113,11 @@ pipeline {
     }
     post {
         failure {
-            node('dispatcher') {
-                postSlack("qe-7 daily cost report failed: ${env.BUILD_URL}console", 'danger', SLACK_CRED)
+            // Bounded, so an unreachable agent cannot hold the build open
+            timeout(time: 10, unit: 'MINUTES') {
+                node(params.ONPREM_LABEL ?: 'dispatcher') {
+                    postSlack("qe-7 daily cost report failed: ${env.BUILD_URL}console", 'danger', SLACK_CRED)
+                }
             }
         }
     }
