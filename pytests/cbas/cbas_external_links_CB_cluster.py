@@ -1901,13 +1901,14 @@ class CBASExternalLinks(CBASBaseTest):
             exclude_nodes=[])
 
         if not self.rebalance_util.wait_for_rebalance_task_to_complete(
-                rebalance_task, self.analytics_cluster):
+                rebalance_task, self.analytics_cluster,
+                check_cbas_running=True):
             self.fail("{0} on remote cluster failed".format(
                 self.input.param("rebalance_type", "swap").upper()))
 
         self.log.info("Get KV ops result")
         if not self.rebalance_util.wait_for_data_load_to_complete(
-                self.cluster, doc_loading_task, False):
+                to_cluster, doc_loading_task, False):
             self.fail("Error while loading docs in remote cluster while rebalancing")
 
         if run_query:
