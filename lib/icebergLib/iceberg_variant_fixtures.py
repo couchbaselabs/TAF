@@ -371,12 +371,11 @@ def _equality_delete(spark, fq, column, values):
     cols = j.java.util.ArrayList()
     cols.add(column)
     del_schema = schema.select(cols)
-    factory = j.org.apache.iceberg.data.GenericAppenderFactory(
-        schema, table.spec(), ids, del_schema, None)
+    builder = getattr(j, "org.apache.iceberg.data.GenericFileWriterFactory$Builder")
+    factory = builder(table).equalityFieldIds(ids).equalityDeleteRowSchema(del_schema).build()
     out = j.org.apache.iceberg.encryption.EncryptedFiles.plainAsEncryptedOutput(
         table.io().newOutputFile(f"{table.location()}/data/eqdel-{uuid.uuid4()}.parquet"))
-    w = factory.newEqDeleteWriter(
-        out, j.org.apache.iceberg.FileFormat.PARQUET, None)
+    w = factory.newEqualityDeleteWriter(out, table.spec(), None)
     rec = j.org.apache.iceberg.data.GenericRecord.create(del_schema)
     for v in values:
         rec.setField(column, v)
@@ -407,7 +406,9 @@ def write_time_travel_table(spark, catalog, namespace, table):
     Returns (table, [snapshot ids oldest first])."""
     fq = f"{catalog}.{namespace}.{table}"
     spark.sql(f"DROP TABLE IF EXISTS {fq}")
-    spark.sql(f"CREATE TABLE {fq} (id INT, v VARIANT) USING iceberg {_v3()}")
+    # Iceberg 1.12.0's vectorized reader fails on shredded VARIANT, which the UPDATE reads
+    no_vec = "'read.parquet.vectorization.enabled'='false'"
+    spark.sql(f"CREATE TABLE {fq} (id INT, v VARIANT) USING iceberg {_v3(extra=no_vec)}")
     _insert_select(
         spark, fq, "SELECT CAST(id AS INT) id, parse_json(concat('{\"s\":1,\"x\":\"one',id,'\"}')) v FROM range(1,4)")
     _insert_select(

@@ -405,14 +405,22 @@ class IcebergVariantTest(IcebergTest):
             twins, "SELECT e.id, e.payload FROM {c} e ORDER BY e.id")
 
     def test_all_types_default_options(self):
-        """Test 12: without decimal-to-double any payload read fails with 24357 (default and
-        twin); id-only reads work. With only decimal-to-double the other types keep their
+        """Test 12: without decimal-to-double, reads that convert a decimal fail with 24357.
+        With projection pushdown (default) only the requested sub-fields are converted, so other
+        fields work; the twin converts the whole VARIANT, so they fail too. id-only reads work
+        on both. With only decimal-to-double the other types keep their
         defaults: datetimes, date string, base64 binary (use dataset=all_types_object)."""
         colls = self._load_all_types(("_def", "_base"))
         for suffix in ("", "_nopd"):
             coll = colls["serialized_def" + suffix]
+            i32_query = f"SELECT VALUE e.payload.i32_max FROM {coll} e WHERE e.id = 1"
+            if suffix:
+                # pushdown off converts the whole VARIANT, decimals included
+                self._expect_query_error(i32_query, 24357)
+            else:
+                self.assertEqual(self._query(i32_query), [2147483647])
             self._expect_query_error(
-                f"SELECT e.payload.i32_max FROM {coll} e WHERE e.id = 1", 24357)
+                f"SELECT e.payload.decimal4 FROM {coll} e WHERE e.id = 1", 24357)
             self.assertEqual(self._query(
                 f"SELECT VALUE e.id FROM {coll} e ORDER BY e.id"), [1, 2])
         self._check_all_types(colls, "_base")
@@ -658,7 +666,8 @@ class IcebergVariantTest(IcebergTest):
         table = fx.table_name(self.dataset, "serialized")
         query = "SELECT VALUE is_object(e.payload) FROM {c} e"
         self._create_collection("ev_depth_num_ok", table, {"variantDepth": 3})
-        self.assertEqual(self._query(query.format(c="ev_depth_num_ok")), [True])
+        self.assertEqual(self._query(
+            query.format(c="ev_depth_num_ok")), [True])
         self._create_collection("ev_depth_num_low", table, {"variantDepth": 2})
         self._expect_query_error(query.format(c="ev_depth_num_low"), [
             24086, "maximum supported depth of 2"])
@@ -695,8 +704,8 @@ class IcebergVariantTest(IcebergTest):
             twin_files, 7, f"twin processedObjects {twin_files}, expected 7")
 
     def test_stats_literal_types(self):
-        """Test 57 (use dataset=stats_types): a date literal never skips a file. `dt >=
-        date(..)` returns the same rows as the twin and the default reads all 5 files."""
+        """Test 57 (use dataset=stats_types): a date literal prunes files. `dt >= date(..)`
+        returns the same rows as the twin and the default reads only the 3 matching files."""
         rows = fx.get_rows(self.dataset, self.rows)
         colls = self._load_variant_tables(
             self.dataset, rows, ["full_shred"] * 5, mixed=True)
@@ -706,7 +715,7 @@ class IcebergVariantTest(IcebergTest):
         twin, _ = self._query_with_objects(query.format(c=colls["mixed_nopd"]))
         self.assertEqual(actual, twin, f"default {actual} != twin {twin}")
         self.assertEqual(
-            files, 5, f"date literal skipped files: processedObjects {files}")
+            files, 3, f"date literal pruning: processedObjects {files}, expected 3")
 
     def test_invalid_pushdown_flag(self):
         """Test 59: a non-boolean pushdown flag value fails the DDL naming the option
