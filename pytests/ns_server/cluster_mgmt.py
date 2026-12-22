@@ -110,6 +110,20 @@ class ClusterManagement(CollectionBase):
                                   "ejecting %s instead"
                                   % (kv_out.ip, spare[0].ip))
 
+        # The rebalance task's vBucket-shuffling check only knows the nodes
+        # in the bucket's vBucketServerMap, so a non-KV node (e.g. a
+        # serviceless one) staying in the cluster during a KV swap makes it
+        # raise a KeyError. No vBuckets live on such a node, so skip the check.
+        out_ips = [node.ip for node in out_nodes]
+        kv_ips = [node.ip for node in self.cluster.kv_nodes]
+        non_kv_retained = [node.ip for node in self.cluster.nodes_in_cluster
+                           if node.ip not in kv_ips
+                           and node.ip not in out_ips]
+        check_vb_shuffling = not non_kv_retained
+        if non_kv_retained:
+            self.log.info("Non-KV nodes %s stay in the cluster, skipping the "
+                          "vBucket-shuffling check" % non_kv_retained)
+
         self.log.info("Starting doc_loading")
         load_task = self.bucket_util.run_scenario_from_spec(
             self.task, self.cluster, self.cluster.buckets,
@@ -118,7 +132,8 @@ class ClusterManagement(CollectionBase):
             process_concurrency=1, async_load=True)
         self.log.info("Initializing rebalance task")
         reb_result = self.task.rebalance(
-            self.cluster, add_nodes, out_nodes, services=self.services_in)
+            self.cluster, add_nodes, out_nodes, services=self.services_in,
+            check_vbucket_shuffling=check_vb_shuffling)
 
         self.log.info("Wait for doc_loading to complete")
         self.bucket_util.validate_doc_loading_results(self.cluster, load_task)
