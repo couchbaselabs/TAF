@@ -171,13 +171,16 @@ class FusionCPResourceMonitor:
                 return True
 
             try:
-                # Query EBS volumes tagged with fusion accelerator and correct IOPS
+                # Identify guest volumes by tag, not IOPS: CP scales each volume
+                # down to (node disk IOPS / guest volumes on that node) before
+                # attaching it. The guest-volume tag excludes accelerator root
+                # volumes, which carry all the other tags.
                 ebs_guest_volumes = self.fusion_aws_util.ec2.list_volumes_by_cluster_id(
                     filters={
                         'couchbase-cloud-cluster-id': cluster.id,
                         'couchbase-cloud-function': 'fusion-accelerator',
-                        'couchbase-cloud-fusion-rebalance': (fusion_rebalances.get(cluster.id) or [''])[-1],
-                        'iops': str(self.FUSION_ACCELERATOR_IOPS)
+                        'couchbase-cloud-fusion-guest-volume': 'true',
+                        'couchbase-cloud-fusion-rebalance': (fusion_rebalances.get(cluster.id) or [''])[-1]
                         })
             except (ClientError, ConnectionError) as e:
                 self.log.error(f"Failed to list volumes for cluster {cluster.id}: {e}")
@@ -218,11 +221,13 @@ class FusionCPResourceMonitor:
             attached_volumes = fusion_monitor_util.get_attached_ebs_volumes_count(tenant, cluster, find_master_func=find_master_func)
 
             try:
-                # List all fusion accelerator volumes (including available/hydrating)
+                # List all fusion guest volumes (including available/hydrating),
+                # excluding accelerator root volumes
                 volumes = self.fusion_aws_util.ec2.list_volumes_by_cluster_id(
                     filters={
                         'couchbase-cloud-cluster-id': cluster.id,
-                        'couchbase-cloud-function': 'fusion-accelerator'
+                        'couchbase-cloud-function': 'fusion-accelerator',
+                        'couchbase-cloud-fusion-guest-volume': 'true'
                         })
             except (ClientError, ConnectionError) as e:
                 self.log.error(f"Failed to list volumes for cluster {cluster.id}: {e}")
