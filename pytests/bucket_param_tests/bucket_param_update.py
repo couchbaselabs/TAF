@@ -742,7 +742,7 @@ class BucketParamTest(ClusterSetup):
                 for scope in bucket.scopes.keys():
                     for collection in bucket.scopes[scope].collections.keys():
                         bucket_helper.delete_collection(
-                            bucket, bucket.scopes[scope].name,
+                            bucket.name, bucket.scopes[scope].name,
                             bucket.scopes[scope].collections[collection].name)
 
     def test_bucket_encryption_properties(self):
