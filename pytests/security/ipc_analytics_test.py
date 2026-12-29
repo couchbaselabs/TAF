@@ -499,24 +499,35 @@ class IPCAnalyticsTest(IPCAnalyticsBase):
         With the setting on, a certificate that names nobody makes the
         server wait for credentials. Many such connections at once must
         neither stay open past the auth timeout nor stop Analytics serving.
+        Connections past the per-source pending cap must be refused.
 
         Steps:
             1. Encryption all, hybrid, setting on.
-            2. Open ipc_hold_connections silent forged-certificate
+            2. Open ipc_hold_connections (default: the node's
+               authHandshakeMaxPendingPerSource + 16) silent forged-certificate
                connections to one inter-node port, all at once.
             3. While they are held, Analytics answers on every node.
             4. Within the auth timeout after its handshake every connection
-               is closed. Whether the per-source pending cap fired is logged
-               for review: it depends on how many handshakes cbas runs at
-               once.
+               is closed, and the per-source pending cap fired: a quick
+               refusal or a pending-cap warning.
         """
-        hold = self.input.param("ipc_hold_connections", 24)
         timeout = self.input.param("auth_handshake_timeout", 5)
         self.set_ipc_setting(True)
         self.enable_internode_tls("all")
         self._set_client_cert_auth_http("hybrid")
         cert = self.generate_forged_internal_cert()
         node = self.cbas_nodes[0]
+        resp = IPCAnalyticsUtils.request(
+            node.ip, "/analytics/config/service", auth=self.admin_auth())
+        resp.raise_for_status()
+        config = resp.json()
+        per_source = config["authHandshakeMaxPendingPerSource"]
+        total = config["authHandshakeMaxPending"]
+        hold = self.input.param("ipc_hold_connections", per_source + 16)
+        self.assertTrue(
+            per_source < hold < total,
+            f"ipc_hold_connections={hold} must be above the per-source cap "
+            f"({per_source}) and below the total cap ({total})")
         ports = self.internode_ports(node)
         self.assertTrue(ports, f"No inter-node port listening on {node.ip}")
         port = ports[-1]
